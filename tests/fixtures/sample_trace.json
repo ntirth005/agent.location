@@ -1,0 +1,102 @@
+[
+  {
+    "device_id": "phone_trace",
+    "ts_unix_ms": 1795678900000,
+    "lat": 19.0760,
+    "lon": 72.8777,
+    "accuracy_m": 6.0,
+    "speed_mps": 10.0,
+    "heading_deg": 0.0,
+    "vehicle_hint": "two_wheeler"
+  },
+  {
+    "device_id": "phone_trace",
+    "ts_unix_ms": 1795678915000,
+    "lat": 19.0773,
+    "lon": 72.8777,
+    "accuracy_m": 6.0,
+    "speed_mps": 10.0,
+    "heading_deg": 0.0,
+    "vehicle_hint": "two_wheeler"
+  },
+  {
+    "device_id": "phone_trace",
+    "ts_unix_ms": 1795678935000,
+    "lat": 19.0791,
+    "lon": 72.8777,
+    "accuracy_m": 6.0,
+    "speed_mps": 10.0,
+    "heading_deg": 0.0,
+    "vehicle_hint": "two_wheeler"
+  },
+  {
+    "device_id": "phone_trace",
+    "ts_unix_ms": 1795678950000,
+    "lat": 19.0805,
+    "lon": 72.8777,
+    "accuracy_m": 6.0,
+    "speed_mps": 10.0,
+    "heading_deg": 0.0,
+    "vehicle_hint": "two_wheeler"
+  },
+  {
+    "device_id": "phone_trace",
+    "ts_unix_ms": 1795678970000,
+    "lat": 19.0823,
+    "lon": 72.8777,
+    "accuracy_m": 6.0,
+    "speed_mps": 10.0,
+    "heading_deg": 0.0,
+    "vehicle_hint": "two_wheeler"
+  },
+  {
+    "device_id": "phone_trace",
+    "ts_unix_ms": 1795678990000,
+    "lat": 19.0841,
+    "lon": 72.8777,
+    "accuracy_m": 6.0,
+    "speed_mps": 10.0,
+    "heading_deg": 0.0,
+    "vehicle_hint": "two_wheeler"
+  },
+  {
+    "device_id": "phone_trace",
+    "ts_unix_ms": 1795679010000,
+    "lat": 19.0859,
+    "lon": 72.8777,
+    "accuracy_m": 6.0,
+    "speed_mps": 10.0,
+    "heading_deg": 0.0,
+    "vehicle_hint": "two_wheeler"
+  },
+  {
+    "device_id": "phone_trace",
+    "ts_unix_ms": 1795679030000,
+    "lat": 19.0877,
+    "lon": 72.8777,
+    "accuracy_m": 6.0,
+    "speed_mps": 10.0,
+    "heading_deg": 0.0,
+    "vehicle_hint": "two_wheeler"
+  },
+  {
+    "device_id": "phone_trace",
+    "ts_unix_ms": 1795679050000,
+    "lat": 19.0895,
+    "lon": 72.8777,
+    "accuracy_m": 6.0,
+    "speed_mps": 10.0,
+    "heading_deg": 0.0,
+    "vehicle_hint": "two_wheeler"
+  },
+  {
+    "device_id": "phone_trace",
+    "ts_unix_ms": 1795679075000,
+    "lat": 19.0915,
+    "lon": 72.8777,
+    "accuracy_m": 6.0,
+    "speed_mps": 10.0,
+    "heading_deg": 0.0,
+    "vehicle_hint": "two_wheeler"
+  }
+]

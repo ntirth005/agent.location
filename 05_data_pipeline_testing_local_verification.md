@@ -58,36 +58,57 @@ cargo run --release --bin osm_ingest -- \
 ```
 
 ### Ingestor Logic
-1. Stream `Element::Node` and `Element::DenseNode` via `osmpbf 0.3` (optional second pass for building/way centroids of major supermarkets and hospitals).
-2. Filter to named elements matching normalized categories:
+1. Perform a fast two-pass `osmpbf 0.3` scan:
+   * **Pass 1:** Stream `Element::Node`, `Element::DenseNode`, and `Element::Way`. Emit matching named nodes immediately; for matching named `Way` polygons/buildings (critical for supermarkets, hospitals, and fuel stations mapped as footprints), record their referenced node IDs.
+   * **Pass 2 (only if target ways were found):** Re-scan nodes to resolve coordinates of referenced way nodes and compute each way's arithmetic centroid `(avg_lat, avg_lon)` as `way:<id>`.
+2. Filter to named elements matching normalized everyday categories:
    * `shop=supermarket|convenience|grocery` $\to$ `"supermarket"`
    * `shop=bakery` $\to$ `"bakery"`
    * `amenity=pharmacy` $\to$ `"pharmacy"`
    * `amenity=fuel` $\to$ `"fuel"`
    * `amenity=charging_station` $\to$ `"ev_charge"`
    * `shop=car_repair|motorcycle_repair` $\to$ `"mechanic"`
-   * `amenity=hospital|clinic` $\to$ `"hospital"`
-   * `amenity=cafe|restaurant` $\to$ `"food"`
+   * `amenity=hospital|clinic|dentist` $\to$ `"hospital"`
+   * `amenity=cafe|restaurant|fast_food` $\to$ `"food"`
    * `amenity=atm|bank` $\to$ `"atm"`
    * `shop=hardware` $\to$ `"hardware"`
+   * `place=suburb|neighbourhood|quarter|locality|town|city` $\to$ `"place"`
+   * `railway=station|halt|subway_entrance`, `public_transport=station`, `amenity=bus_station` $\to$ `"transit"`
+   * `aeroway=aerodrome|terminal` $\to$ `"airport"`
+   * `shop=mall|department_store` $\to$ `"mall"`
+   * `leisure=park|garden` $\to$ `"park"`
+   * `amenity=parking` $\to$ `"parking"`
+   * `amenity=cinema|theatre` $\to$ `"cinema"`
+   * `leisure=fitness_centre|sports_centre` $\to$ `"gym"`
+   * `tourism=hotel|guest_house` $\to$ `"hotel"`
+   * `amenity=school|college|university` $\to$ `"education"`
+   * `amenity=police|post_office` $\to$ `"civic"`
+   * `tourism=attraction|monument|viewpoint`, `natural=beach` $\to$ `"landmark"`
 3. Compute `h3_res9` and `h3_res10` with `h3o::LatLng::new(lat, lon)?.to_cell(...)` and store as `i64`.
-4. Bulk-insert inside one SQLite transaction using `INSERT OR REPLACE INTO osm_pois ...` so re-ingesting updated PBFs preserves `private_overlay`, `web_cache`, and `habit_trips`.
+4. Bulk-insert inside one SQLite transaction using `INSERT OR REPLACE INTO osm_pois ...` (sync triggers keep `osm_pois_fts` updated; re-ingesting updated PBFs preserves `private_overlay`, `web_cache`, `geocode_cache`, `habit_trips`, and `trip_log`).
 
 ---
 
 ## 3. Automated Test Suite (`tests/spatial_pipeline.rs`)
 
-Every test **MUST** pass via `cargo test` with zero external internet API keys (using mock Valhalla HTTP responses via a local test listener and `NoopTrafficProvider` / `OfflineWebEnricher`):
+Every test **MUST** pass via `cargo test` with zero external internet API keys (using mock Valhalla HTTP responses via a local test listener and `NoopTrafficProvider` / `OfflineWebEnricher` / `NoopGeocoder`):
 
 * `test_valhalla_polyline_precision6`: Confirms decoding a Valhalla precision-6 shape matches expected lat/lon within $10^{-5}$ degrees.
 * `test_private_overlay_priority`: Confirms a saved `"Home"` alias and `"My Mechanic"` note override public OSM POIs in `LocationEngine::execute`.
 * `test_write_safety_guard`: Confirms `mutate_memory(..., allow_persistent_writes = false)` returns `EngineError::Refused` and leaves SQLite untouched.
+* `test_fts5_place_and_station_lookup`: Confirms substring/multi-token queries like `"Terminal 2"` and `"Andheri Station"` resolve cleanly via `osm_pois_fts`.
+* `test_search_nearby_and_no_guidance_hijack`: Confirms `search_nearby` returns nearest open POIs ranked by travel time and `eta` / `start_guidance: false` never overwrites an active guided route.
+* `test_arrive_by_departure_planning`: Seeds `edge_speed_history` congestion for a weekday time slot and confirms `arrive_by` returns an adjusted `recommended_depart_local`.
 * `test_rain_hazard_auto_exclusion`: Simulates rain $\ge 10\text{ mm/hr}$ and asserts `waterlogged_rain` coordinates are injected into Valhalla's `exclude_locations`.
 * `test_corridor_watch_single_fire_and_withdraw`: Replays 10 synthetic GPS ticks (`tests/fixtures/sample_trace.json`) approaching and passing a watched supermarket; asserts `CORRIDOR_MATCH` fires **exactly once** (UUIDv5) and triggers `sink.withdraw_alert(..., "passed_poi")` once $> 200\text{ m}$ past.
 * `test_resolve_approved_splices_stop`: Calls `resolve_alert(approved)` on a pending `CORRIDOR_MATCH` and verifies the active guided route updates with the new waypoint.
-* `test_habit_destination_inference`: Seeds 3 past trips in `habit_trips`, replays 5 live GPS ticks along the prefix, and verifies free-roam locks `inferred_destination` at confidence $\ge 0.75$.
+* `test_habit_destination_inference`: Seeds 3 past trips in `habit_trips` (including a competing commute branch), replays 5 live GPS ticks along the prefix, and verifies free-roam locks `inferred_destination` at confidence $\ge 0.75$.
+* `test_auto_last_parked_and_trip_log`: Confirms transitioning `MOVING -> STATIONARY` on `two_wheeler` pins `"last_parked"` in `private_overlay` and records a retrievable `trip_log` entry via `action: "trip_history"`.
 * `test_vrp_precedence_and_deadline` *(Phase 2)*: Verifies `"last"` stop ordering and `before_hhmm` deadline feasibility checks.
 * `test_pothole_two_trip_threshold` *(Phase 2)*: Verifies a single IMU Z-spike does not write to `private_overlay`, while a second spike on the same H3 Res 10 cell on a separate trip auto-inserts `rough_surface`.
+* `test_braking_envelope_scales_with_speed_turn_sharpness_and_rain` (`tests/turn_by_turn_speed_guidance.rs`): Verifies speed-scaled braking distance, tighter target speeds for sharp vs. slight turns, and longer wet-road lead margins under `rain_hazard_active`.
+* `test_speed_adaptive_left_turn_slow_down_turn_now_and_passed_withdrawal` (`tests/turn_by_turn_speed_guidance.rs`): Replays a live GPS trace approaching a left turn at 54 km/h, asserting `AmbientContext.next_turn`, deterministic `NAVIGATION_CUE` stages (`slow_down` $\to$ `turn_now`), and automatic `"passed_turn"` withdrawal once past the junction.
+* `test_wet_road_rain_prompts_earlier_deceleration_and_escalates_critical_when_too_fast` (`tests/turn_by_turn_speed_guidance.rs`): Confirms wet-road mode triggers earlier deceleration advisories and escalates `NAVIGATION_CUE` urgency to `critical_interrupt` when approaching a sharp turn too fast.
 
 ---
 
@@ -132,6 +153,6 @@ curl -s -H "Authorization: Bearer $TOKEN" "$BASE/v1/events"
 
 ---
 
-## 5. Future Integration Note (Deferred Until Standalone Is Proven)
+## 5. Integrating With `conversation_agent`
 
-Because `LocationEngine` is strictly isolated behind `src/ports.rs` (`execute`, `mutate_memory`, `sync_watch`, `ingest_telemetry`, `resolve_alert`, and `trait EventSink`), plugging this crate into any external agent host later only requires adding **one thin adapter file** at the edge—with zero rewrites to routing, H3 corridors, SQLite memory, or radar logic.
+Because `LocationEngine` is strictly isolated behind `src/ports.rs` (`execute`, `mutate_memory`, `sync_watch`, `ingest_telemetry`, `ambient_snapshot`, `resolve_alert`, and `trait EventSink`), connecting `location` to `conversation_agent` requires zero changes to core spatial code. See **`06_conversation_agent_integration.md`** for the complete bidirectional protocol (tool calls, proactive alert delivery, ambient context injection, alert withdrawal, and closed-loop resolution).

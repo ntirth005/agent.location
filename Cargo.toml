@@ -1,0 +1,45 @@
+[package]
+name = "location"
+version = "0.1.0"
+edition = "2024"
+description = "Standalone headless 2D Spatial Intelligence Engine in Rust"
+
+[lib]
+name = "location"
+path = "src/lib.rs"
+
+[[bin]]
+name = "locationd"
+path = "src/main.rs"
+
+[[bin]]
+name = "osm_ingest"
+path = "src/bin/osm_ingest.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", features = ["serde"] }
+geo = "0.33"
+h3o = { version = "0.11", features = ["geo"] }
+osmpbf = "0.3"
+polyline = "0.11"
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["trace", "limit"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+trait-variant = "0.1"
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+
+[dev-dependencies]
+futures-util = "0.3"
+tempfile = "3"
+tokio-tungstenite = "0.29"
+tower = { version = "0.5", features = ["util"] }

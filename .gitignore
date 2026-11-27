@@ -1,0 +1,9 @@
+/target
+/data
+/config.toml
+/valhalla_data/*.osm.pbf
+/valhalla_data/*.tar
+/valhalla_data/valhalla_tiles/
+*.db
+*.db-wal
+*.db-shm

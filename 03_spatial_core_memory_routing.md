@@ -23,8 +23,8 @@ PRAGMA cache_size = -16384; -- 16 MiB cap
 CREATE TABLE IF NOT EXISTS osm_pois (
     osm_id        TEXT PRIMARY KEY,        -- e.g. "node:123456789" or "way:987654"
     name          TEXT NOT NULL,
-    category      TEXT NOT NULL,           -- normalized: supermarket, pharmacy, fuel, ev_charge, cafe, mechanic, atm, hospital, bakery, hardware, landmark
-    raw_tags_json TEXT NOT NULL,           -- compact JSON subset (opening_hours, brand, phone, cuisine)
+    category      TEXT NOT NULL,           -- normalized: supermarket, pharmacy, fuel, ev_charge, food, mechanic, atm, hospital, bakery, hardware, place, transit, airport, mall, park, parking, cinema, gym, hotel, education, civic, landmark
+    raw_tags_json TEXT NOT NULL,           -- compact JSON subset (opening_hours, brand, phone, cuisine, place)
     lat           REAL NOT NULL,
     lon           REAL NOT NULL,
     h3_res9       INTEGER NOT NULL,        -- u64 stored as signed i64 (cell ~174m edge)
@@ -33,6 +33,24 @@ CREATE TABLE IF NOT EXISTS osm_pois (
 CREATE INDEX IF NOT EXISTS idx_pois_h3_res9_cat ON osm_pois(h3_res9, category);
 CREATE INDEX IF NOT EXISTS idx_pois_h3_res10 ON osm_pois(h3_res10);
 CREATE INDEX IF NOT EXISTS idx_pois_name_nocase ON osm_pois(name COLLATE NOCASE);
+
+-- 1b. External-Content FTS5 Full-Text Index (Sub-ms substring/token search over names & categories; enabled in bundled rusqlite)
+CREATE VIRTUAL TABLE IF NOT EXISTS osm_pois_fts USING fts5(
+    name,
+    category,
+    content='osm_pois',
+    content_rowid='rowid'
+);
+CREATE TRIGGER IF NOT EXISTS osm_pois_ai AFTER INSERT ON osm_pois BEGIN
+    INSERT INTO osm_pois_fts(rowid, name, category) VALUES (new.rowid, new.name, new.category);
+END;
+CREATE TRIGGER IF NOT EXISTS osm_pois_ad AFTER DELETE ON osm_pois BEGIN
+    INSERT INTO osm_pois_fts(osm_pois_fts, rowid, name, category) VALUES('delete', old.rowid, old.name, old.category);
+END;
+CREATE TRIGGER IF NOT EXISTS osm_pois_au AFTER UPDATE ON osm_pois BEGIN
+    INSERT INTO osm_pois_fts(osm_pois_fts, rowid, name, category) VALUES('delete', old.rowid, old.name, old.category);
+    INSERT INTO osm_pois_fts(rowid, name, category) VALUES (new.rowid, new.name, new.category);
+END;
 
 -- 2. Private Overlay (Personal Ground Truth — ALWAYS read BEFORE public OSM!)
 CREATE TABLE IF NOT EXISTS private_overlay (
@@ -124,6 +142,35 @@ CREATE TABLE IF NOT EXISTS regret_log (
     corridor_hash TEXT NOT NULL,
     recorded_at   INTEGER NOT NULL
 );
+
+-- 9. Lazy External Geocode Cache (30-day TTL for arbitrary street addresses)
+CREATE TABLE IF NOT EXISTS geocode_cache (
+    query_norm    TEXT PRIMARY KEY,        -- lowercased trimmed query
+    display_name  TEXT NOT NULL,
+    locality      TEXT,
+    lat           REAL NOT NULL,
+    lon           REAL NOT NULL,
+    fetched_at    INTEGER NOT NULL,
+    expires_at    INTEGER NOT NULL
+);
+
+-- 10. Compact Personal Trip Log (Enables "Where was I yesterday?" / weekly distance recall)
+CREATE TABLE IF NOT EXISTS trip_log (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    trip_id       TEXT NOT NULL UNIQUE,
+    vehicle       TEXT NOT NULL,
+    origin_label  TEXT NOT NULL,
+    dest_label    TEXT NOT NULL,
+    origin_lat    REAL NOT NULL,
+    origin_lon    REAL NOT NULL,
+    dest_lat      REAL NOT NULL,
+    dest_lon      REAL NOT NULL,
+    started_at    INTEGER NOT NULL,
+    ended_at      INTEGER NOT NULL,
+    duration_s    REAL NOT NULL,
+    distance_km   REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trip_log_ended ON trip_log(ended_at DESC);
 ```
 
 ---
@@ -170,23 +217,31 @@ Before calling `/route`, query `private_overlay` for active rules matching:
 
 Map `avoid_point` rows into Valhalla `exclude_locations: [{"lat": ..., "lon": ...}]` and `avoid_polygon` rows into `exclude_polygons: [[[lon, lat], ...]]`.
 
+**Spatial Pre-Filtering & Valhalla Limit Guard:**
+Valhalla enforces a hard cap on `exclude_locations` (default 50 points) and polygon count/perimeter. Before sending exclusions to `/route`, `executor.rs` **MUST** spatially pre-filter candidate exclusion points/polygons to the origin–destination bounding box expanded by a `0.05°` (~5.5 km) margin, prioritize severe closures and weather/flood tags over minor surface notes, and cap `exclude_locations` at `50` entries so accumulated overlay/pothole history never triggers a Valhalla `400` error.
+
 ---
 
 ## 4. Single-Shot Declarative Intent Compiler (`src/executor.rs`)
 
 When `LocationEngine::execute(intent)` runs, it compiles the entire mission in one deterministic pass:
 
-1. **Resolve Origin:**
-   * If `origin` is omitted or `"live_gps"`, read the latest valid GPS fix from `radar.rs`.
-   * Otherwise parse `"lat,lon"`, check `private_overlay` (`rule_type = 'place_alias'`) first, then `osm_pois` name search.
-2. **Resolve Destination (for `action == "route"`):**
-   * Check `private_overlay` aliases first (e.g., `"home"`, `"office"`, `"my mechanic"`).
-   * If omitted, check `radar.rs` for an active inferred destination (confidence $\ge 75\%$). If none exists, return `EngineError::BadArgs`.
-   * Fallback to `"lat,lon"` or local `osm_pois` name search sorted by proximity to origin.
+1. **Fast-Path Non-Routing Actions:**
+   * `action == "snapshot"`: returns enriched `AmbientContext` (including nearest `locality` and `nearest_landmark` via H3 lookup).
+   * `action == "trip_history"`: queries `trip_log` for the last `history_days` (default `7`), returning compact per-trip summaries plus total distance and trip count.
+   * `action == "search_nearby"`: resolves `origin`, expands H3 Res 9 `grid_disk(k)` covering `radius_m` (default `2000 m`), filters by `category` / FTS5 `query`, joins `private_overlay` boosts & `web_cache`, ranks top candidates via Valhalla `/sources_to_targets` (one-to-many travel time), and returns the top `limit` (default `5`) stops without mutating active guidance.
+2. **Resolve Origin & Destination (`route`, `eta`, `search_corridor`, `isochrone`):**
+   * `"live_gps"` (or omitted `origin`): read latest valid GPS fix from `radar.rs`.
+   * `"lat,lon"`: parse coordinates directly.
+   * **Priority 1 — Private Overlay:** exact/case-insensitive match on `private_overlay.target_label` (including auto-maintained `"last_parked"`, `"Home"`, `"Office"`, `"My Mechanic"`).
+   * **Priority 2 — Local SQLite FTS5 (`osm_pois_fts`):** multi-token prefix/substring match over `osm_pois` (covering neighborhoods, transit stations, airports, malls, parks, and POIs), ranked by FTS5 relevance + proximity to origin.
+   * **Priority 3 — Lazy Geocoder Fallback:** if local lookup misses and `allow_web_lookup == true`, check `geocode_cache` (`expires_at > now`) then call `GeocoderProvider` (2 s timeout) and cache for 30 days.
+   * If `destination` is omitted for `route`/`eta`, check `radar.rs` for an active inferred destination (confidence $\ge 75\%$). If none exists, return `EngineError::BadArgs`.
 3. **Assemble Exclusions & Costing:**
-   * Merge vehicle profile + active `private_overlay` exclusions + live traffic closures from `feeds/traffic.rs` + live rain triggers from `feeds/weather_aqi.rs`.
-4. **Compute Base Route(s):**
+   * Merge vehicle profile + spatially pre-filtered & 50-point capped `private_overlay` exclusions + live traffic closures from `feeds/traffic.rs` + live rain triggers from `feeds/weather_aqi.rs`.
+4. **Compute Base Route(s) & Future-Time Adjustment (`depart_at` / `arrive_by`):**
    * Call Valhalla `/route` with `alternates: 2`.
+   * If `depart_at` or `arrive_by` is provided, apply Tier 2 `edge_speed_history` congestion multiplier for that `(day_of_week, slot_5min)` to adjust duration; when `arrive_by` is set, compute `recommended_depart_local = arrive_by - adjusted_duration`.
    * If `aqi_aware == true` (Phase 2), score each alternate using the BreathBudget objective:
      $$J(r) = T(r) + \lambda \cdot \sum_{k \in r} \text{PM}_{2.5}(k) \cdot \Delta t_k$$
      where $T(r)$ is travel time in minutes and $\lambda$ is the configurable exposure weight.
@@ -198,8 +253,9 @@ When `LocationEngine::execute(intent)` runs, it compiles the entire mission in o
    * Reject candidates exceeding `max_detour_min`.
    * If `allow_web_lookup == true` and top 3 candidates have a `web_cache` miss (or expired TTL), fire concurrent enrichment with a hard **2,500 ms** timeout; drop any shop confirmed closed.
    * Sequence multi-stop requests via `vrp.rs` (Phase 1: deterministic `first`/`last` + greedy minimal detour; Phase 2: exact time-window branch-and-bound).
-6. **Compile Compact `SpatialResult`:**
-   * Re-route final ordered waypoints via Valhalla `/route`, update the Radar's active guided route, and return the compact `SpatialResult` defined in Document 02.
+6. **Compile Compact `SpatialResult` (No Accidental Guidance Hijack):**
+   * Re-route final ordered waypoints via Valhalla `/route`.
+   * Update the Radar's active guided route **ONLY** when `action == "route"` and `start_guidance == true` (so `action == "eta"` or preview calls never overwrite an active trip). Return the compact `SpatialResult` defined in Document 02.
 
 ---
 

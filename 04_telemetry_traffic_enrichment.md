@@ -42,31 +42,40 @@ Every request **MUST** include `Authorization: Bearer <config.server.bearer_toke
 The Radar runs as an async actor receiving validated fixes via `tokio::sync::mpsc::channel(64)` and pushing outputs exclusively to `Arc<dyn EventSink>`.
 
 ### 2.1 Motion State Machine
-* **`STATIONARY`:** Speed $< 1.0\text{ m/s}$ for $> 90\text{ s}$. Closes active trip, commits compressed H3 trail to `habit_trips`, logs regret ratio (Phase 2), and calls `sink.publish_ambient(...)`.
-* **`MOVING_GUIDED`:** Active route set via `LocationEngine::execute` (or spliced via `resolve_alert`).
+* **`STATIONARY`:** Speed $< 1.0\text{ m/s}$ for $> 90\text{ s}$. Closes active trip, commits compressed H3 trail to `habit_trips`, writes a compact summary row to `trip_log`, auto-upserts `"last_parked"` in `private_overlay` when ending a `two_wheeler` or `car` trip, logs regret ratio (Phase 2), and calls `sink.publish_ambient(...)`.
+* **`MOVING_GUIDED`:** Active route set via `LocationEngine::execute` (`start_guidance: true`) or spliced via `resolve_alert`.
 * **`MOVING_FREE_ROAM`:** Moving ($> 2.0\text{ m/s}$ for $> 30\text{ s}$) with no explicit destination.
 
 ### 2.2 Per-Tick Pipeline (Target Latency: $< 20\text{ ms}$)
 1. **Map-Matching (Throttled):** Every 10 seconds (or 150 m moved), call Valhalla `/trace_attributes` (`shape_match: "map_snap"`) with the last 5 fixes to get snapped road name, OSM `way_id`, and heading.
 2. **Offline Speed Learning (Tier 2 Traffic):** Update `edge_speed_history` per matched `way_id` using EWMA ($\alpha = 0.25$):
    $$v_{\text{new}} = 0.25 \cdot v_{\text{observed}} + 0.75 \cdot v_{\text{prev}}$$
-3. **Silent Ambient Context Publish:** Every 15 seconds while moving (or immediately on state transitions like `rain_hazard` flipping), call `sink.publish_ambient(snapshot)` carrying motion state, vehicle, speed, current road, active/inferred destination, ETA, rain hazard flag, and `hands_free_recommended: speed_kph > 15`.
-4. **Zero-Input Destination Inference (`MOVING_FREE_ROAM`):**
+3. **Speed-Adaptive Turn-by-Turn & Deceleration Guidance (`src/navigation.rs`, when `MOVING_GUIDED`):**
+   * Projects live `(lat, lon)` orthogonally onto the active guided polyline to measure true along-route distance to the next maneuver, automatically skipping `Depart` and advancing past completed junctions ($> 20\text{ m}$ past).
+   * Assigns vehicle- and sharpness-aware target turn speeds (`two_wheeler` / `car`: `15 km/h` for sharp/U-turns, `20 km/h` for left/right/roundabout turns, `35 km/h` for slight turns/ramps, `5 km/h` for arrival; `None` for `walk`/`run`).
+   * Computes a dynamic braking envelope from live speed $v$:
+     $$d_{\text{brake}} = \frac{\max(0, v^2 - v_{\text{turn}}^2)}{2 \cdot a_{\text{comfort}}}$$
+     using comfortable dry deceleration $a_{\text{comfort}} = 1.8\text{ m/s}^2$ (`two_wheeler`) or $2.2\text{ m/s}^2$ (`car`), scaled by a $0.72\times$ wet-road traction multiplier whenever `rain_hazard_active == true`, plus a $4.5\text{ s}$ reaction + voice-preview window.
+   * Updates `AmbientContext.next_turn` (`UpcomingTurn`) including back-to-back turn lookahead (`then_direction` when a follow-up maneuver lies within `250 m`).
+   * Emits deterministic UUIDv5 `NAVIGATION_CUE` alerts (`"{trip_id}:NAVIGATION_CUE:maneuver_{index}:{stage}"`, `requires_action: false`) across stages `prepare`, `slow_down`, `turn_now`, and `arrived`, escalating urgency from `"timely_window"` to `"critical_interrupt"` if live speed leaves a tight braking margin. Automatically withdraws prior maneuver cues via `sink.withdraw_alert(..., "passed_turn")` (or `"route_updated"` on route change/splice).
+4. **Silent Ambient Context Publish:** Every 15 seconds while moving (or immediately on state transitions like `rain_hazard` flipping), call `sink.publish_ambient(snapshot)` carrying motion state, vehicle, speed, current road, nearest `locality` (from local `osm_pois` `category = 'place'`), `nearest_landmark` (within 250 m), active/inferred destination, ETA, `next_turn` (when guided), rain hazard flag, and `hands_free_recommended: speed_kph > 15`.
+5. **Zero-Input Destination Inference (`MOVING_FREE_ROAM`):**
    * After $\ge 4$ distinct H3 Res 9 cells ($\sim 60\text{--}90\text{ s}$), query `habit_trips` matching `(origin_h3_8, time_bucket ± 2, weekday_mask)`.
-   * Score prefix overlap:
-     $$\text{confidence} = \frac{|P_{\text{live}} \cap P_{\text{hist}}|}{|P_{\text{live}}|} \cdot \frac{\text{trip\_count}}{\sum \text{trip\_count}}$$
-   * At `confidence >= 0.75`, lock `inferred_destination`, project a silent Valhalla route corridor, and emit a `TRIP_INFERRED` alert (`urgency: "silent_log"`).
-5. **Lookahead Corridor Projection:**
+   * For each candidate trip $i$, compute prefix overlap $O_i = \frac{|P_{\text{live}} \cap P_{\text{hist},i}|}{|P_{\text{live}}|}$ and Bayesian posterior weight over overlapping candidates:
+     $$\text{posterior}_i = \frac{O_i \cdot \text{trip\_count}_i}{\sum_{j} O_j \cdot \text{trip\_count}_j}, \quad \text{confidence}_i = O_i \cdot \text{posterior}_i$$
+     *(Normalizing by overlap-weighted counts prevents two equally frequent diverging commutes from being permanently capped at $0.50$ once the live trajectory diverges onto one branch.)*
+   * At `O_i >= 0.75` and `confidence_i >= 0.75`, lock `inferred_destination`, project a silent Valhalla route corridor, and emit a `TRIP_INFERRED` alert (`urgency: "silent_log"`).
+6. **Lookahead Corridor Projection:**
    * Guided or inferred destination: project `corridor_lookahead_m` (1,500 m) along the remaining polyline into H3 Res 9 cells + 1-ring disk.
    * Free-roam: project forward cone (`heading_deg ± 30°`, `free_roam_lookahead_m = 1,000 m`) into H3 Res 9 cells.
-6. **Watch Intersection, Freshness & Stale Withdrawal:**
+7. **Watch Intersection, Freshness & Stale Withdrawal:**
    * Load non-expired `active_watches`. If empty, skip POI lookups completely.
    * Intersect corridor H3 cells with `osm_pois` + `private_overlay`. Verify exact detour $\le$ `max_detour_m` and `poi_cooldown_min` (45 min).
    * Check `web_cache` (async lazy lookup on miss, 2.5 s timeout). If not confirmed closed, emit `CORRIDOR_MATCH` via `sink.emit_alert(...)` with:
      * Deterministic UUIDv5 `alert_id` over `"{trip_id}:CORRIDOR_MATCH:{watch_id}:{poi_id}"`
      * `expires_at = now + 120`, `urgency = "timely_window"`, and `spoken_brief` ($\le 12$ words)
-   * **Automatic Stale Withdrawal:** Track active unanswered `CORRIDOR_MATCH` alerts with their POI coordinates. If the user passes the POI (distance starts increasing and exceeds `200 m` behind current heading) before `resolve_alert` arrives, call `sink.withdraw_alert(&alert_id, "passed_poi")`.
-7. **Closed-Loop Resolution (`LocationEngine::resolve_alert`):**
+   * **Automatic Stale Withdrawal:** Track active unanswered `CORRIDOR_MATCH` alerts with their POI coordinates. Compute the signed along-track projection of `(poi - user)` onto the user's unit heading vector (in meters). When the POI is behind the user (`along_track_m < -200.0`) or `now >= expires_at` before `resolve_alert` arrives, call `sink.withdraw_alert(&alert_id, "passed_poi")` (or `"expired"`).
+8. **Closed-Loop Resolution (`LocationEngine::resolve_alert`):**
    * `outcome == "approved"` $\implies$ immediately splice the POI into the active Valhalla route as the next waypoint, update `MOVING_GUIDED`, and return the revised ETA summary.
    * `outcome == "rejected"` $\implies$ suppress that `poi_id` for 4 hours for the current watch.
    * `outcome == "ignored" | "expired"` $\implies$ keep default 45-minute cooldown.
@@ -115,6 +124,21 @@ pub trait LocalWebEnricher: Sync {
 
 * **Implementations:** `OfflineWebEnricher` (default, parses OSM `opening_hours`), `SearxngEnricher`, `SearchApiEnricher` (Brave / Gemini Search Grounding).
 * **Cache Rules:** Check SQLite `web_cache` (`expires_at > now`). On miss, wrap `enrich_poi` in a hard `2,500 ms` timeout; degrade gracefully to OSM metadata on failure. Cache hits for `cache_ttl_days` (30 days).
+
+### 4.1 Optional Lazy Address Geocoder (`src/feeds/geocoder.rs`)
+
+```rust
+#[trait_variant::make(GeocoderProvider: Send)]
+pub trait LocalGeocoderProvider: Sync {
+    async fn geocode(
+        &self,
+        query: &str,
+        bias: Option<(f64, f64)>,
+    ) -> anyhow::Result<Option<GeocodedPlace>>;
+}
+```
+* **Implementations:** `NoopGeocoder` (default offline), `PhotonGeocoder` (`https://photon.komoot.io/api` with `lat`/`lon` location bias), and `NominatimGeocoder` (`https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1` enforcing a hard **1 req/s** rate limit and custom `User-Agent` header per OSM Foundation policy).
+* **Cache Rules:** Always check `geocode_cache` (`expires_at > now`) before network calls; cache resolved coordinates for `cache_ttl_days` (30 days) with a hard `2,000 ms` timeout.
 
 ---
 

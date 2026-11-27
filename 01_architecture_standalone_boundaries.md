@@ -86,10 +86,10 @@ Use `trait-variant` (`#[trait_variant::make(EventSink: Send)]`) so background ta
 ```rust
 #[trait_variant::make(EventSink: Send)]
 pub trait LocalEventSink: Sync + 'static {
-    /// Proactive alert (CORRIDOR_MATCH, HAZARD_ALERT, TRIP_INFERRED, GEOFENCE_ACTION).
+    /// Proactive alert (CORRIDOR_MATCH, HAZARD_ALERT, TRIP_INFERRED, GEOFENCE_ACTION, NAVIGATION_CUE).
     async fn emit_alert(&self, alert: SpatialAlert);
 
-    /// Retracts a previously emitted pending alert (e.g., user drove past the shop).
+    /// Retracts a previously emitted pending alert (e.g., user drove past the shop or turn).
     async fn withdraw_alert(&self, alert_id: &str, reason: &str);
 
     /// Silent periodic ambient context update (non-interrupting state for external consumers).
@@ -100,6 +100,12 @@ In standalone mode, wire a `CompositeSink` that writes every alert to:
 1. Structured `tracing` logs (human-readable terminal output),
 2. An in-memory bounded ring buffer (`VecDeque<SpatialAlert>`, capacity 100) queryable via `GET /v1/events`, and
 3. An optional HTTP webhook URL (`config.events.webhook_url`) if configured.
+
+### 2.3 Optional UI / HUD Wrapper Boundary
+The `location` crate and `locationd` daemon are strictly **headless by design** (zero bundled UI framework, map renderer, or browser runtime). Instead, the engine exposes structured navigation state so any optional external UI/HUD wrapper (mobile screen, web HUD, handlebar display, or voice assistant) can render live guidance without modifying the Rust core:
+* **Route Geometry & Maneuvers:** `SpatialResult` returns `encoded_polyline6` plus structured `maneuvers` (`direction`, `instruction`, `street_name`, `lat`/`lon`, `length_m`, `recommended_turn_speed_kph`).
+* **Live Turn-Ahead State:** `GET /v1/snapshot` (and `EventSink::publish_ambient`) includes `next_turn` (`UpcomingTurn`) with live distance, ETA, braking distance, deceleration advisory, wet-road margin flag, and back-to-back `then_direction`.
+* **Event Stream:** `GET /v1/events` (and optional webhook) delivers timed `NAVIGATION_CUE`, `CORRIDOR_MATCH`, `HAZARD_ALERT`, and `GEOFENCE_ACTION` events with concise `spoken_brief` strings.
 
 ---
 
@@ -142,17 +148,20 @@ location/
 │   ├── valhalla.rs               # Loopback HTTP client + precision-6 polyline codec
 │   ├── executor.rs               # Single-Shot Declarative Spatial Intent Compiler
 │   ├── vrp.rs                    # Phase 2: Time-window & precedence multi-stop solver
-│   ├── radar.rs                  # Lookahead Radar actor: map-match, H3 corridor, habit inference, watch match
+│   ├── navigation.rs             # Speed-adaptive turn-by-turn & deceleration guidance engine
+│   ├── radar.rs                  # Lookahead Radar actor: map-match, H3 corridor, habit inference, watch match, TBT cues
 │   ├── geofence.rs               # Phase 2: Dynamic ETA threshold automations
 │   ├── feeds/
-│   │   ├── mod.rs                # Traits: TrafficProvider, WeatherAqiProvider, WebEnricher
+│   │   ├── mod.rs                # Traits: TrafficProvider, WeatherAqiProvider, WebEnricher, GeocoderProvider
 │   │   ├── traffic.rs            # TomTom/HERE/Mappls corridor poller + SQLite predicted speeds
 │   │   ├── weather_aqi.rs        # Open-Meteo rain hazard + BreathBudget AQI scorer
-│   │   └── enricher.rs           # Lazy web enricher (SearXNG / Brave / Gemini Search) + 30-day TTL cache
+│   │   ├── enricher.rs           # Lazy web enricher (SearXNG / Brave / Gemini Search) + 30-day TTL cache
+│   │   └── geocoder.rs           # Optional lazy address geocoder (Noop / Photon / Nominatim) + 30-day SQLite cache
 │   └── bin/
-│       └── osm_ingest.rs         # Pure-Rust .osm.pbf -> SQLite H3 POI builder
+│       └── osm_ingest.rs         # Pure-Rust .osm.pbf -> SQLite H3 + FTS5 POI/place builder
 └── tests/
     ├── spatial_pipeline.rs       # End-to-end engine, radar, watch, overlay & VRP tests
+    ├── turn_by_turn_speed_guidance.rs # Braking envelope, speed/rain deceleration cues & passed-turn withdrawal
     └── fixtures/
         └── sample_trace.json     # Synthetic GPS trace for deterministic radar testing
 ```
@@ -181,6 +190,8 @@ free_roam_cone_deg = 30.0
 free_roam_lookahead_m = 1000.0
 habit_confidence_threshold = 0.75
 poi_cooldown_min = 45
+fuel_range_km = 250.0
+fuel_reserve_km = 40.0
 
 [events]
 ring_buffer_capacity = 100
@@ -192,6 +203,7 @@ traffic_api_key_env = "TRAFFIC_API_KEY"
 traffic_poll_interval_s = 240
 weather_aqi_enabled = true
 rain_flood_threshold_mm_hr = 10.0
+aqi_exposure_lambda = 0.05
 
 [enrichment]
 provider = "noop"                          # "noop" | "searxng" | "brave" | "gemini_grounding"
@@ -199,6 +211,13 @@ endpoint_url = ""
 api_key_env = "ENRICH_API_KEY"
 cache_ttl_days = 30
 request_timeout_ms = 2500
+
+[geocoding]
+provider = "noop"                          # "noop" | "photon" | "nominatim"
+endpoint_url = ""                          # Override for self-hosted Photon/Nominatim
+user_agent = "locationd/0.1 (local-personal-assistant)"
+cache_ttl_days = 30
+request_timeout_ms = 2000
 ```
 
 ---

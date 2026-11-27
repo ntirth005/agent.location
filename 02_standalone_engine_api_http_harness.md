@@ -33,6 +33,7 @@ All endpoints (except `GET /health`) **MUST** require `Authorization: Bearer <co
   "vehicle": "two_wheeler",
   "origin": "live_gps",
   "destination": "home",
+  "start_guidance": true,
   "stops": [
     {
       "category": "pharmacy",
@@ -45,6 +46,13 @@ All endpoints (except `GET /health`) **MUST** require `Authorization: Bearer <co
       "order": "last"
     }
   ],
+  "category": null,
+  "query": null,
+  "radius_m": null,
+  "limit": null,
+  "depart_at": null,
+  "arrive_by": null,
+  "history_days": null,
   "avoid_tags": ["waterlogged_rain", "pothole_severe"],
   "max_detour_min": 8.0,
   "time_budget_min": null,
@@ -53,10 +61,14 @@ All endpoints (except `GET /health`) **MUST** require `Authorization: Bearer <co
 }
 ```
 
-* **`action` (required):** `"route" | "search_corridor" | "snapshot" | "isochrone"`
+* **`action` (required):** `"route" | "eta" | "search_corridor" | "search_nearby" | "snapshot" | "isochrone" | "trip_history"`
 * **`vehicle` (optional, default from config):** `"two_wheeler" | "car" | "walk" | "run"`
-* **`origin` (optional, default `"live_gps"`):** `"live_gps"`, a Private Overlay alias (`"office"`), `"lat,lon"`, or POI name.
-* **`destination` (optional):** Alias, `"lat,lon"`, POI name, or omitted to use the Radar's active inferred destination.
+* **`origin` (optional, default `"live_gps"`):** `"live_gps"`, `"last_parked"`, a Private Overlay alias (`"office"`), `"lat,lon"`, or place/POI name (resolved via FTS5 + optional cached geocoder).
+* **`destination` (optional):** Alias (`"home"`, `"last_parked"`), `"lat,lon"`, place/POI name, or omitted to use the Radar's active inferred destination.
+* **`start_guidance` (optional, default `false`):** Only when `action == "route"` **and** `start_guidance == true` does `LocationEngine` update the Radar's active guided route. Casual ETA checks (`action == "eta"` or `start_guidance == false`) **never** hijack an active guided trip.
+* **`category` / `query` / `radius_m` / `limit` (optional, for `search_nearby`):** Radial H3 `grid_disk` discovery around `origin` (default `radius_m: 2000`, `limit: 5`) ranked by real Valhalla travel time, `open_now`, and Private Overlay preference.
+* **`depart_at` / `arrive_by` (optional, `"HH:MM"` local or ISO-8601):** Adjusts ETA using Tier 2 `edge_speed_history` multipliers for that weekday/5-min slot; when `arrive_by` is set, returns `recommended_depart_local`.
+* **`history_days` (optional, for `trip_history`, default `7`):** Queries compact `trip_log` history (distance totals + recent trips).
 * **`stops` (optional):** Array of `{ category, query?, order?: "any"|"first"|"last", before_hhmm? }`.
 
 **Compact `SpatialResult` Response (Never dump raw multi-megabyte GeoJSON):**
@@ -70,6 +82,7 @@ All endpoints (except `GET /health`) **MUST** require `Authorization: Bearer <co
   "total_duration_min": 24.0,
   "total_distance_km": 11.2,
   "eta_local": "19:42",
+  "recommended_depart_local": null,
   "hazards_avoided": ["Andheri Subway (waterlogged_rain)"],
   "selected_stops": [
     {
@@ -96,9 +109,40 @@ All endpoints (except `GET /health`) **MUST** require `Authorization: Bearer <co
     "Keep left onto Western Express Hwy (6.4 km)",
     "Exit left toward Apollo Pharmacy (400 m)"
   ],
-  "encoded_polyline6": "..."
+  "maneuvers": [
+    {
+      "index": 0,
+      "direction": "depart",
+      "instruction": "Head north on Link Road",
+      "street_name": "Link Road",
+      "length_m": 1200.0,
+      "time_s": 135.0,
+      "begin_shape_index": 0,
+      "end_shape_index": 18,
+      "lat": 19.0760,
+      "lon": 72.8777,
+      "recommended_turn_speed_kph": null
+    },
+    {
+      "index": 1,
+      "direction": "left",
+      "instruction": "Turn left onto Western Express Hwy",
+      "street_name": "Western Express Hwy",
+      "length_m": 6400.0,
+      "time_s": 540.0,
+      "begin_shape_index": 18,
+      "end_shape_index": 95,
+      "lat": 19.0868,
+      "lon": 72.8777,
+      "recommended_turn_speed_kph": 20.0
+    }
+  ],
+  "encoded_polyline6": "...",
+  "trips": []
 }
 ```
+* **`maneuvers` (structured):** Mirrors `next_maneuvers` with typed `direction` (`depart`, `straight`, `slight_left`, `left`, `sharp_left`, `slight_right`, `right`, `sharp_right`, `u_turn_left`, `u_turn_right`, `roundabout`, `merge`, `ramp_left`, `ramp_right`, `arrive`), junction coordinates, and safe `recommended_turn_speed_kph` so both the Radar's speed-adaptive turn guidance and any optional HUD/map wrapper share one source of truth.
+* **Live Turn State (`GET /v1/snapshot`):** While `MOVING_GUIDED`, `AmbientContext` includes `next_turn` (`UpcomingTurn`: `maneuver_index`, `direction`, `instruction`, `street_name`, `distance_m`, `eta_s`, `turn_lat`, `turn_lon`, `recommended_speed_kph`, `should_slow_down`, `braking_distance_m`, `wet_road_margin`, `stage`, `deceleration_advisory`, and optional back-to-back `then_direction`).
 
 ---
 
@@ -108,15 +152,25 @@ All endpoints (except `GET /health`) **MUST** require `Authorization: Bearer <co
 {
   "op": "add_avoid_rule",
   "target": "Andheri Subway",
+  "rule_type": "avoid_point",
+  "osm_id": null,
   "lat": 19.1197,
   "lon": 72.8468,
+  "polygon": null,
   "note": "Floods quickly during heavy monsoon rain",
   "tags": ["waterlogged_rain"],
   "valid_hours": null,
-  "weight_delta": -100.0
+  "weight_delta": -100.0,
+  "eta_threshold_min": null,
+  "min_speed_kph": null,
+  "webhook_action": null
 }
 ```
 * **`op` (required):** `"upsert_note" | "add_avoid_rule" | "set_geofence" | "delete" | "list"`
+* **Rule-Type Inference Defaults:**
+  * `upsert_note`: defaults `rule_type` to `"poi_note"` when `osm_id` is present, or `"place_alias"` when `lat`/`lon` are provided without `osm_id` (so `"Home"` saved via `upsert_note` immediately resolves as a routable alias).
+  * `add_avoid_rule`: defaults `rule_type` to `"avoid_polygon"` when `polygon` is provided, otherwise `"avoid_point"`.
+  * `set_geofence`: writes to `geofence_rules` requiring `lat`, `lon`, `eta_threshold_min`, and `webhook_action` (`min_speed_kph` defaults to `10.0`).
 * **Write-Safety Guard:** The HTTP handler reads optional header `X-Allow-Persistent-Writes` (defaults to `true` for authenticated local testing; passing `false` lets you unit-test the `EngineError::Refused` write guard). When `allow_persistent_writes == false` on any non-`list` op, `LocationEngine::mutate_memory` **MUST** reject the write with HTTP `403` / `EngineError::Refused`.
 
 ---
@@ -165,10 +219,11 @@ All endpoints (except `GET /health`) **MUST** require `Authorization: Bearer <co
   }
 }
 ```
-* **Event Types:** `CORRIDOR_MATCH`, `HAZARD_ALERT`, `TRIP_INFERRED`, `GEOFENCE_ACTION`.
+* **Event Types:** `CORRIDOR_MATCH`, `HAZARD_ALERT`, `TRIP_INFERRED`, `GEOFENCE_ACTION`, `NAVIGATION_CUE`.
 * **Urgency Tiers:** `"critical_interrupt" | "timely_window" | "deferrable" | "silent_log"`.
-* **Deterministic Anti-Nagging ID:** `alert_id` **MUST** be generated via UUIDv5 (fixed namespace UUID) over `"{trip_id}:{event}:{subject_id}:{poi_id}"`. Repeated GPS ticks approaching the same shop produce the exact same `alert_id` and are suppressed after the first emission.
-* **Automatic Stale Withdrawal:** When an unanswered `CORRIDOR_MATCH` shop falls $> 200\text{ m}$ behind the user's heading (or past `expires_at`), the Radar calls `sink.withdraw_alert(&alert_id, "passed_poi")`, marking the alert `"withdrawn"` in `GET /v1/events`.
+* **Deterministic Anti-Nagging ID:** `alert_id` **MUST** be generated via UUIDv5 (fixed namespace UUID) over `"{trip_id}:{event}:{subject_id}:{poi_id}"` (or `"{trip_id}:NAVIGATION_CUE:maneuver_{index}:{stage}"` for turn-by-turn cues). Repeated GPS ticks approaching the same shop or maneuver stage produce the exact same `alert_id` and are suppressed after the first emission.
+* **`NAVIGATION_CUE` Semantics:** Always `requires_action: false` (informational guidance). Escalates from `"timely_window"` to `"critical_interrupt"` when the rider's live speed requires immediate deceleration (`braking_margin_tight == true`).
+* **Automatic Stale Withdrawal:** When an unanswered `CORRIDOR_MATCH` shop falls $> 200\text{ m}$ behind the user's heading (or past `expires_at`), the Radar calls `sink.withdraw_alert(&alert_id, "passed_poi")`, marking the alert `"withdrawn"` in `GET /v1/events`. Likewise, when the rider passes a guided maneuver ($> 20\text{ m}$ past the junction) or the route changes/splices, active `NAVIGATION_CUE` alerts for prior maneuvers are automatically withdrawn with `"passed_turn"` or `"route_updated"`.
 
 ### 3.2 `AlertResolution` (`POST /v1/events/{alert_id}/resolve`)
 ```json

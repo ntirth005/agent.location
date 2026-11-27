@@ -1,0 +1,47 @@
+[runtime]
+worker_threads = 2
+db_path = "./data/location.db"
+valhalla_url = "http://127.0.0.1:8002"
+valhalla_timeout_ms = 1500
+default_vehicle = "two_wheeler"
+
+[server]
+bind_addr = "0.0.0.0:8765"
+bearer_token = "CHANGE_ME_STRONG_SECRET"   # Protects telemetry & control endpoints
+
+[radar]
+max_gps_accuracy_m = 75.0
+corridor_lookahead_m = 1500.0
+corridor_width_m = 150.0
+free_roam_cone_deg = 30.0
+free_roam_lookahead_m = 1000.0
+habit_confidence_threshold = 0.75
+poi_cooldown_min = 45
+fuel_range_km = 250.0
+fuel_reserve_km = 40.0
+
+[events]
+ring_buffer_capacity = 100
+webhook_url = ""                           # Optional POST target for proactive alerts
+
+[feeds]
+traffic_provider = "noop"                  # "noop" | "tomtom" | "here" | "mappls"
+traffic_api_key_env = "TRAFFIC_API_KEY"
+traffic_poll_interval_s = 240
+weather_aqi_enabled = true
+rain_flood_threshold_mm_hr = 10.0
+aqi_exposure_lambda = 0.05
+
+[enrichment]
+provider = "noop"                          # "noop" | "searxng" | "brave" | "gemini_grounding"
+endpoint_url = ""
+api_key_env = "ENRICH_API_KEY"
+cache_ttl_days = 30
+request_timeout_ms = 2500
+
+[geocoding]
+provider = "noop"                          # "noop" | "photon" | "nominatim"
+endpoint_url = ""                          # Override for self-hosted Photon/Nominatim
+user_agent = "locationd/0.1 (local-personal-assistant)"
+cache_ttl_days = 30
+request_timeout_ms = 2000
