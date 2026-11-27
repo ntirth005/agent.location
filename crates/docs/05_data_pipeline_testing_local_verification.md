@@ -109,6 +109,7 @@ Every test **MUST** pass via `cargo test` with zero external internet API keys (
 * `test_braking_envelope_scales_with_speed_turn_sharpness_and_rain` (`tests/turn_by_turn_speed_guidance.rs`): Verifies speed-scaled braking distance, tighter target speeds for sharp vs. slight turns, and longer wet-road lead margins under `rain_hazard_active`.
 * `test_speed_adaptive_left_turn_slow_down_turn_now_and_passed_withdrawal` (`tests/turn_by_turn_speed_guidance.rs`): Replays a live GPS trace approaching a left turn at 54 km/h, asserting `AmbientContext.next_turn`, deterministic `NAVIGATION_CUE` stages (`slow_down` $\to$ `turn_now`), and automatic `"passed_turn"` withdrawal once past the junction.
 * `test_wet_road_rain_prompts_earlier_deceleration_and_escalates_critical_when_too_fast` (`tests/turn_by_turn_speed_guidance.rs`): Confirms wet-road mode triggers earlier deceleration advisories and escalates `NAVIGATION_CUE` urgency to `critical_interrupt` when approaching a sharp turn too fast.
+* `tests/saiy_agent_link_integration.rs` (7 tests): Verifies `0750`/`0600` runtime/socket permissions, `PidLock` exclusivity, `SO_PEERCRED` UDS framing, `AgentCard` bounds, wire version negotiation, tightening-only `CallContext` memory write guard, `request_id` LRU + in-flight idempotency, `SaiyEventSink` (`announce`/`ask`/`withdraw_interaction`/retry queue/expired `NAVIGATION_CUE` drop), typed-only `board.sock` hygiene, and closed-loop grocery watch approval splicing over `location.sock` ↔ `agent.sock` + `board.sock`.
 
 ---
 

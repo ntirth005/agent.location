@@ -1,0 +1,8 @@
+{
+  "name": "Saiy Location Engine Workbench",
+  "description": "Interactive Gemini agent and spatial HUD testbench connected live to the pure-Rust locationd daemon over Saiy Unix domain sockets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

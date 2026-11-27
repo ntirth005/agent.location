@@ -263,9 +263,13 @@ async fn process_fix<S: EventSink>(
         }
     }
 
-    // 1b. Accumulate Fuel/EV distance & detect >3 min dwell inside a fuel/ev_charge H3 Res 10 cell.
+    // 1b. Accumulate Fuel/EV distance on genuine moving segments & detect >3 min dwell inside a fuel/ev_charge cell.
+    // Ignore stationary fixes or multi-km relocation jumps (e.g. opening the app in another city) so odometer doesn't spike.
+    const MAX_CONTIGUOUS_DRIVE_STEP_M: f64 = 5_000.0;
     if matches!(vehicle, VehicleProfile::TwoWheeler | VehicleProfile::Car)
+        && fix.speed_mps >= 1.0
         && step_m > 0.0
+        && step_m <= MAX_CONTIGUOUS_DRIVE_STEP_M
         && let Ok(mut rt) = ctx.runtime.write()
     {
         rt.distance_since_refuel_km += step_m / 1000.0;

@@ -142,6 +142,9 @@ location/
 │   ├── ports.rs                  # EventSink trait + EngineError
 │   ├── types.rs                  # SpatialIntent, SpatialResult, MemoryMutation, SpatialAlert, TelemetryFix
 │   ├── sinks.rs                  # Standalone sinks: tracing logger, ring buffer, optional webhook POST
+│   ├── agent_link.rs             # Saiy UDS agent_link server (location.sock, SO_PEERCRED, AgentCard, idempotency)
+│   ├── saiy_sink.rs              # Saiy EventSink adapter (announce/ask/withdraw_interaction to agent.sock)
+│   ├── board.rs                  # Thin Saiy board.sock client (typed [namespaces.location] keys only)
 │   ├── http_api.rs               # Axum 0.8 local control API (/v1/execute, /v1/memory, /v1/watches, /v1/events)
 │   ├── telemetry.rs              # Axum 0.8 mobile GPS/IMU intake (POST /v1/telemetry + WebSocket)
 │   ├── memory.rs                 # SQLite WAL: osm_pois, private_overlay, watches, web_cache, habit_trips
@@ -162,6 +165,7 @@ location/
 └── tests/
     ├── spatial_pipeline.rs       # End-to-end engine, radar, watch, overlay & VRP tests
     ├── turn_by_turn_speed_guidance.rs # Braking envelope, speed/rain deceleration cues & passed-turn withdrawal
+    ├── saiy_agent_link_integration.rs # Saiy location.sock <-> agent.sock + board.sock UDS contract tests
     └── fixtures/
         └── sample_trace.json     # Synthetic GPS trace for deterministic radar testing
 ```

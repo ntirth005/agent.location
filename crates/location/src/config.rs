@@ -15,6 +15,7 @@ pub struct AppConfig {
     pub feeds: FeedsConfig,
     pub enrichment: EnrichmentConfig,
     pub geocoding: GeocodingConfig,
+    pub saiy: SaiyConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,6 +170,32 @@ impl Default for GeocodingConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SaiyConfig {
+    pub enabled: bool,
+    pub runtime_dir: String,
+    pub socket_name: String,
+    pub pid_file: String,
+    pub agent_socket: String,
+    pub board_socket: String,
+    pub queue_capacity: usize,
+}
+
+impl Default for SaiyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            runtime_dir: String::new(),
+            socket_name: "location.sock".to_string(),
+            pid_file: "location.pid".to_string(),
+            agent_socket: "agent.sock".to_string(),
+            board_socket: "board.sock".to_string(),
+            queue_capacity: 1000,
+        }
+    }
+}
+
 impl AppConfig {
     pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
         let mut cfg = if let Some(p) = path {
@@ -194,6 +221,15 @@ impl AppConfig {
         }
         if let Ok(webhook) = std::env::var("LOCATION_WEBHOOK_URL") {
             cfg.events.webhook_url = webhook;
+        }
+        if let Ok(enabled) = std::env::var("LOCATION_SAIY_ENABLED") {
+            let trimmed = enabled.trim().to_ascii_lowercase();
+            cfg.saiy.enabled = matches!(trimmed.as_str(), "1" | "true" | "yes" | "on");
+        }
+        if let Ok(runtime_dir) = std::env::var("SAIY_RUNTIME_DIR")
+            && !runtime_dir.trim().is_empty()
+        {
+            cfg.saiy.runtime_dir = runtime_dir;
         }
         Ok(cfg)
     }

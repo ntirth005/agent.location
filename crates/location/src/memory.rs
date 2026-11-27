@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS osm_pois (
 CREATE INDEX IF NOT EXISTS idx_pois_h3_res9_cat ON osm_pois(h3_res9, category);
 CREATE INDEX IF NOT EXISTS idx_pois_h3_res10 ON osm_pois(h3_res10);
 CREATE INDEX IF NOT EXISTS idx_pois_name_nocase ON osm_pois(name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_pois_lat_lon ON osm_pois(lat, lon);
 
 -- 1b. External-Content FTS5 Full-Text Index
 CREATE VIRTUAL TABLE IF NOT EXISTS osm_pois_fts USING fts5(
@@ -428,8 +429,69 @@ impl MemoryStore {
         .await
     }
 
+    /// Fast bounding-box POI query backed by `idx_pois_lat_lon` for wide regional searches
+    /// (5 km -> 60 km -> 250 km) where H3 Res 9 grid disks would enumerate too many cells.
+    pub async fn query_pois_by_bbox(
+        &self,
+        min_lat: f64,
+        max_lat: f64,
+        min_lon: f64,
+        max_lon: f64,
+        categories: Vec<String>,
+        limit: usize,
+    ) -> Result<Vec<OsmPoi>, EngineError> {
+        let lim = limit.clamp(1, 500) as i64;
+        self.read_async(move |conn| {
+            let mut out = Vec::new();
+            if categories.is_empty() {
+                let mut stmt = conn.prepare(
+                    "SELECT osm_id, name, category, raw_tags_json, lat, lon, h3_res9, h3_res10
+                     FROM osm_pois
+                     WHERE lat BETWEEN ?1 AND ?2 AND lon BETWEEN ?3 AND ?4
+                     LIMIT ?5",
+                )?;
+                let rows = stmt.query_map(
+                    params![min_lat, max_lat, min_lon, max_lon, lim],
+                    map_poi_row,
+                )?;
+                for row in rows {
+                    out.push(row?);
+                }
+            } else {
+                let cat_placeholders = (0..categories.len())
+                    .map(|_| "?")
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT osm_id, name, category, raw_tags_json, lat, lon, h3_res9, h3_res10
+                     FROM osm_pois
+                     WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?
+                       AND category IN ({cat_placeholders})
+                     LIMIT ?"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(categories.len() + 5);
+                bound.push(rusqlite::types::Value::Real(min_lat));
+                bound.push(rusqlite::types::Value::Real(max_lat));
+                bound.push(rusqlite::types::Value::Real(min_lon));
+                bound.push(rusqlite::types::Value::Real(max_lon));
+                for cat in &categories {
+                    bound.push(rusqlite::types::Value::Text(cat.clone()));
+                }
+                bound.push(rusqlite::types::Value::Integer(lim));
+                let rows = stmt.query_map(rusqlite::params_from_iter(bound), map_poi_row)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Full-text substring/token search over `osm_pois_fts`, optionally filtered by category
-    /// and proximity-sorted around `bias` `(lat, lon)`.
+    /// and proximity-sorted around `bias` `(lat, lon)`. Automatically relaxes multi-word AND
+    /// queries to core-token OR queries when exact phrase tokens return 0 rows.
     pub async fn search_pois_fts(
         &self,
         query: &str,
@@ -441,34 +503,51 @@ impl MemoryStore {
         if fts_expr.is_empty() {
             return Ok(Vec::new());
         }
+        let relaxed_expr = build_relaxed_fts5_or_query(query);
         let lim = limit.clamp(1, 50) as i64;
         self.read_async(move |conn| {
-            let mut out = Vec::new();
-            if let Some(cat) = category {
-                let mut stmt = conn.prepare(
-                    "SELECT p.osm_id, p.name, p.category, p.raw_tags_json, p.lat, p.lon, p.h3_res9, p.h3_res10
-                     FROM osm_pois_fts f
-                     JOIN osm_pois p ON p.rowid = f.rowid
-                     WHERE osm_pois_fts MATCH ?1 AND p.category = ?2
-                     ORDER BY bm25(osm_pois_fts)
-                     LIMIT ?3",
-                )?;
-                let rows = stmt.query_map(params![fts_expr, cat, lim * 3], map_poi_row)?;
-                for r in rows {
-                    out.push(r?);
+            let run_fts = |expr: &str, cat: Option<&str>| -> rusqlite::Result<Vec<OsmPoi>> {
+                let mut rows_out = Vec::new();
+                if let Some(c) = cat {
+                    let mut stmt = conn.prepare(
+                        "SELECT p.osm_id, p.name, p.category, p.raw_tags_json, p.lat, p.lon, p.h3_res9, p.h3_res10
+                         FROM osm_pois_fts f
+                         JOIN osm_pois p ON p.rowid = f.rowid
+                         WHERE osm_pois_fts MATCH ?1 AND p.category = ?2
+                         ORDER BY bm25(osm_pois_fts)
+                         LIMIT ?3",
+                    )?;
+                    let rows = stmt.query_map(params![expr, c, lim * 4], map_poi_row)?;
+                    for r in rows {
+                        rows_out.push(r?);
+                    }
+                } else {
+                    let mut stmt = conn.prepare(
+                        "SELECT p.osm_id, p.name, p.category, p.raw_tags_json, p.lat, p.lon, p.h3_res9, p.h3_res10
+                         FROM osm_pois_fts f
+                         JOIN osm_pois p ON p.rowid = f.rowid
+                         WHERE osm_pois_fts MATCH ?1
+                         ORDER BY bm25(osm_pois_fts)
+                         LIMIT ?2",
+                    )?;
+                    let rows = stmt.query_map(params![expr, lim * 4], map_poi_row)?;
+                    for r in rows {
+                        rows_out.push(r?);
+                    }
                 }
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT p.osm_id, p.name, p.category, p.raw_tags_json, p.lat, p.lon, p.h3_res9, p.h3_res10
-                     FROM osm_pois_fts f
-                     JOIN osm_pois p ON p.rowid = f.rowid
-                     WHERE osm_pois_fts MATCH ?1
-                     ORDER BY bm25(osm_pois_fts)
-                     LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![fts_expr, lim * 3], map_poi_row)?;
-                for r in rows {
-                    out.push(r?);
+                Ok(rows_out)
+            };
+
+            let mut out = run_fts(&fts_expr, category.as_deref())?;
+            if out.is_empty() && !relaxed_expr.is_empty() && relaxed_expr != fts_expr {
+                out = run_fts(&relaxed_expr, category.as_deref())?;
+            }
+            if out.is_empty() && category.is_some() {
+                // If strict category filter missed a named match (e.g. a biryani spot stored under 'cafe' vs 'restaurant'),
+                // fall back to category-agnostic FTS match.
+                out = run_fts(&fts_expr, None)?;
+                if out.is_empty() && !relaxed_expr.is_empty() && relaxed_expr != fts_expr {
+                    out = run_fts(&relaxed_expr, None)?;
                 }
             }
 
@@ -1675,6 +1754,30 @@ pub fn build_safe_fts5_query(raw: &str) -> String {
         .map(|tok| format!("\"{tok}\"*"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Builds a relaxed OR FTS5 query from core tokens (stripping generic location/plural filler words)
+/// so queries like `"biryani houses"` match `"Pista House Biryani"` or `"Meghana's Biryani"`.
+pub fn build_relaxed_fts5_or_query(raw: &str) -> String {
+    const STOP_WORDS: &[&str] = &[
+        "the", "and", "for", "near", "nearby", "around", "closest", "nearest",
+        "house", "houses", "shop", "shops", "store", "stores", "place", "places",
+        "center", "centre", "point", "spot", "spots",
+    ];
+    let core: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|tok| tok.len() >= 3 && !STOP_WORDS.contains(&tok.as_str()))
+        .map(|tok| format!("\"{tok}\"*"))
+        .collect();
+    if !core.is_empty() {
+        return core.join(" OR ");
+    }
+    raw.split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| format!("\"{tok}\"*"))
+        .collect::<Vec<_>>()
+        .join(" OR ")
 }
 
 /// Validate `HH:MM-HH:MM` local time window syntax.

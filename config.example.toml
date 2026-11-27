@@ -45,3 +45,12 @@ endpoint_url = ""                          # Override for self-hosted Photon/Nom
 user_agent = "locationd/0.1 (local-personal-assistant)"
 cache_ttl_days = 30
 request_timeout_ms = 2000
+
+[saiy]
+enabled = false                            # Enable Saiy agent_link (location.sock <-> agent.sock) + board.sock
+runtime_dir = ""                           # Override runtime dir; default: $SAIY_RUNTIME_DIR -> $XDG_RUNTIME_DIR/saiy -> /tmp/saiy_uid_<uid>
+socket_name = "location.sock"
+pid_file = "location.pid"
+agent_socket = "agent.sock"
+board_socket = "board.sock"
+queue_capacity = 1000

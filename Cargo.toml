@@ -6,15 +6,47 @@ description = "Standalone headless 2D Spatial Intelligence Engine in Rust"
 
 [lib]
 name = "location"
-path = "src/lib.rs"
+path = "crates/location/src/lib.rs"
 
 [[bin]]
 name = "locationd"
-path = "src/main.rs"
+path = "crates/location/src/main.rs"
 
 [[bin]]
 name = "osm_ingest"
-path = "src/bin/osm_ingest.rs"
+path = "crates/location/src/bin/osm_ingest.rs"
+
+[[test]]
+name = "http_api_and_telemetry"
+path = "crates/location/tests/http_api_and_telemetry.rs"
+
+[[test]]
+name = "memory_and_ports"
+path = "crates/location/tests/memory_and_ports.rs"
+
+[[test]]
+name = "radar_and_external_feeds"
+path = "crates/location/tests/radar_and_external_feeds.rs"
+
+[[test]]
+name = "routing_and_intent_compiler"
+path = "crates/location/tests/routing_and_intent_compiler.rs"
+
+[[test]]
+name = "saiy_agent_link_integration"
+path = "crates/location/tests/saiy_agent_link_integration.rs"
+
+[[test]]
+name = "sensors_aqi_and_geofences"
+path = "crates/location/tests/sensors_aqi_and_geofences.rs"
+
+[[test]]
+name = "turn_by_turn_speed_guidance"
+path = "crates/location/tests/turn_by_turn_speed_guidance.rs"
+
+[[test]]
+name = "vrp_and_isochrone_prism"
+path = "crates/location/tests/vrp_and_isochrone_prism.rs"
 
 [dependencies]
 anyhow = "1"
@@ -30,13 +62,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 subtle = "2"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util"] }
 toml = "0.8"
 tower-http = { version = "0.6", features = ["trace", "limit"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 trait-variant = "0.1"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 futures-util = "0.3"

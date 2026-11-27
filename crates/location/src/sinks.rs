@@ -205,10 +205,12 @@ impl EventSink for LogWebhookSink {
     }
 }
 
-/// Standalone composite sink combining tracing/webhook delivery with an in-memory ring buffer.
+/// Composite sink combining tracing/webhook delivery, an in-memory ring buffer,
+/// and an optional Saiy `agent_link` + `board.sock` sink.
 pub struct CompositeSink {
     buffer: Arc<EventBufferSink>,
     log_webhook: LogWebhookSink,
+    saiy: Option<Arc<crate::saiy_sink::SaiyEventSink>>,
 }
 
 impl CompositeSink {
@@ -216,27 +218,53 @@ impl CompositeSink {
         Self {
             buffer,
             log_webhook: LogWebhookSink::new(webhook_url),
+            saiy: None,
+        }
+    }
+
+    pub fn with_saiy(
+        buffer: Arc<EventBufferSink>,
+        webhook_url: Option<String>,
+        saiy: Option<Arc<crate::saiy_sink::SaiyEventSink>>,
+    ) -> Self {
+        Self {
+            buffer,
+            log_webhook: LogWebhookSink::new(webhook_url),
+            saiy,
         }
     }
 
     pub fn buffer(&self) -> Arc<EventBufferSink> {
         Arc::clone(&self.buffer)
     }
+
+    pub fn saiy(&self) -> Option<Arc<crate::saiy_sink::SaiyEventSink>> {
+        self.saiy.as_ref().map(Arc::clone)
+    }
 }
 
 impl EventSink for CompositeSink {
     async fn emit_alert(&self, alert: SpatialAlert) {
         self.buffer.emit_alert(alert.clone()).await;
+        if let Some(ref saiy) = self.saiy {
+            saiy.emit_alert(alert.clone()).await;
+        }
         self.log_webhook.emit_alert(alert).await;
     }
 
     async fn withdraw_alert(&self, alert_id: &str, reason: &str) {
         self.buffer.withdraw_alert(alert_id, reason).await;
+        if let Some(ref saiy) = self.saiy {
+            saiy.withdraw_alert(alert_id, reason).await;
+        }
         self.log_webhook.withdraw_alert(alert_id, reason).await;
     }
 
     async fn publish_ambient(&self, ctx: AmbientContext) {
         self.buffer.publish_ambient(ctx.clone()).await;
+        if let Some(ref saiy) = self.saiy {
+            saiy.publish_ambient(ctx.clone()).await;
+        }
         self.log_webhook.publish_ambient(ctx).await;
     }
 }

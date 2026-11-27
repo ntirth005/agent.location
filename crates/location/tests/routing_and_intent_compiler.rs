@@ -670,3 +670,107 @@ async fn test_corridor_stops_detour_and_order() {
     let rfc_res = engine.execute(rfc_intent).await.unwrap();
     assert!(rfc_res.recommended_depart_local.is_some());
 }
+
+#[tokio::test]
+async fn test_corridor_stops_match_detour_bbox_synonyms_and_ignore_stationary_teleport_fuel() {
+    let dir = tempdir().unwrap();
+    let (valhalla_url, _mock_state) = spawn_mock_valhalla().await;
+    let (engine, _sink) = seed_engine(valhalla_url, dir.path().join("ranchi_errands.db"));
+
+    // Simulate initial stationary fix in Mumbai, then stationary pin relocation to Ranchi (~1350 km away).
+    let t0 = 1_795_800_000_000_i64;
+    engine
+        .ingest_telemetry(TelemetryFix {
+            device_id: "phone-1".to_string(),
+            ts_unix_ms: t0,
+            lat: 19.0178,
+            lon: 72.8478,
+            accuracy_m: 6.0,
+            speed_mps: 0.0,
+            heading_deg: 0.0,
+            vehicle_hint: Some(VehicleProfile::TwoWheeler),
+            imu: None,
+        })
+        .await
+        .unwrap();
+    engine
+        .ingest_telemetry(TelemetryFix {
+            device_id: "phone-1".to_string(),
+            ts_unix_ms: t0 + 70_000_000,
+            lat: 23.3500,
+            lon: 85.2700,
+            accuracy_m: 6.0,
+            speed_mps: 0.0,
+            heading_deg: 0.0,
+            vehicle_hint: Some(VehicleProfile::TwoWheeler),
+            imu: None,
+        })
+        .await
+        .unwrap();
+    engine.flush_radar().await;
+
+    assert!(
+        engine.distance_since_refuel_km() < 1e-6,
+        "stationary cross-city relocation must not consume fuel odometer, got {}",
+        engine.distance_since_refuel_km()
+    );
+
+    // Seed a flower shop tagged generically as `shop` (~2.2 km off-route) and a pharmacy (~1.8 km off-route).
+    let (fl_r9, fl_r10) = lat_lon_to_h3_i64(23.3420, 85.2910).unwrap();
+    let (ph_r9, ph_r10) = lat_lon_to_h3_i64(23.3360, 85.2860).unwrap();
+    engine
+        .memory()
+        .bulk_upsert_pois(vec![
+            OsmPoi {
+                osm_id: "node:ranchi_flower".to_string(),
+                name: "Flower Shop".to_string(),
+                category: "shop".to_string(),
+                raw_tags_json: r#"{"shop":"florist","opening_hours":"24/7"}"#.to_string(),
+                lat: 23.3420,
+                lon: 85.2910,
+                h3_res9: fl_r9,
+                h3_res10: fl_r10,
+            },
+            OsmPoi {
+                osm_id: "node:ranchi_apollo".to_string(),
+                name: "Appolo pharmcy".to_string(),
+                category: "pharmacy".to_string(),
+                raw_tags_json: r#"{"amenity":"pharmacy","opening_hours":"24/7"}"#.to_string(),
+                lat: 23.3360,
+                lon: 85.2860,
+                h3_res9: ph_r9,
+                h3_res10: ph_r10,
+            },
+        ])
+        .await
+        .unwrap();
+
+    // Route to Birsa Munda Airport with both stops using colloquial categories & generous detour.
+    let mut intent = base_intent(IntentAction::Route);
+    intent.destination = Some("23.3143,85.3217".to_string());
+    intent.max_detour_min = Some(25.0);
+    intent.stops = vec![
+        StopConstraint {
+            category: "flowers".to_string(),
+            query: None,
+            order: StopOrder::Any,
+            before_hhmm: None,
+        },
+        StopConstraint {
+            category: "pharmacy".to_string(),
+            query: Some("Appolo pharmcy".to_string()),
+            order: StopOrder::Any,
+            before_hhmm: None,
+        },
+    ];
+
+    let res = engine.execute(intent).await.unwrap();
+    assert!(res.feasible, "expected multi-stop route to be feasible: {}", res.summary);
+    assert_eq!(res.selected_stops.len(), 2, "expected both stops selected: {:?}", res.selected_stops);
+    assert!(
+        res.range_warning.is_none(),
+        "stationary cross-city relocation must not emit low-fuel warning: {:?}",
+        res.range_warning
+    );
+}
+

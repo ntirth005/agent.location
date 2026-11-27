@@ -1,3 +1,5 @@
+pub mod agent_link;
+pub mod board;
 pub mod config;
 pub mod executor;
 pub mod feeds;
@@ -7,12 +9,18 @@ pub mod memory;
 pub mod navigation;
 pub mod ports;
 pub mod radar;
+pub mod saiy_sink;
 pub mod sinks;
 pub mod telemetry;
 pub mod types;
 pub mod valhalla;
 pub mod vrp;
 
+pub use agent_link::{
+    AgentLinkServer, AuthorizationLevel, CallContext, CallerKind, PidLock, build_agent_card,
+    ensure_runtime_dir, resolve_runtime_dir, validate_agent_card,
+};
+pub use board::{BoardClient, build_board_set_many_payload};
 pub use config::AppConfig;
 pub use executor::{ActiveGuidedRoute, InferredDestination, LocationEngine};
 pub use http_api::build_router;
@@ -27,6 +35,10 @@ pub use ports::{EngineError, EventSink, deterministic_alert_id};
 pub use radar::{
     RadarHandle, infer_habit_destination, project_dead_reckoning_fix,
     project_free_roam_cone_h3_res9,
+};
+pub use saiy_sink::{
+    SaiyEventSink, build_agent_interaction_envelope, build_withdraw_interaction_envelope,
+    send_agent_offer,
 };
 pub use sinks::{
     AlertStatus, BufferedAlert, CompositeSink, EventBufferSink, LogWebhookSink, OutboundEnvelope,

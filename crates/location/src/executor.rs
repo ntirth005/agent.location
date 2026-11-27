@@ -713,51 +713,158 @@ impl<S: EventSink> LocationEngine<S> {
         let origin = self
             .resolve_origin(intent.origin.as_deref(), intent.allow_web_lookup)
             .await?;
-        let radius_m = intent.radius_m.unwrap_or(2000.0).clamp(100.0, 15_000.0);
+        let has_query = intent
+            .query
+            .as_deref()
+            .is_some_and(|q| !q.trim().is_empty());
+        // Default to 60 km when searching by specific query (e.g. "biryani houses"), or 5 km for generic nearby browse.
+        let requested_radius_m = intent
+            .radius_m
+            .unwrap_or(if has_query { 60_000.0 } else { 5_000.0 })
+            .clamp(100.0, 250_000.0);
         let limit = intent.limit.unwrap_or(5).clamp(1, 20);
-
-        let ll = LatLng::new(origin.lat, origin.lon)
-            .map_err(|e| EngineError::BadArgs(format!("invalid origin coordinates: {e}")))?;
-        let center_cell = ll.to_cell(Resolution::Nine);
-        // H3 Res 9 adjacent center spacing is ~301 m; use conservative 280 m step up to k=20 (~5.6 km).
-        // `query_pois_by_h3_res9` chunks IN-clauses into batches of 500 cells for SQLite safety.
-        let k = ((radius_m / 280.0).ceil() as u32).clamp(1, 20);
-        let ring_cells: Vec<i64> = center_cell
-            .grid_disk::<Vec<_>>(k)
-            .into_iter()
-            .map(cell_to_i64)
-            .collect();
 
         let categories: Vec<String> = intent
             .category
             .as_deref()
-            .map(|c| vec![c.trim().to_lowercase()])
+            .map(|c| {
+                c.split(',')
+                    .map(|part| part.trim().to_lowercase())
+                    .filter(|part| !part.is_empty())
+                    .collect()
+            })
             .unwrap_or_default();
 
-        let mut candidates = self
-            .memory
-            .query_pois_by_h3_res9(ring_cells, categories)
-            .await?;
+        // Progressive search schedule: start at requested radius, then automatically expand
+        // to 60 km, 150 km, and 250 km if no matches are found closer.
+        let mut radius_tiers = vec![requested_radius_m];
+        for tier in [60_000.0, 150_000.0, 250_000.0] {
+            if tier > requested_radius_m + 1.0 {
+                radius_tiers.push(tier);
+            }
+        }
 
+        let mut query_tokens: Vec<String> = intent
+            .query
+            .as_deref()
+            .map(extract_search_tokens)
+            .unwrap_or_default();
         if let Some(ref q) = intent.query {
-            let q_lower = q.trim().to_lowercase();
-            if !q_lower.is_empty() {
-                candidates.retain(|p| p.name.to_lowercase().contains(&q_lower));
-                if candidates.is_empty() {
-                    candidates = self
-                        .memory
-                        .search_pois_fts(
-                            q,
-                            intent.category.clone(),
-                            Some((origin.lat, origin.lon)),
-                            15,
-                        )
-                        .await?;
+            let ql = q.trim().to_lowercase();
+            let (_, syn_stems) = corridor_category_synonyms(&ql);
+            for st in syn_stems {
+                if !query_tokens.contains(&st) {
+                    query_tokens.push(st);
                 }
             }
         }
 
-        candidates.retain(|p| haversine_m(origin.lat, origin.lon, p.lat, p.lon) <= radius_m);
+        // Pre-fetch FTS5 matches once if a free-text query is provided (fast indexed lookup across all distances).
+        let fts_matches = if let Some(ref q) = intent.query {
+            if !q.trim().is_empty() {
+                self.memory
+                    .search_pois_fts(
+                        q,
+                        if categories.len() == 1 {
+                            Some(categories[0].clone())
+                        } else {
+                            None
+                        },
+                        Some((origin.lat, origin.lon)),
+                        40,
+                    )
+                    .await?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let mut candidates: Vec<OsmPoi> = Vec::new();
+        let mut effective_radius_m = requested_radius_m;
+
+        for tier_radius_m in radius_tiers {
+            effective_radius_m = tier_radius_m;
+            let mut tier_candidates: Vec<OsmPoi> = if tier_radius_m <= 5_000.0 {
+                let ll = LatLng::new(origin.lat, origin.lon)
+                    .map_err(|e| EngineError::BadArgs(format!("invalid origin coordinates: {e}")))?;
+                let center_cell = ll.to_cell(Resolution::Nine);
+                let k = ((tier_radius_m / 280.0).ceil() as u32).clamp(1, 18);
+                let ring_cells: Vec<i64> = center_cell
+                    .grid_disk::<Vec<_>>(k)
+                    .into_iter()
+                    .map(cell_to_i64)
+                    .collect();
+                self.memory
+                    .query_pois_by_h3_res9(ring_cells, categories.clone())
+                    .await?
+            } else {
+                let d_lat = tier_radius_m / 111_320.0;
+                let cos_lat = origin.lat.to_radians().cos().abs().max(0.2);
+                let d_lon = d_lat / cos_lat;
+                self.memory
+                    .query_pois_by_bbox(
+                        origin.lat - d_lat,
+                        origin.lat + d_lat,
+                        origin.lon - d_lon,
+                        origin.lon + d_lon,
+                        categories.clone(),
+                        400,
+                    )
+                    .await?
+            };
+
+            if let Some(ref q) = intent.query {
+                let q_lower = q.trim().to_lowercase();
+                if !q_lower.is_empty() {
+                    tier_candidates.retain(|p| {
+                        let name_l = p.name.to_lowercase();
+                        let tags_l = p.raw_tags_json.to_lowercase();
+                        if name_l.contains(&q_lower) || tags_l.contains(&q_lower) {
+                            return true;
+                        }
+                        !query_tokens.is_empty()
+                            && query_tokens
+                                .iter()
+                                .any(|tok| name_l.contains(tok) || tags_l.contains(tok))
+                    });
+
+                    // Merge proximity-sorted FTS5 matches that fall within this radius tier.
+                    let mut seen: HashSet<String> =
+                        tier_candidates.iter().map(|p| p.osm_id.clone()).collect();
+                    for fts_poi in &fts_matches {
+                        if haversine_m(origin.lat, origin.lon, fts_poi.lat, fts_poi.lon)
+                            <= tier_radius_m
+                            && seen.insert(fts_poi.osm_id.clone())
+                        {
+                            tier_candidates.push(fts_poi.clone());
+                        }
+                    }
+                }
+            }
+
+            tier_candidates
+                .retain(|p| haversine_m(origin.lat, origin.lon, p.lat, p.lon) <= tier_radius_m);
+
+            if !tier_candidates.is_empty() {
+                candidates = tier_candidates;
+                break;
+            }
+        }
+
+        // If a specific query still had 0 hits within 250 km, surface the closest FTS5 hits anywhere in DB.
+        if candidates.is_empty() && !fts_matches.is_empty() {
+            candidates = fts_matches;
+            if let Some(furthest) = candidates
+                .iter()
+                .map(|p| haversine_m(origin.lat, origin.lon, p.lat, p.lon))
+                .reduce(f64::max)
+            {
+                effective_radius_m = furthest.max(effective_radius_m);
+            }
+        }
+
         candidates.sort_by(|a, b| {
             let da = haversine_m(origin.lat, origin.lon, a.lat, a.lon);
             let db = haversine_m(origin.lat, origin.lon, b.lat, b.lon);
@@ -781,15 +888,14 @@ impl<S: EventSink> LocationEngine<S> {
         let local_now = Local::now().naive_local();
         let mut ranked: Vec<(f64, SelectedStop)> = Vec::with_capacity(candidates.len());
         for (idx, poi) in candidates.into_iter().enumerate() {
+            let straight_km = haversine_m(origin.lat, origin.lon, poi.lat, poi.lon) / 1000.0;
             let travel_min = matrix
                 .as_ref()
                 .and_then(|m| m.first())
                 .and_then(|row| row.get(idx))
                 .and_then(|cell| cell.duration_s)
                 .map(|s| s / 60.0)
-                .unwrap_or_else(|| {
-                    haversine_m(origin.lat, origin.lon, poi.lat, poi.lon) / 500.0
-                });
+                .unwrap_or_else(|| (straight_km / 40.0) * 60.0);
 
             let open_now = self
                 .enrichment
@@ -801,7 +907,12 @@ impl<S: EventSink> LocationEngine<S> {
 
             let overlay = overlay_map.get(&poi.osm_id);
             let weight_delta = overlay.map(|o| o.weight_delta).unwrap_or(0.0);
-            let personal_note = overlay.map(|o| o.note.clone()).unwrap_or_default();
+            let note_raw = overlay.map(|o| o.note.clone()).unwrap_or_default();
+            let personal_note = if note_raw.is_empty() {
+                format!("{straight_km:.1} km away")
+            } else {
+                format!("{straight_km:.1} km away · {note_raw}")
+            };
             // Positive personal overlay weight reduces effective score (preferred POI ranks higher).
             let score = travel_min - (weight_delta * 0.05);
 
@@ -832,14 +943,32 @@ impl<S: EventSink> LocationEngine<S> {
             })
             .collect();
 
-        let summary = if selected_stops.is_empty() {
-            format!("No matching places found within {:.0} m of {}.", radius_m, origin.label)
-        } else {
-            let names: Vec<&str> = selected_stops.iter().map(|s| s.name.as_str()).collect();
+        let expanded_note = if effective_radius_m > requested_radius_m + 1.0 {
             format!(
-                "Found {} nearby place(s) around {}: {}.",
+                " (expanded range from {:.0} km to {:.0} km)",
+                requested_radius_m / 1000.0,
+                effective_radius_m / 1000.0
+            )
+        } else {
+            format!(" within {:.0} km", effective_radius_m / 1000.0)
+        };
+
+        let summary = if selected_stops.is_empty() {
+            format!(
+                "No matching places found around {} even after expanding search to {:.0} km.",
+                origin.label,
+                effective_radius_m / 1000.0
+            )
+        } else {
+            let names: Vec<String> = selected_stops
+                .iter()
+                .map(|s| format!("{} ({})", s.name, s.personal_note))
+                .collect();
+            format!(
+                "Found {} place(s) around {}{}: {}.",
                 selected_stops.len(),
                 origin.label,
+                expanded_note,
                 names.join(", ")
             )
         };
@@ -1510,26 +1639,239 @@ impl<S: EventSink> LocationEngine<S> {
     ) -> Result<Vec<SelectedStop>, EngineError> {
         let route_points = &base_route.points;
         let base_duration_s = base_route.duration_s;
-        let corridor_cells = sample_polyline_h3_res9(route_points, None, 100.0, 1);
         let cat = category.trim().to_lowercase();
-        let mut candidates = self
-            .memory
-            .query_pois_by_h3_res9(corridor_cells, vec![cat])
-            .await?;
+        let query_clean = query.map(str::trim).filter(|q| !q.is_empty());
 
-        if let Some(q) = query {
-            let ql = q.trim().to_lowercase();
-            if !ql.is_empty() {
-                candidates.retain(|p| p.name.to_lowercase().contains(&ql));
+        // Compute route bounding box expanded proportionally to `max_detour_min`
+        // so stops reachable within the detour budget (not only within 350 m H3 ring-1) are found.
+        let mut min_lat = origin.lat.min(dest.lat);
+        let mut max_lat = origin.lat.max(dest.lat);
+        let mut min_lon = origin.lon.min(dest.lon);
+        let mut max_lon = origin.lon.max(dest.lon);
+        for &(lat, lon) in route_points {
+            min_lat = min_lat.min(lat);
+            max_lat = max_lat.max(lat);
+            min_lon = min_lon.min(lon);
+            max_lon = max_lon.max(lon);
+        }
+        let margin_m = (max_detour_min * 450.0).clamp(1_500.0, 25_000.0);
+        let d_lat = margin_m / 111_320.0;
+        let mid_lat = (min_lat + max_lat) * 0.5;
+        let mid_lon = (min_lon + max_lon) * 0.5;
+        let cos_lat = mid_lat.to_radians().cos().abs().max(0.2);
+        let d_lon = d_lat / cos_lat;
+        let bbox_min_lat = min_lat - d_lat;
+        let bbox_max_lat = max_lat + d_lat;
+        let bbox_min_lon = min_lon - d_lon;
+        let bbox_max_lon = max_lon + d_lon;
+
+        let in_expanded_bbox = |p: &OsmPoi| -> bool {
+            p.lat >= bbox_min_lat
+                && p.lat <= bbox_max_lat
+                && p.lon >= bbox_min_lon
+                && p.lon <= bbox_max_lon
+        };
+
+        let (synonym_cats, stem_keywords) = corridor_category_synonyms(&cat);
+        let mut candidates: Vec<OsmPoi> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut push_unique = |list: Vec<OsmPoi>, out: &mut Vec<OsmPoi>| {
+            for p in list {
+                if seen_ids.insert(p.osm_id.clone()) {
+                    out.push(p);
+                }
+            }
+        };
+
+        if let Some(q) = query_clean {
+            // Query-driven corridor stop lookup: match by name/tags/FTS5 across all categories
+            // inside the detour-expanded route bbox so OSM tagging differences (e.g. `shop`/`supermarket` vs `florist`) never miss.
+            let ql = q.to_lowercase();
+            let mut q_tokens = extract_search_tokens(q);
+            let (_, q_syn_stems) = corridor_category_synonyms(&ql);
+            for st in q_syn_stems {
+                if !q_tokens.contains(&st) {
+                    q_tokens.push(st);
+                }
+            }
+
+            let fts_hits = self
+                .memory
+                .search_pois_fts(q, None, Some((mid_lat, mid_lon)), 40)
+                .await?;
+            push_unique(
+                fts_hits.into_iter().filter(&in_expanded_bbox).collect(),
+                &mut candidates,
+            );
+
+            let bbox_all = self
+                .memory
+                .query_pois_by_bbox(
+                    bbox_min_lat,
+                    bbox_max_lat,
+                    bbox_min_lon,
+                    bbox_max_lon,
+                    Vec::new(),
+                    400,
+                )
+                .await?;
+            let matched_bbox: Vec<OsmPoi> = bbox_all
+                .into_iter()
+                .filter(|p| {
+                    let name_l = p.name.to_lowercase();
+                    let tags_l = p.raw_tags_json.to_lowercase();
+                    let cat_l = p.category.to_lowercase();
+                    if name_l.contains(&ql) || tags_l.contains(&ql) {
+                        return true;
+                    }
+                    !q_tokens.is_empty()
+                        && q_tokens
+                            .iter()
+                            .any(|tok| cat_l.contains(tok) || name_l.contains(tok) || tags_l.contains(tok))
+                })
+                .collect();
+            push_unique(matched_bbox, &mut candidates);
+        }
+
+        // Category-driven lookup (runs when query was omitted OR when a generic query like "medicines"/"flowers" found 0 literal hits).
+        if candidates.is_empty() && !cat.is_empty() {
+            let corridor_cells = sample_polyline_h3_res9(route_points, None, 100.0, 1);
+            let h3_hits = self
+                .memory
+                .query_pois_by_h3_res9(corridor_cells, vec![cat.clone()])
+                .await?;
+            push_unique(h3_hits, &mut candidates);
+
+            let bbox_cat_hits = self
+                .memory
+                .query_pois_by_bbox(
+                    bbox_min_lat,
+                    bbox_max_lat,
+                    bbox_min_lon,
+                    bbox_max_lon,
+                    synonym_cats.clone(),
+                    250,
+                )
+                .await?;
+            push_unique(bbox_cat_hits, &mut candidates);
+
+            // Fallback: if category is colloquial (e.g. "flower", "flowers", "florist", "medicines")
+            // and OSM stored it under a generic category like `shop` or `supermarket`, match by FTS5 & keyword stems inside bbox.
+            if candidates.is_empty() {
+                let search_terms: Vec<String> = if stem_keywords.is_empty() {
+                    vec![cat.clone()]
+                } else {
+                    stem_keywords.clone()
+                };
+                for term in &search_terms {
+                    let fts_hits = self
+                        .memory
+                        .search_pois_fts(term, None, Some((mid_lat, mid_lon)), 30)
+                        .await?;
+                    push_unique(
+                        fts_hits.into_iter().filter(&in_expanded_bbox).collect(),
+                        &mut candidates,
+                    );
+                }
+                if candidates.is_empty() {
+                    let bbox_all = self
+                        .memory
+                        .query_pois_by_bbox(
+                            bbox_min_lat,
+                            bbox_max_lat,
+                            bbox_min_lon,
+                            bbox_max_lon,
+                            Vec::new(),
+                            400,
+                        )
+                        .await?;
+                    let stem_hits: Vec<OsmPoi> = bbox_all
+                        .into_iter()
+                        .filter(|p| {
+                            let name_l = p.name.to_lowercase();
+                            let tags_l = p.raw_tags_json.to_lowercase();
+                            let cat_l = p.category.to_lowercase();
+                            search_terms.iter().any(|kw| {
+                                cat_l.contains(kw) || name_l.contains(kw) || tags_l.contains(kw)
+                            })
+                        })
+                        .collect();
+                    push_unique(stem_hits, &mut candidates);
+                }
             }
         }
 
         candidates.sort_by(|a, b| {
+            // If an explicit query name was requested, rank exact/substring name matches and higher token overlap first.
+            if let Some(q) = query_clean {
+                let ql = q.to_lowercase();
+                let q_tokens = extract_search_tokens(q);
+                let rank_poi = |p: &OsmPoi| -> (u8, usize) {
+                    let name_l = p.name.to_lowercase();
+                    let tags_l = p.raw_tags_json.to_lowercase();
+                    let exact = if name_l.contains(&ql) {
+                        2
+                    } else if tags_l.contains(&ql) {
+                        1
+                    } else {
+                        0
+                    };
+                    let hits = q_tokens
+                        .iter()
+                        .filter(|t| name_l.contains(t.as_str()) || tags_l.contains(t.as_str()))
+                        .count();
+                    (exact, hits)
+                };
+                let ra = rank_poi(a);
+                let rb = rank_poi(b);
+                if ra != rb {
+                    return rb.cmp(&ra);
+                }
+            }
             let da = point_to_polyline_distance_m(a.lat, a.lon, route_points);
             let db = point_to_polyline_distance_m(b.lat, b.lon, route_points);
             da.total_cmp(&db)
         });
-        candidates.truncate(15);
+
+        // For an explicit named query stop (e.g. "Ashok Nagar, Road Number 1"), never pick the destination itself
+        // as a fake 0-detour intermediate stop, and keep only the top relevance tier when exact/strong matches exist.
+        if let Some(q) = query_clean {
+            let ql = q.to_lowercase();
+            let dest_l = dest.label.to_lowercase();
+            if !dest_l.contains(&ql) {
+                candidates.retain(|p| haversine_m(p.lat, p.lon, dest.lat, dest.lon) > 80.0);
+            }
+            let q_tokens = extract_search_tokens(q);
+            if let Some(best_hits) = candidates
+                .iter()
+                .map(|p| {
+                    let name_l = p.name.to_lowercase();
+                    let tags_l = p.raw_tags_json.to_lowercase();
+                    let exact_bonus = if name_l.contains(&ql) { 10 } else { 0 };
+                    exact_bonus
+                        + q_tokens
+                            .iter()
+                            .filter(|t| name_l.contains(t.as_str()) || tags_l.contains(t.as_str()))
+                            .count()
+                })
+                .max()
+                && best_hits >= 2
+            {
+                candidates.retain(|p| {
+                    let name_l = p.name.to_lowercase();
+                    let tags_l = p.raw_tags_json.to_lowercase();
+                    let exact_bonus = if name_l.contains(&ql) { 10 } else { 0 };
+                    let score = exact_bonus
+                        + q_tokens
+                            .iter()
+                            .filter(|t| name_l.contains(t.as_str()) || tags_l.contains(t.as_str()))
+                            .count();
+                    score >= best_hits
+                });
+            }
+        }
+
+        candidates.truncate(20);
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
@@ -2049,4 +2391,100 @@ fn sample_route_points(points: &[(f64, f64)], max_samples: usize) -> Vec<(f64, f
     }
     out
 }
+
+fn extract_search_tokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in raw
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|t| {
+            t.len() >= 3
+                && !matches!(
+                    t.as_str(),
+                    "house"
+                        | "houses"
+                        | "shop"
+                        | "shops"
+                        | "store"
+                        | "stores"
+                        | "near"
+                        | "nearby"
+                        | "place"
+                        | "places"
+                        | "road"
+                        | "street"
+                        | "lane"
+                        | "marg"
+                        | "path"
+                        | "number"
+                        | "sector"
+                        | "block"
+                        | "phase"
+                        | "main"
+                        | "cross"
+                        | "the"
+                        | "and"
+                        | "via"
+                )
+        })
+    {
+        if !out.contains(&tok) {
+            out.push(tok.clone());
+        }
+        // Add simple singular stem for plural nouns (e.g. "flowers" -> "flower", "medicines" -> "medicine").
+        if tok.len() >= 5 && tok.ends_with('s') && !tok.ends_with("ss") {
+            let singular = tok[..tok.len() - 1].to_string();
+            if !out.contains(&singular) {
+                out.push(singular);
+            }
+        }
+    }
+    out
+}
+
+fn corridor_category_synonyms(cat: &str) -> (Vec<String>, Vec<String>) {
+    match cat {
+        "flower" | "flowers" | "florist" | "florists" | "flower_shop" | "flower shop" => (
+            vec!["florist".to_string(), "flower".to_string()],
+            vec!["flower".to_string(), "florist".to_string(), "bouquet".to_string()],
+        ),
+        "pharmacy"
+        | "pharmacies"
+        | "medicine"
+        | "medicines"
+        | "medical"
+        | "medical store"
+        | "chemist"
+        | "drugstore" => (
+            vec!["pharmacy".to_string(), "medical_supply".to_string()],
+            vec![
+                "pharm".to_string(),
+                "medic".to_string(),
+                "chemist".to_string(),
+            ],
+        ),
+        "fuel" | "petrol" | "gas" | "petrol_pump" | "petrol pump" | "gas_station" => (
+            vec!["fuel".to_string()],
+            vec!["petrol".to_string(), "fuel".to_string(), "diesel".to_string()],
+        ),
+        "supermarket" | "grocery" | "groceries" | "mart" => (
+            vec!["supermarket".to_string()],
+            vec!["supermarket".to_string(), "grocery".to_string(), "mart".to_string()],
+        ),
+        "restaurant" | "food" | "cafe" | "coffee" | "eatery" => (
+            vec!["cafe".to_string(), "restaurant".to_string()],
+            vec!["restaurant".to_string(), "cafe".to_string(), "biryani".to_string()],
+        ),
+        "atm" | "bank" => (
+            vec!["bank".to_string()],
+            vec!["bank".to_string(), "atm".to_string()],
+        ),
+        "hospital" | "clinic" | "doctor" => (
+            vec!["hospital".to_string()],
+            vec!["hospital".to_string(), "clinic".to_string()],
+        ),
+        other => (vec![other.to_string()], Vec::new()),
+    }
+}
+
 
