@@ -1,0 +1,211 @@
+# 01 — Architecture, Resource Budgets & Hexagonal Boundaries
+
+> **Goal:** Define the clean single-crate **hexagonal (ports-and-adapters)** architecture of `location`, strict CPU/RAM envelopes, and runtime configuration so you can build, run, and test the spatial engine independently today—and bolt on any external agent transport later without touching core spatial code.
+
+---
+
+## 1. Hexagonal Architecture (Zero Transport Coupling)
+
+The core **`LocationEngine`** owns all geospatial data, routing, memory, and real-time radar logic. It knows **nothing** about HTTP frameworks, Unix sockets, or external agent protocols.
+
+```text
+                       ┌──────────────────────────────────────┐
+                       │   Inbound Adapters (Swappable Edge)  │
+                       │  • Axum Local HTTP API (/v1/*)       │
+                       │  • Mobile GPS/IMU HTTP & WebSocket   │
+                       │  • Future: Any Agent IPC Adapter     │
+                       └──────────────────┬───────────────────┘
+                                          │ Plain Rust Structs
+                                          ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                     LocationEngine (Pure Rust Core)                     │
+│                                                                         │
+│  ┌───────────────────────┐   ┌────────────────────┐   ┌──────────────┐  │
+│  │ Single-Shot Compiler  │   │ Lookahead Radar    │   │ External     │  │
+│  │ (executor.rs, vrp.rs) │   │ (radar.rs,         │   │ Feeds        │  │
+│  │ • execute(Intent)     │   │  geofence.rs)      │   │ (feeds/)     │  │
+│  │ • mutate_memory(...)  │   │ • ingest_gps(Fix)  │   │ • 3-T Traffic│  │
+│  │ • sync_watch(...)     │   │ • resolve_alert()  │   │ • Rain / AQI │  │
+│  └───────────┬───────────┘   └─────────┬──────────┘   │ • Web Cache  │  │
+│              └────────────┬────────────┘              └──────┬───────┘  │
+│                           ▼                                  ▼          │
+│         ┌───────────────────────────────────────────────────────┐       │
+│         │ Local World & Memory (memory.rs + valhalla.rs)        │       │
+│         │ • SQLite WAL (osm_pois, private_overlay, habit_trips) │       │
+│         │ • Uber H3 (h3o) Res 9 / 10 instant corridor lookup    │       │
+│         │ • Valhalla Loopback HTTP (127.0.0.1:8002, 2 threads)  │       │
+│         └───────────────────────────────────────────────────────┘       │
+└─────────────────────────────────────────┬───────────────────────────────┘
+                                          │ trait EventSink
+                                          ▼
+                       ┌──────────────────────────────────────┐
+                       │   Outbound Adapters (Swappable Edge) │
+                       │  • Terminal Logger + In-Memory Ring  │
+                       │  • Optional Local Webhook POST       │
+                       │  • Future: Any Agent Push Sink       │
+                       └──────────────────────────────────────┘
+```
+
+---
+
+## 2. The Two Clean Ports (`src/ports.rs`)
+
+### 2.1 Inbound Port (`LocationEngine` Public Methods)
+Every adapter (today's Axum HTTP server, CLI test scripts, or a future agent bridge) calls only these methods on `Arc<LocationEngine>`:
+
+```rust
+impl LocationEngine {
+    /// Single-shot declarative spatial query (route, corridor POIs, snapshot, isochrone).
+    pub async fn execute(&self, intent: SpatialIntent) -> Result<SpatialResult, EngineError>;
+
+    /// Reads or mutates Private Overlay notes, road avoid rules, or ETA geofences.
+    /// `allow_persistent_writes == false` refuses any mutating op with EngineError::Refused.
+    pub async fn mutate_memory(
+        &self,
+        cmd: MemoryMutation,
+        allow_persistent_writes: bool,
+    ) -> Result<MemoryResult, EngineError>;
+
+    /// Registers, removes, or lists decoupled corridor watches (e.g., grocery/errands).
+    pub async fn sync_watch(&self, cmd: WatchCommand) -> Result<WatchResult, EngineError>;
+
+    /// Feeds a validated GPS/IMU fix into the Lookahead Radar actor.
+    pub async fn ingest_telemetry(&self, fix: TelemetryFix) -> Result<(), EngineError>;
+
+    /// Returns a compact, real-time ambient snapshot (speed, road, heading, ETA, rain flag).
+    pub async fn ambient_snapshot(&self) -> AmbientContext;
+
+    /// Applies a user decision (approved/rejected/expired) to a pending proactive alert.
+    pub async fn resolve_alert(&self, res: AlertResolution) -> Result<ResolutionOutcome, EngineError>;
+}
+```
+
+### 2.2 Outbound Port (`EventSink` Trait)
+Use `trait-variant` (`#[trait_variant::make(EventSink: Send)]`) so background tasks (`radar.rs`, `geofence.rs`) emit proactive events without caring who consumes them:
+
+```rust
+#[trait_variant::make(EventSink: Send)]
+pub trait LocalEventSink: Sync + 'static {
+    /// Proactive alert (CORRIDOR_MATCH, HAZARD_ALERT, TRIP_INFERRED, GEOFENCE_ACTION).
+    async fn emit_alert(&self, alert: SpatialAlert);
+
+    /// Retracts a previously emitted pending alert (e.g., user drove past the shop).
+    async fn withdraw_alert(&self, alert_id: &str, reason: &str);
+
+    /// Silent periodic ambient context update (non-interrupting state for external consumers).
+    async fn publish_ambient(&self, ctx: AmbientContext);
+}
+```
+In standalone mode, wire a `CompositeSink` that writes every alert to:
+1. Structured `tracing` logs (human-readable terminal output),
+2. An in-memory bounded ring buffer (`VecDeque<SpatialAlert>`, capacity 100) queryable via `GET /v1/events`, and
+3. An optional HTTP webhook URL (`config.events.webhook_url`) if configured.
+
+---
+
+## 3. Hard Resource Budgets (Design Targets)
+
+All architectural choices **MUST** stay within these bounds on a 16 GB RAM, 4–8 core Linux laptop with **0 GPU**:
+
+| Component | Idle RAM | Active Peak RAM | Cold Start | CPU Usage | GPU |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`locationd` (Rust)** | **15 – 35 MB** | **60 – 120 MB** | < 50 ms | < 1% idle, < 10% burst | **None (0)** |
+| **Valhalla (City / Zone)** | **250 MB – 1.2 GB** | **500 MB – 2.0 GB** | ~2 s *(from `.tar`)* | 2 server threads max | **None (0)** |
+| **SQLite + H3 DB** | 16 MB cache cap | 32 MB cap | < 5 ms | Negligible | **None (0)** |
+
+### Mandatory Memory Hygiene Rules
+* SQLite `PRAGMA cache_size = -16384;` (16 MiB cap) and `PRAGMA journal_mode = WAL;`.
+* Cap Tokio worker threads via explicit `tokio::runtime::Builder::new_multi_thread().worker_threads(config.runtime.worker_threads)` (default `2`).
+* Never load full `osm_pois` into RAM; query strictly by indexed `h3_res9` / `h3_res10` integer keys.
+* Bound the live telemetry breadcrumb ring buffer to **500 GPS fixes** and the in-memory event ring buffer to **100 alerts**.
+
+---
+
+## 4. Single-Crate Directory Layout
+
+```text
+location/
+├── Cargo.toml
+├── docker-compose.yml            # Local Valhalla (no elevation, 2 threads)
+├── config.example.toml
+├── docs/                         # These 6 specification documents
+├── src/
+│   ├── lib.rs                    # Public re-exports (LocationEngine, ports, types)
+│   ├── main.rs                   # Loads config, builds LocationEngine + CompositeSink, serves Axum
+│   ├── config.rs                 # TOML + env-var configuration loader
+│   ├── ports.rs                  # EventSink trait + EngineError
+│   ├── types.rs                  # SpatialIntent, SpatialResult, MemoryMutation, SpatialAlert, TelemetryFix
+│   ├── sinks.rs                  # Standalone sinks: tracing logger, ring buffer, optional webhook POST
+│   ├── http_api.rs               # Axum 0.8 local control API (/v1/execute, /v1/memory, /v1/watches, /v1/events)
+│   ├── telemetry.rs              # Axum 0.8 mobile GPS/IMU intake (POST /v1/telemetry + WebSocket)
+│   ├── memory.rs                 # SQLite WAL: osm_pois, private_overlay, watches, web_cache, habit_trips
+│   ├── valhalla.rs               # Loopback HTTP client + precision-6 polyline codec
+│   ├── executor.rs               # Single-Shot Declarative Spatial Intent Compiler
+│   ├── vrp.rs                    # Phase 2: Time-window & precedence multi-stop solver
+│   ├── radar.rs                  # Lookahead Radar actor: map-match, H3 corridor, habit inference, watch match
+│   ├── geofence.rs               # Phase 2: Dynamic ETA threshold automations
+│   ├── feeds/
+│   │   ├── mod.rs                # Traits: TrafficProvider, WeatherAqiProvider, WebEnricher
+│   │   ├── traffic.rs            # TomTom/HERE/Mappls corridor poller + SQLite predicted speeds
+│   │   ├── weather_aqi.rs        # Open-Meteo rain hazard + BreathBudget AQI scorer
+│   │   └── enricher.rs           # Lazy web enricher (SearXNG / Brave / Gemini Search) + 30-day TTL cache
+│   └── bin/
+│       └── osm_ingest.rs         # Pure-Rust .osm.pbf -> SQLite H3 POI builder
+└── tests/
+    ├── spatial_pipeline.rs       # End-to-end engine, radar, watch, overlay & VRP tests
+    └── fixtures/
+        └── sample_trace.json     # Synthetic GPS trace for deterministic radar testing
+```
+
+---
+
+## 5. Runtime Configuration (`config.example.toml`)
+
+```toml
+[runtime]
+worker_threads = 2
+db_path = "./data/location.db"
+valhalla_url = "http://127.0.0.1:8002"
+valhalla_timeout_ms = 1500
+default_vehicle = "two_wheeler"
+
+[server]
+bind_addr = "0.0.0.0:8765"
+bearer_token = "CHANGE_ME_STRONG_SECRET"   # Protects telemetry & control endpoints
+
+[radar]
+max_gps_accuracy_m = 75.0
+corridor_lookahead_m = 1500.0
+corridor_width_m = 150.0
+free_roam_cone_deg = 30.0
+free_roam_lookahead_m = 1000.0
+habit_confidence_threshold = 0.75
+poi_cooldown_min = 45
+
+[events]
+ring_buffer_capacity = 100
+webhook_url = ""                           # Optional POST target for proactive alerts
+
+[feeds]
+traffic_provider = "noop"                  # "noop" | "tomtom" | "here" | "mappls"
+traffic_api_key_env = "TRAFFIC_API_KEY"
+traffic_poll_interval_s = 240
+weather_aqi_enabled = true
+rain_flood_threshold_mm_hr = 10.0
+
+[enrichment]
+provider = "noop"                          # "noop" | "searxng" | "brave" | "gemini_grounding"
+endpoint_url = ""
+api_key_env = "ENRICH_API_KEY"
+cache_ttl_days = 30
+request_timeout_ms = 2500
+```
+
+---
+
+## 6. Recommended Crates (2026 Verified Baseline — Check `docs.rs` Before Coding)
+
+* **Async & HTTP:** `tokio` (`rt-multi-thread`, `macros`, `sync`, `time`, `signal`), `axum = "0.8"` (`ws`), `reqwest = "0.13"` (`json` — uses `rustls` by default), `tower-http` (`trace`, `limit`), `trait-variant = "0.1"`
+* **Geospatial:** `h3o = "0.11"`, `geo`, `polyline` *(precision 6!)*, `osmpbf = "0.3"` *(for `osm_ingest`)*
+* **Storage & Serialization:** `rusqlite` (`bundled`), `serde` (`derive`), `serde_json`, `toml`, `uuid` (`v4`, `v5`), `chrono`
+* **Observability & Errors:** `thiserror`, `anyhow`, `tracing`, `tracing-subscriber`
