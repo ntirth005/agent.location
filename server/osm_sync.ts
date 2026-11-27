@@ -489,6 +489,236 @@ export async function ensureIndiaPlaceInLocationDb(
   return false;
 }
 
+function extractRoadNumber(raw: string): string | null {
+  const m = raw.match(/\b(?:road\s+number|road\s+no\.?|number|no\.?|lane|sector|cross)\s*(\d+)\b/i);
+  if (m) return m[1];
+  const trailing = raw.trim().match(/\b(\d{1,3})$/);
+  return trailing ? trailing[1] : null;
+}
+
+function sampleLineStringViaPoints(coordsLonLat: [number, number][]): [number, number][] {
+  if (coordsLonLat.length === 0) return [];
+  const ptsLatLon: [number, number][] = coordsLonLat
+    .filter((c) => Array.isArray(c) && Number.isFinite(c[0]) && Number.isFinite(c[1]))
+    .map((c) => [c[1], c[0]]);
+  if (ptsLatLon.length <= 2) return ptsLatLon;
+
+  // Compute cumulative arc length along the road polyline.
+  const cum: number[] = [0];
+  let total = 0;
+  for (let i = 1; i < ptsLatLon.length; i++) {
+    const dLat = (ptsLatLon[i][0] - ptsLatLon[i - 1][0]) * 111_320;
+    const dLon =
+      (ptsLatLon[i][1] - ptsLatLon[i - 1][1]) *
+      111_320 *
+      Math.max(0.2, Math.cos((ptsLatLon[i][0] * Math.PI) / 180));
+    total += Math.hypot(dLat, dLon);
+    cum.push(total);
+  }
+  if (total < 15) {
+    return [ptsLatLon[Math.floor(ptsLatLon.length / 2)]];
+  }
+
+  const sampleAtFraction = (frac: number): [number, number] => {
+    const target = total * frac;
+    for (let i = 1; i < cum.length; i++) {
+      if (cum[i] >= target) {
+        const segLen = Math.max(1e-6, cum[i] - cum[i - 1]);
+        const t = Math.min(1, Math.max(0, (target - cum[i - 1]) / segLen));
+        return [
+          Number((ptsLatLon[i - 1][0] + t * (ptsLatLon[i][0] - ptsLatLon[i - 1][0])).toFixed(6)),
+          Number((ptsLatLon[i - 1][1] + t * (ptsLatLon[i][1] - ptsLatLon[i - 1][1])).toFixed(6)),
+        ];
+      }
+    }
+    return ptsLatLon[ptsLatLon.length - 1];
+  };
+
+  // Sample 2 interior points (20%, 80%) on short streets (< 300 m) or 3 interior points (20%, 50%, 80%) on longer roads
+  // so the router traverses along the entire road rather than touching only a junction endpoint.
+  const fractions = total < 300 ? [0.2, 0.8] : [0.2, 0.5, 0.8];
+  return fractions.map(sampleAtFraction);
+}
+
+/**
+ * Resolves a named road/street/path (e.g. "Ashok Nagar, Road Number 1") to its real OSM `highway`
+ * LineString geometry near `near`, enforcing strict road-number matching so "Road Number 1"
+ * never silently resolves to "Road No. 2" or a neighboring arterial.
+ */
+export async function ensureIndiaRoadInLocationDb(
+  dbPath: string,
+  roadQuery: string,
+  near?: { lat: number; lon: number },
+): Promise<boolean> {
+  const trimmed = roadQuery.trim();
+  if (!trimmed) return false;
+
+  const requestedNum = extractRoadNumber(trimmed);
+  const variants: string[] = [];
+  const addVariant = (v: string) => {
+    const clean = v.replace(/\s+/g, ' ').trim();
+    if (clean && !variants.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+      variants.push(clean);
+    }
+  };
+
+  // Prioritize Indian OSM naming conventions first ("Ashok Nagar Road No. 1", "Ashok Nagar Road No 1").
+  addVariant(
+    trimmed
+      .replace(/\broad\s+number\s*(\d+)/gi, 'Road No. $1')
+      .replace(/\bnumber\s*(\d+)/gi, 'No. $1')
+      .replace(/,\s*/g, ' '),
+  );
+  addVariant(
+    trimmed
+      .replace(/\broad\s+number\s*(\d+)/gi, 'Road No $1')
+      .replace(/\bnumber\s*(\d+)/gi, 'No $1')
+      .replace(/,\s*/g, ' '),
+  );
+  if (trimmed.includes(',')) {
+    const parts = trimmed.split(',').map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      addVariant(
+        `${parts[1].replace(/\broad\s+number\s*(\d+)/gi, 'Road No. $1')} ${parts[0]}`,
+      );
+    }
+  }
+  addVariant(trimmed);
+
+  type NominatimGeoHit = {
+    osm_type?: string;
+    osm_id?: number;
+    name?: string;
+    display_name?: string;
+    lat?: string;
+    lon?: string;
+    type?: string;
+    category?: string;
+    geojson?: {
+      type?: string;
+      coordinates?: unknown;
+    };
+  };
+
+  const fetchHits = async (q: string, boundedNear?: { lat: number; lon: number }): Promise<NominatimGeoHit[]> => {
+    try {
+      const deg = 0.35;
+      const box = boundedNear
+        ? `&bounded=1&viewbox=${(boundedNear.lon - deg).toFixed(4)},${(boundedNear.lat + deg).toFixed(4)},${(boundedNear.lon + deg).toFixed(4)},${(boundedNear.lat - deg).toFixed(4)}`
+        : '';
+      const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=in&polygon_geojson=1${box}&limit=6&q=${encodeURIComponent(
+        q,
+      )}`;
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'saiy-location-workbench/0.1 (all-india)' },
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!res.ok) return [];
+      const rows = (await res.json()) as NominatimGeoHit[];
+      return Array.isArray(rows) ? rows : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const collected: NominatimGeoHit[] = [];
+  const seenOsm = new Set<string>();
+  const collectFrom = (hits: NominatimGeoHit[]) => {
+    for (const h of hits) {
+      const key = `${h.osm_type ?? 'way'}:${h.osm_id ?? `${h.lat}_${h.lon}`}`;
+      if (!seenOsm.has(key)) {
+        seenOsm.add(key);
+        collected.push(h);
+      }
+    }
+  };
+
+  // 1. Local bounded search near current pin first.
+  if (near) {
+    for (const v of variants) {
+      const hits = await fetchHits(v, near);
+      collectFrom(hits);
+      // Stop early once we have a genuine highway hit matching the requested road number.
+      const hasExactHighway = collected.some((h) => {
+        if (h.category !== 'highway') return false;
+        if (!requestedNum) return true;
+        return extractRoadNumber(h.name || h.display_name || '') === requestedNum;
+      });
+      if (hasExactHighway) break;
+    }
+  }
+  // 2. Fallback to unbounded India search if nothing found locally.
+  if (collected.length === 0) {
+    for (const v of variants.slice(0, 2)) {
+      collectFrom(await fetchHits(v));
+      if (collected.length > 0) break;
+    }
+  }
+
+  // Score hits: strictly prefer actual `highway` ways and exact road-number matches; reject mismatched road numbers!
+  const scored: Array<{ score: number; hit: NominatimGeoHit }> = [];
+  for (const h of collected) {
+    const name = h.name?.trim() || h.display_name?.split(',')[0]?.trim() || '';
+    const hitNum = extractRoadNumber(name);
+    if (requestedNum && hitNum && hitNum !== requestedNum) {
+      continue; // Never substitute Road No. 2 for Road Number 1!
+    }
+    let score = 0;
+    if (h.category === 'highway') score += 100;
+    if (h.geojson?.type === 'LineString' || h.geojson?.type === 'MultiLineString') score += 50;
+    if (requestedNum && hitNum === requestedNum) score += 80;
+    scored.push({ score, hit: h });
+  }
+  scored.sort((a, b) => b.score - a.score);
+
+  const toInsert: MapPoi[] = [];
+  for (const { hit } of scored.slice(0, 3)) {
+    const lat = Number(hit.lat);
+    const lon = Number(hit.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    const roadName = hit.name?.trim() || hit.display_name?.split(',')[0]?.trim() || trimmed;
+
+    let rawLine: [number, number][] = [];
+    if (hit.geojson?.type === 'LineString' && Array.isArray(hit.geojson.coordinates)) {
+      rawLine = hit.geojson.coordinates as [number, number][];
+    } else if (
+      hit.geojson?.type === 'MultiLineString' &&
+      Array.isArray(hit.geojson.coordinates) &&
+      Array.isArray(hit.geojson.coordinates[0])
+    ) {
+      // Pick longest line segment of MultiLineString
+      const segs = hit.geojson.coordinates as [number, number][][];
+      rawLine = segs.reduce((best, cur) => (cur.length > best.length ? cur : best), segs[0]);
+    }
+
+    const viaPoints = sampleLineStringViaPoints(rawLine);
+    const midPt = viaPoints.length > 0 ? viaPoints[Math.floor(viaPoints.length / 2)] : [lat, lon];
+
+    toInsert.push({
+      osm_id: `road:${hit.osm_type ?? 'way'}:${hit.osm_id ?? Date.now()}`,
+      name: roadName,
+      category: 'road',
+      lat: midPt[0],
+      lon: midPt[1],
+      tags: {
+        highway: hit.type || 'road',
+        via_road: 'true',
+        name: roadName,
+        query_hint: trimmed.toLowerCase(),
+        display_name: hit.display_name || roadName,
+        // Store oriented polyline shaping points directly in raw_tags_json (parsed as JSON array by Rust executor).
+        via_points: viaPoints as unknown as string,
+      },
+    });
+  }
+
+  if (toInsert.length > 0) {
+    upsertPoisIntoLocationDb(dbPath, toInsert);
+    return true;
+  }
+  return false;
+}
+
 async function fetchOsmV06Box(
   lat: number,
   lon: number,

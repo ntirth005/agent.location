@@ -480,6 +480,7 @@ impl<S: EventSink> LocationEngine<S> {
                             .valhalla
                             .route(&RouteRequest {
                                 waypoints: waypoints.clone(),
+                                through_indices: Vec::new(),
                                 vehicle,
                                 alternates: 0,
                                 exclude_locations: Vec::new(),
@@ -1341,11 +1342,43 @@ impl<S: EventSink> LocationEngine<S> {
             }
         }
 
-        // Base route via Valhalla with alternates: 2
+        // Resolve explicit via-roads (paths/streets to traverse continuously) BEFORE base routing.
+        // Unlike landmark stops, via-roads inject oriented `through` shaping waypoints along the road's
+        // polyline so the route physically traverses the road without splitting legs or dwelling.
+        let mut matched_via_roads: Vec<String> = Vec::new();
+        let mut missing_via_roads: Vec<String> = Vec::new();
+        let mut via_shaping_pts: Vec<(f64, f64)> = Vec::new();
+        for road_q in &intent.via_roads {
+            let trimmed = road_q.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((road_name, pts)) = self
+                .resolve_via_road(trimmed, (origin.lat, origin.lon), (dest.lat, dest.lon))
+                .await?
+            {
+                matched_via_roads.push(road_name);
+                via_shaping_pts.extend(pts);
+            } else {
+                missing_via_roads.push(trimmed.to_string());
+            }
+        }
+
+        // Base route via Valhalla (with continuous `through` waypoints when via_roads are specified).
+        let mut base_waypoints = Vec::with_capacity(via_shaping_pts.len() + 2);
+        let mut base_through_indices = Vec::with_capacity(via_shaping_pts.len());
+        base_waypoints.push((origin.lat, origin.lon));
+        for pt in &via_shaping_pts {
+            base_through_indices.push(base_waypoints.len());
+            base_waypoints.push(*pt);
+        }
+        base_waypoints.push((dest.lat, dest.lon));
+
         let base_req = RouteRequest {
-            waypoints: vec![(origin.lat, origin.lon), (dest.lat, dest.lon)],
+            waypoints: base_waypoints,
+            through_indices: base_through_indices,
             vehicle,
-            alternates: 2,
+            alternates: if via_shaping_pts.is_empty() { 2 } else { 0 },
             exclude_locations: filtered.locations.clone(),
             exclude_polygons: filtered.polygons.clone(),
             after_sunset,
@@ -1362,7 +1395,7 @@ impl<S: EventSink> LocationEngine<S> {
 
         // Resolve corridor stops & optimize multi-stop ordering via VRP if requested
         let mut selected_stops = Vec::new();
-        let mut feasible = true;
+        let mut feasible = missing_via_roads.is_empty();
         let mut missing_stops: Vec<String> = Vec::new();
         let mut vrp_conflict: Option<String> = None;
         let max_detour_min = intent.max_detour_min.unwrap_or(10.0).max(0.5);
@@ -1417,17 +1450,36 @@ impl<S: EventSink> LocationEngine<S> {
             }
         }
 
-        // Re-route through ordered stops for Route / Eta when stops were selected
+        // Re-route through ordered stops (preserving any via-road `through` shaping points) for Route / Eta.
         if !selected_stops.is_empty() && intent.action != IntentAction::SearchCorridor {
-            let mut waypoints = Vec::with_capacity(selected_stops.len() + 2);
-            waypoints.push((origin.lat, origin.lon));
+            let mut combined: Vec<(f64, (f64, f64), bool)> =
+                Vec::with_capacity(selected_stops.len() + via_shaping_pts.len());
+            for pt in &via_shaping_pts {
+                let d = haversine_m(origin.lat, origin.lon, pt.0, pt.1);
+                combined.push((d, *pt, true));
+            }
             for stop in &selected_stops {
-                waypoints.push((stop.lat, stop.lon));
+                let d = haversine_m(origin.lat, origin.lon, stop.lat, stop.lon);
+                combined.push((d, (stop.lat, stop.lon), false));
+            }
+            if !via_shaping_pts.is_empty() {
+                combined.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
+
+            let mut waypoints = Vec::with_capacity(combined.len() + 2);
+            let mut through_indices = Vec::new();
+            waypoints.push((origin.lat, origin.lon));
+            for (_, pt, is_through) in combined {
+                if is_through {
+                    through_indices.push(waypoints.len());
+                }
+                waypoints.push(pt);
             }
             waypoints.push((dest.lat, dest.lon));
 
             let final_req = RouteRequest {
                 waypoints,
+                through_indices,
                 vehicle,
                 alternates: 0,
                 exclude_locations: filtered.locations,
@@ -1525,6 +1577,15 @@ impl<S: EventSink> LocationEngine<S> {
             "{:.0} min ({:.1} km) to {}",
             adjusted_duration_min, distance_km, dest.label
         )];
+        if !matched_via_roads.is_empty() {
+            summary_parts.push(format!("via {}", matched_via_roads.join(" -> ")));
+        }
+        if !missing_via_roads.is_empty() {
+            summary_parts.push(format!(
+                "could not locate road/path: {}",
+                missing_via_roads.join(", ")
+            ));
+        }
         if !selected_stops.is_empty() {
             let stop_names: Vec<&str> = selected_stops.iter().map(|s| s.name.as_str()).collect();
             summary_parts.push(format!(
@@ -1622,6 +1683,154 @@ impl<S: EventSink> LocationEngine<S> {
             None
         };
         (options[best_idx].clone(), note)
+    }
+
+    /// Resolve a linear road/path name (e.g. "Ashok Nagar, Road Number 1") to oriented
+    /// drive-through shaping points along its OSM highway polyline.
+    async fn resolve_via_road(
+        &self,
+        road_query: &str,
+        origin: (f64, f64),
+        dest: (f64, f64),
+    ) -> Result<Option<(String, Vec<(f64, f64)>)>, EngineError> {
+        let mid_lat = (origin.0 + dest.0) * 0.5;
+        let mid_lon = (origin.1 + dest.1) * 0.5;
+        let span_m = haversine_m(origin.0, origin.1, dest.0, dest.1);
+        let margin_m = (span_m * 0.5).clamp(15_000.0, 40_000.0);
+        let d_lat = margin_m / 111_320.0;
+        let cos_lat = mid_lat.to_radians().cos().abs().max(0.2);
+        let d_lon = d_lat / cos_lat;
+
+        let min_lat = origin.0.min(dest.0) - d_lat;
+        let max_lat = origin.0.max(dest.0) + d_lat;
+        let min_lon = origin.1.min(dest.1) - d_lon;
+        let max_lon = origin.1.max(dest.1) + d_lon;
+
+        let mut candidates: Vec<OsmPoi> = self
+            .memory
+            .query_pois_by_bbox(
+                min_lat,
+                max_lat,
+                min_lon,
+                max_lon,
+                vec!["road".to_string()],
+                200,
+            )
+            .await?;
+
+        let fts_hits = self
+            .memory
+            .search_pois_fts(road_query, Some("road".to_string()), Some((mid_lat, mid_lon)), 25)
+            .await?;
+        let mut seen: HashSet<String> = candidates.iter().map(|p| p.osm_id.clone()).collect();
+        for p in fts_hits {
+            if p.lat >= min_lat
+                && p.lat <= max_lat
+                && p.lon >= min_lon
+                && p.lon <= max_lon
+                && seen.insert(p.osm_id.clone())
+            {
+                candidates.push(p);
+            }
+        }
+
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+
+        let ql = road_query.trim().to_lowercase();
+        let q_tokens = extract_search_tokens(road_query);
+        let requested_num = extract_road_number(road_query);
+
+        let mut best: Option<(i64, f64, OsmPoi)> = None;
+        for poi in candidates {
+            let name_l = poi.name.to_lowercase();
+            let tags_l = poi.raw_tags_json.to_lowercase();
+
+            // Strict road-number discipline: if the user asked for "Road Number 1",
+            // NEVER substitute "Road No. 2" or a differently-numbered road!
+            if let Some(ref req_num) = requested_num {
+                let poi_num = extract_road_number(&poi.name);
+                if let Some(ref pnum) = poi_num
+                    && pnum != req_num
+                {
+                    continue;
+                }
+            }
+
+            let mut score: i64 = 0;
+            if name_l == ql || tags_l.contains(&format!("\"query_hint\":\"{ql}\"")) {
+                score += 100;
+            }
+            if name_l.contains(&ql) {
+                score += 60;
+            }
+            if let Some(ref req_num) = requested_num
+                && extract_road_number(&poi.name).as_deref() == Some(req_num.as_str())
+            {
+                score += 80;
+            }
+            let token_hits = q_tokens
+                .iter()
+                .filter(|t| name_l.contains(t.as_str()) || tags_l.contains(t.as_str()))
+                .count() as i64;
+            if !q_tokens.is_empty() && token_hits == 0 {
+                continue;
+            }
+            score += token_hits * 25;
+            if tags_l.contains("\"via_points\"") {
+                score += 30;
+            }
+            if score <= 0 {
+                continue;
+            }
+
+            let dist = haversine_m(origin.0, origin.1, poi.lat, poi.lon)
+                + haversine_m(poi.lat, poi.lon, dest.0, dest.1);
+            let replace = match &best {
+                None => true,
+                Some((best_score, best_dist, _)) => {
+                    score > *best_score || (score == *best_score && dist < *best_dist)
+                }
+            };
+            if replace {
+                best = Some((score, dist, poi));
+            }
+        }
+
+        let Some((_, _, chosen)) = best else {
+            return Ok(None);
+        };
+
+        // Extract linear geometry shaping points (`via_points`) from raw_tags_json if present.
+        let mut pts: Vec<(f64, f64)> = serde_json::from_str::<serde_json::Value>(&chosen.raw_tags_json)
+            .ok()
+            .and_then(|v| v.get("via_points").cloned())
+            .and_then(|vp| serde_json::from_value::<Vec<[f64; 2]>>(vp).ok())
+            .map(|arr| {
+                arr.into_iter()
+                    .filter(|p| p[0].is_finite() && p[1].is_finite())
+                    .map(|p| (p[0], p[1]))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if pts.is_empty() {
+            pts.push((chosen.lat, chosen.lon));
+        } else if pts.len() >= 2 {
+            // Orient road shaping points along travel direction (origin -> dest) to avoid U-turns.
+            let first = pts[0];
+            let last = *pts.last().unwrap();
+            let fwd = haversine_m(origin.0, origin.1, first.0, first.1)
+                + haversine_m(last.0, last.1, dest.0, dest.1);
+            let rev = haversine_m(origin.0, origin.1, last.0, last.1)
+                + haversine_m(first.0, first.1, dest.0, dest.1);
+            if rev < fwd {
+                pts.reverse();
+            }
+        }
+
+        Ok(Some((chosen.name, pts)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2486,5 +2695,30 @@ fn corridor_category_synonyms(cat: &str) -> (Vec<String>, Vec<String>) {
         other => (vec![other.to_string()], Vec::new()),
     }
 }
+
+/// Extract an explicit road/lane/sector number token (e.g. "Road Number 1" -> Some("1"),
+/// "Ashok Nagar road no.2" -> Some("2")) so differently numbered roads are never confused.
+fn extract_road_number(text: &str) -> Option<String> {
+    let tokens: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if matches!(tok.as_str(), "no" | "number" | "num" | "road" | "lane" | "sector" | "cross")
+            && let Some(next) = tokens.get(idx + 1)
+            && next.chars().all(|c| c.is_ascii_digit())
+        {
+            return Some(next.clone());
+        }
+    }
+    // Fallback: standalone numeric token at end (e.g. "Ashok Nagar 1")
+    tokens
+        .iter()
+        .rev()
+        .find(|t| t.len() <= 3 && t.chars().all(|c| c.is_ascii_digit()))
+        .cloned()
+}
+
 
 

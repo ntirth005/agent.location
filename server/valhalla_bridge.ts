@@ -10,6 +10,7 @@ export interface ValhallaBridgeHandle {
 interface ValhallaLocation {
   lat: number;
   lon: number;
+  type?: 'break' | 'through' | 'via' | 'break_through';
 }
 
 interface ValhallaRouteRequest {
@@ -185,7 +186,20 @@ async function fetchOsrmRouteAsValhalla(
   if (locations.length < 2) return null;
   const profile = costing === 'pedestrian' ? 'foot' : 'driving';
   const coords = locations.map((l) => `${l.lon.toFixed(6)},${l.lat.toFixed(6)}`).join(';');
-  const url = `https://router.project-osrm.org/route/v1/${profile}/${coords}?overview=full&geometries=polyline6&steps=true&alternatives=${alternates > 0 ? 'true' : 'false'}`;
+  const hasThrough = locations.some((l) => l.type === 'through' || l.type === 'via');
+  let waypointsParam = '';
+  if (hasThrough && locations.length >= 3) {
+    const breakIndices: number[] = [];
+    for (let i = 0; i < locations.length; i++) {
+      const isEdge = i === 0 || i === locations.length - 1;
+      const isThrough = locations[i].type === 'through' || locations[i].type === 'via';
+      if (isEdge || !isThrough) {
+        breakIndices.push(i);
+      }
+    }
+    waypointsParam = `&waypoints=${breakIndices.join(';')}`;
+  }
+  const url = `https://router.project-osrm.org/route/v1/${profile}/${coords}?overview=full&geometries=polyline6&steps=true&alternatives=${alternates > 0 && !hasThrough ? 'true' : 'false'}${waypointsParam}`;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3500);

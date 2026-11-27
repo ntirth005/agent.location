@@ -8,6 +8,7 @@ import { startValhallaBridge, type ValhallaBridgeHandle } from './valhalla_bridg
 import {
   DEFAULT_INDIA_POIS,
   ensureIndiaPlaceInLocationDb,
+  ensureIndiaRoadInLocationDb,
   hydrateIndiaQueryPois,
   listPoisFromLocationDb,
   syncLiveOsmAroundPoint,
@@ -489,6 +490,13 @@ queue_capacity = 1000
       }
       if (typeof args.origin === 'string' && args.origin.trim()) {
         await ensureIndiaPlaceInLocationDb(this.dbPath, args.origin, this.currentPin);
+      }
+      if (Array.isArray(args.via_roads) && args.via_roads.length > 0) {
+        const roadTasks = args.via_roads
+          .filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+          .slice(0, 4)
+          .map((roadName) => ensureIndiaRoadInLocationDb(this.dbPath, roadName, this.currentPin));
+        await Promise.all(roadTasks);
       }
       if (args.action === 'search_nearby' || args.action === 'search_corridor') {
         const q = typeof args.query === 'string' ? args.query : undefined;

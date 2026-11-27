@@ -112,6 +112,7 @@ fn base_intent(action: IntentAction) -> SpatialIntent {
         destination: None,
         start_guidance: false,
         stops: vec![],
+        via_roads: vec![],
         category: None,
         query: None,
         radius_m: None,
@@ -773,4 +774,68 @@ async fn test_corridor_stops_match_detour_bbox_synonyms_and_ignore_stationary_te
         res.range_warning
     );
 }
+
+#[tokio::test]
+async fn test_via_roads_routes_through_exact_road_number_not_stop() {
+    let dir = tempdir().unwrap();
+    let (valhalla_url, mock_state) = spawn_mock_valhalla().await;
+    let (engine, _sink) = seed_engine(valhalla_url, dir.path().join("via_roads.db"));
+
+    // Seed both Road No. 1 and Road No. 2 in Ashok Nagar with real linear `via_points` geometries.
+    let (r1_r9, r1_r10) = lat_lon_to_h3_i64(23.3492, 85.3095).unwrap();
+    let (r2_r9, r2_r10) = lat_lon_to_h3_i64(23.3495, 85.3059).unwrap();
+    engine
+        .memory()
+        .bulk_upsert_pois(vec![
+            OsmPoi {
+                osm_id: "road:way:2".to_string(),
+                name: "Ashok Nagar road no.2".to_string(),
+                category: "road".to_string(),
+                raw_tags_json: r#"{"highway":"residential","via_road":true,"via_points":[[23.3500,85.3059],[23.3489,85.3059]]}"#.to_string(),
+                lat: 23.3495,
+                lon: 85.3059,
+                h3_res9: r2_r9,
+                h3_res10: r2_r10,
+            },
+            OsmPoi {
+                osm_id: "road:way:1".to_string(),
+                name: "ashok nagar road no. 1".to_string(),
+                category: "road".to_string(),
+                raw_tags_json: r#"{"highway":"unclassified","via_road":true,"via_points":[[23.3498,85.3095],[23.3486,85.3094]]}"#.to_string(),
+                lat: 23.3492,
+                lon: 85.3095,
+                h3_res9: r1_r9,
+                h3_res10: r1_r10,
+            },
+        ])
+        .await
+        .unwrap();
+
+    let mut intent = base_intent(IntentAction::Route);
+    intent.origin = Some("23.3463,85.2841".to_string());
+    intent.destination = Some("23.3146,85.3255".to_string());
+    intent.via_roads = vec!["Ashok Nagar, Road Number 1".to_string()];
+
+    let res = engine.execute(intent).await.unwrap();
+    assert!(res.feasible, "expected via_roads route to be feasible: {}", res.summary);
+    assert!(
+        res.summary.to_lowercase().contains("via ashok nagar road no. 1"),
+        "summary must report exact road no. 1 (not road no. 2): {}",
+        res.summary
+    );
+    assert!(
+        res.selected_stops.is_empty(),
+        "a via-road path must NOT be emitted as a landmark stop: {:?}",
+        res.selected_stops
+    );
+    // Verify Valhalla received 4 locations: origin (break), 2 road shaping pts (through), dest (break).
+    let last_req = mock_state.last_route_request.lock().unwrap().clone().unwrap();
+    let locs = last_req["locations"].as_array().unwrap();
+    assert_eq!(locs.len(), 4);
+    assert_eq!(locs[0]["type"], "break");
+    assert_eq!(locs[1]["type"], "through");
+    assert_eq!(locs[2]["type"], "through");
+    assert_eq!(locs[3]["type"], "break");
+}
+
 

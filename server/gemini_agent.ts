@@ -93,7 +93,7 @@ const LOCATION_TOOLS: FunctionDeclaration[] = [
         stops: {
           type: Type.ARRAY,
           description:
-            'Optional ordered/constrained stops along the route. Always populate query with the exact shop name if already discovered via search_nearby.',
+            'Optional places/landmarks to STOP at along the route (e.g. flower shop, pharmacy, ATM). Do NOT put roads/streets here — use via_roads for roads/paths.',
           items: {
             type: Type.OBJECT,
             properties: {
@@ -111,6 +111,12 @@ const LOCATION_TOOLS: FunctionDeclaration[] = [
             },
             required: ['category'],
           },
+        },
+        via_roads: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description:
+            'Roads, streets, lanes, highways, or paths to drive THROUGH continuously (e.g. ["Ashok Nagar, Road Number 1"], ["Ring Road"]). Always use via_roads (never stops) when the user asks to go via a road or street.',
         },
         category: {
           type: Type.STRING,
@@ -250,8 +256,9 @@ export class GeminiConversationAgent {
       'Never invent distances, ETAs, coordinates, or turn directions — ALWAYS call the provided location_* tools to compute routes, nearby POIs, personal memory, watches, isochrones, or live snapshots.',
       `Live ambient context from locationd: pin=(${host.currentPin.lat.toFixed(5)}, ${host.currentPin.lon.toFixed(5)}), locality=${String(snapshot.locality ?? host.currentPin.label)}, motion=${String(snapshot.motion_state ?? 'STATIONARY')}, speed_kph=${String(snapshot.speed_kph ?? 0)}, rain_hazard=${String(snapshot.rain_hazard_active ?? false)}, hands_free=${String(snapshot.hands_free_recommended ?? false)}.`,
       'When the user asks to go somewhere or navigate, call location_execute with start_guidance=true unless they only asked for a quick ETA check.',
-      'When routing with intermediate stops (e.g. flowers, medicines, groceries) or a specific "via <road/locality/landmark>" (e.g. "via Ashok Nagar, Road Number 1"), pass BOTH category (e.g. "place" or "landmark" for roads/localities) AND query in each stop entry. If specific shop names were already found earlier in the conversation (e.g. "Flower Shop", "Appolo pharmcy"), pass those exact names in stops[].query so locationd routes directly through them.',
-      'For an explicit "via <place/road>" waypoint, pass max_detour_min=25 so the requested road or locality is included even if it is not on the shortest default path. When the user says they have extra time or want to include further stops (e.g. "I have time", "get through those also", "detour is fine"), pass a generous max_detour_min such as 30 (or 45 if shops are farther away) instead of leaving the 10-minute default.',
+      'CRITICAL DISTINCTION — Paths vs Landmarks: When the user asks to go via a road, street, lane, highway, or path (e.g. "via Ashok Nagar, Road Number 1", "via Kadru Road"), ALWAYS pass it in via_roads (NOT stops) so the engine resolves the road geometry and routes continuously THROUGH that exact road. Use stops ONLY for discrete places/shops/landmarks where the user actually stops (e.g. flowers, medicines, ATM).',
+      'When routing with intermediate errand stops (e.g. flowers, medicines, groceries), pass BOTH category AND query in each stop entry. If specific shop names were already found earlier in the conversation (e.g. "Flower Shop", "Appolo pharmcy"), pass those exact names in stops[].query so locationd routes directly through them.',
+      'When the user says they have extra time or want to include further stops (e.g. "I have time", "get through those also", "detour is fine"), pass a generous max_detour_min such as 30 (or 45 if shops are farther away) instead of leaving the 10-minute default.',
       'When the user asks to find specific places, dishes, shops, or restaurants (e.g. "biryani houses", "petrol pump", "hospital"), call location_execute ONCE with action="search_nearby", query="<the specific thing>", radius_m=60000 (omit category when using a dish/brand/name query so matches are not filtered out; locationd automatically expands beyond 60 km up to 250 km if nothing is closer).',
       'Make at most 1-2 tool calls per turn. Report exact place names, distances in km, and estimated travel time from the tool result clearly.',
       'When the user asks to remember a place or add an avoid rule, call location_memory (passing the current pin lat/lon if they say "here" or "my current spot"). If locationd returns error_code="forbidden", explain clearly that persistent writes require preapproved owner authorization.',

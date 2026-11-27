@@ -143,6 +143,7 @@ pub fn vehicle_costing_options(vehicle: VehicleProfile, after_sunset: bool) -> V
 #[derive(Debug, Clone)]
 pub struct RouteRequest {
     pub waypoints: Vec<(f64, f64)>,
+    pub through_indices: Vec<usize>,
     pub vehicle: VehicleProfile,
     pub alternates: u8,
     pub exclude_locations: Vec<(f64, f64)>,
@@ -213,7 +214,14 @@ impl ValhallaClient {
         let locations: Vec<Value> = req
             .waypoints
             .iter()
-            .map(|&(lat, lon)| json!({ "lat": lat, "lon": lon }))
+            .enumerate()
+            .map(|(idx, &(lat, lon))| {
+                if req.through_indices.contains(&idx) {
+                    json!({ "lat": lat, "lon": lon, "type": "through" })
+                } else {
+                    json!({ "lat": lat, "lon": lon, "type": "break" })
+                }
+            })
             .collect();
 
         let mut body = json!({

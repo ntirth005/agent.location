@@ -184,6 +184,7 @@ fn base_intent(action: IntentAction) -> SpatialIntent {
         destination: None,
         start_guidance: false,
         stops: vec![],
+        via_roads: vec![],
         category: None,
         query: None,
         radius_m: None,

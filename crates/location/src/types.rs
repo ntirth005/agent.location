@@ -91,6 +91,8 @@ pub struct SpatialIntent {
     #[serde(default)]
     pub stops: Vec<StopConstraint>,
     #[serde(default)]
+    pub via_roads: Vec<String>,
+    #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
     pub query: Option<String>,

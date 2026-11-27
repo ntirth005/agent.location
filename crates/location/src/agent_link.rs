@@ -262,6 +262,7 @@ pub fn build_agent_card() -> Value {
                         "destination": {"type": "string"},
                         "start_guidance": {"type": "boolean"},
                         "stops": {"type": "array"},
+                        "via_roads": {"type": "array"},
                         "category": {"type": "string"},
                         "query": {"type": "string"},
                         "radius_m": {"type": "number"},

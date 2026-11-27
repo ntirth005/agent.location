@@ -767,6 +767,7 @@ async fn attempt_habit_destination_inference<S: EventSink>(
         .valhalla
         .route(&RouteRequest {
             waypoints: vec![(fix.lat, fix.lon), (dest_lat, dest_lon)],
+            through_indices: Vec::new(),
             vehicle,
             alternates: 0,
             exclude_locations: Vec::new(),
@@ -1137,6 +1138,7 @@ async fn poll_corridor_traffic<S: EventSink>(
         .valhalla
         .route(&RouteRequest {
             waypoints: vec![(fix.lat, fix.lon), (dest_lat, dest_lon)],
+            through_indices: Vec::new(),
             vehicle,
             alternates: 0,
             exclude_locations: Vec::new(),
@@ -1151,6 +1153,7 @@ async fn poll_corridor_traffic<S: EventSink>(
         .valhalla
         .route(&RouteRequest {
             waypoints: vec![(fix.lat, fix.lon), (dest_lat, dest_lon)],
+            through_indices: Vec::new(),
             vehicle,
             alternates: 0,
             exclude_locations: exclude_pts,
