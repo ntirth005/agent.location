@@ -1,157 +1,525 @@
-# 06 — `location` ↔ `conversation_agent` Communication Contract
+# 06 — `location` ↔ Saiy `conversation_agent` Integration Contract (Stage 6)
 
-> **STATUS: DRAFT — WILL BE UPDATED BEFORE IMPLEMENTATION (STAGE 6 HOLD)**
-> **MANDATORY RULE:** Do **NOT** implement Stage 6 (`conversation_agent`-specific bridge, IPC adapter, or protocol wiring beyond the generic standalone HTTP/Webhook ports in Stages 0–5) without first **stopping and asking the user**. This document will be updated with final `conversation_agent` details before Stage 6 begins.
+> **STATUS: APPROVED STAGE 6 SPECIFICATION — READY FOR IMPLEMENTATION**
+> **Goal:** Integrate the deterministic pure-Rust `location` spatial engine (`locationd`) into the Saiy host (`AgentDaemon` + `board`) using **Saiy's existing `agent_link` and `board.sock` Unix-domain-socket protocols**—with **zero gRPC**, **zero HTTP webhooks**, and **zero LLM wrapper daemons** around `locationd`.
 >
-> **Goal:** Define the baseline bidirectional boundary between the `location` spatial engine and `conversation_agent` (voice/text LLM orchestrator) without violating the hexagonal standalone core.
+> **RFC 2119 Discipline:** The keywords **MUST**, **MUST NOT**, **REQUIRED**, **SHOULD**, and **MAY** in this document are binding constraints. Any implementer (human or AI) **MUST** satisfy Section 1 and pass Section 7 before declaring Stage 6 complete.
 
 ---
 
-## 1. Communication Topology
+## 1. Strict Anti-Deviation Contract (DO NOT VIOLATE)
 
-`location` never generates conversational prose or talks directly to the user, and `conversation_agent` never computes geometry, H3 cells, or Valhalla routes. They communicate strictly through two decoupled channels:
+1. **Deterministic Pure-Rust Core Lock (Zero LLMs in `locationd`):**
+   * `LocationEngine` (`src/executor.rs`, `src/radar.rs`, `src/navigation.rs`, `src/geofence.rs`, `src/memory.rs`, `src/valhalla.rs`, `src/vrp.rs`, `src/feeds/`) **MUST** remain 100% deterministic Rust.
+   * You **MUST NOT** embed LLM clients, prompt templates, or model calls inside `locationd`.
+2. **No `evaluator`-Style LLM Wrapper Daemon Lock:**
+   * You **MUST NOT** build a separate Python or Rust LLM wrapper daemon around `locationd` (unlike Saiy's `EvaluatorService` wrapping `crates/scheduler`).
+   * **Why:**
+     * `crates/scheduler` is a blind cron/timer ticker with no user-facing NLU and no cross-system context, whereas `locationd` already receives structured `SpatialIntent` tool arguments directly from `conversation_agent`'s LLM (`location_execute`).
+     * `AgentDaemon`'s `Announcer` already uses an LLM to reword outbound notices and gate delivery (`now | later | quiet`) via `PresenceTracker`.
+     * Real-time `NAVIGATION_CUE` (braking/turns) and `HAZARD_ALERT` (closures/floods) events are safety/time-critical and **MUST NOT** suffer multi-second extra LLM round-trips.
+   * **Cross-Domain Schedule Intelligence:** If schedule/calendar awareness needs live ETA or rain flags (e.g., *"Leave 20 minutes early for your 3 PM meeting"*), Saiy's existing `EvaluatorService` (`FactsBuilder`) **MAY** query `location_snapshot` / `location_execute` (`action: "eta"`) or read `board.sock`—never wrap `locationd` itself in an LLM daemon.
+3. **No gRPC Lock:**
+   * You **MUST NOT** use gRPC, `.proto` schemas, `tonic`, or `prost` for `location` ↔ `conversation_agent` integration. Saiy retired gRPC for agent-to-conversation communication (`plan_grpc.sock` and `proto/planner_service.proto` were removed in Agent Link L3; only Python `MemoryService` retains gRPC).
+4. **No HTTP/Webhook for Agent Bridge Lock:**
+   * You **MUST NOT** wire `AgentDaemon` to `locationd` over HTTP (`/v1/execute`, webhook POST) in production Saiy integration.
+   * Keep `src/http_api.rs` and `src/telemetry.rs` intact for standalone local harness testing and mobile GPS/IMU intake (`POST /v1/telemetry`, `GET /v1/telemetry/ws`), while **all** `conversation_agent` communication uses Saiy's newline-JSON UDS protocols (`location.sock` ↔ `agent.sock` + `board.sock`).
+5. **Hexagonal Boundary Lock:**
+   * `LocationEngine` **MUST NOT** import or depend on `agent_link`, `board.sock`, or UDS framing types.
+   * Implement Stage 6 exclusively in swappable edge modules:
+     * An `agent_link` UDS adapter module (`src/agent_link.rs`) wrapping `Arc<LocationEngine<S>>`,
+     * A `SaiyEventSink` implementing `location::ports::EventSink` (composed inside `CompositeSink`), and
+     * A thin `board.sock` client pushing typed ambient state keys.
+6. **Conversation Authority & Untrusted-Text Lock:**
+   * `locationd` **MUST NOT** render UI/phone cards, speak directly to TTS, mint approval tokens, or trust unverified context claims. `AgentDaemon` owns all cards, user presence/away policy, `outbox.db`, and token minting.
+
+---
+
+## 2. Communication Topology (`agent_link` + `board.sock`)
+
+`locationd` participates as a first-class Saiy system agent alongside `planner` (`plan.sock`) and `evaluator` (`eval.sock`):
 
 ```text
-                    ┌──────────────────────────────────────────┐
-                    │           conversation_agent             │
-                    │  • LLM dialog, TTS/STT, user intent      │
-                    │  • Urgency gating & hands-free voice UX  │
-                    │  • Holds system-prompt AmbientContext    │
-                    └───────┬──────────────────────────▲───────┘
+                    ┌──────────────────────────────────────────────────┐
+                    │       conversation_agent (Saiy AgentDaemon)      │
+                    │  • $RUNTIME_DIR/agent.sock (newline-JSON + UID)  │
+                    │  • AgentLinkRegistry & ToolRegistry (allowlist)  │
+                    │  • InteractionBroker -> outbox.db -> Announcer   │
+                    │  • AgentCalls (hidden offered=false tools)       │
+                    └───────┬──────────────────────────▲───────────────┘
                             │                          │
-      1. Synchronous Tool   │                          │ 2. Asynchronous Push
-         Calls (Inbound)    │                          │    Events (Outbound)
-   • execute(SpatialIntent) │                          │ • alert (SpatialAlert)
-   • mutate_memory(cmd)     │                          │ • withdraw (alert_id)
-   • sync_watch(cmd)        │                          │ • ambient (AmbientContext)
-   • ambient_snapshot()     │                          │
-   • resolve_alert(res)     │                          │
+      1. Synchronous UDS    │                          │ 2. Asynchronous UDS
+         Calls (Inbound)    │                          │    Interactions (Outbound)
+         -> location.sock   │                          │    -> agent.sock
+    • agent.describe        │                          │ • agent_offer
+    • agent.call            │                          │ • announce (kind: notice)
+      (execute, memory,     │                          │ • ask (question / approval)
+       watch, snapshot,     │                          │ • withdraw_interaction
+       resolve_alert)       │                          │
                             ▼                          │
                     ┌──────────────────────────────────┴───────┐
-                    │       locationd (LocationEngine)         │
-                    │  • Inbound: HTTP /v1/* (or direct Rust)  │
-                    │  • Outbound: trait EventSink             │
-                    │    (Webhook POST today / IPC tomorrow)   │
+                    │         locationd (Rust Daemon)          │
+                    │  • $RUNTIME_DIR/location.sock (0600)     │
+                    │  • Arc<LocationEngine<CompositeSink>>    │
+                    │  • HTTP/WS Telemetry (:8765) for phone   │
+                    └──────────────────┬───────────────────────┘
+                                       │
+                                       │ 3. Silent Typed Telemetry (Outbound)
+                                       │    board.set_many -> $RUNTIME_DIR/board.sock
+                                       ▼
+                    ┌──────────────────────────────────────────┐
+                    │          Saiy Blackboard (board)         │
+                    │  • [namespaces.location] typed keys only │
+                    │  • NO free strings; TTL auto-expires     │
                     └──────────────────────────────────────────┘
 ```
 
-### Transport Modes (Zero Core Changes)
-1. **Local HTTP + Webhook Mode (Ready Today):**
-   * `conversation_agent` calls `locationd`'s loopback HTTP endpoints (`http://127.0.0.1:8765/v1/*`) with `Authorization: Bearer <bearer_token>`.
-   * `locationd` pushes outbound `EventSink` envelopes (`alert`, `withdraw`, `ambient`) via HTTP `POST` to `config.events.webhook_url` (e.g., `http://127.0.0.1:9000/hooks/location`), with `GET /v1/events` and `GET /v1/snapshot` as pull fallbacks on restart/reconnect.
-2. **In-Process / Future IPC Mode (Zero Refactoring):**
-   * Because `LocationEngine` is a pure Rust library (`src/lib.rs`), a Rust host can either embed `Arc<LocationEngine>` directly or wrap it in one thin Unix-socket / gRPC / message-bus adapter implementing `trait EventSink`—zero changes to routing, memory, or radar code.
+### Transport, Runtime Directory & Socket Security Rules
+1. **Runtime Directory:** Resolve `$SAIY_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/saiy`, else `/tmp/saiy_uid_<uid>` (directory mode `0750`, matching Saiy's `ServiceId::runtime_dir`).
+2. **PID Lock & Socket Ownership:**
+   * Acquire exclusive PID lock at `$RUNTIME_DIR/location.pid` before binding `$RUNTIME_DIR/location.sock` (mode `0600`).
+   * Remove stale `location.sock` only after confirming no live process holds `location.pid`.
+3. **Peer Authentication (`SO_PEERCRED`):**
+   * On every accepted stream on `location.sock` and every outgoing connection to `agent.sock` / `board.sock`, verify kernel peer credentials (`SO_PEERCRED`): **`peer_uid == getuid()`**. Drop/refuse mismatches immediately.
+4. **Line Framing & Limits (Matching `src/shared/agent_link/`):**
+   * Protocol: **one UTF-8 JSON object per `\n`-terminated line** over `AF_UNIX` `SOCK_STREAM` (one request line out, one reply line back).
+   * Wire version: send `"v": 1` (and `"contract": 1` in `AgentCard`); accept `v` in `{1, 2}` (missing `"v"` defaults to `1`; boolean values are rejected). Reject unsupported versions with `"error_code": "unsupported_version"` and `"supported": [1, 2]`.
+   * Bounds: `MAX_LINE_BYTES = 1_048_576` (1 MiB), `MAX_ARGS_BYTES = 262_144` (256 KiB), `MAX_REQUEST_ID = 128`, `MAX_CARD_BYTES = 65_536` (64 KiB), `MAX_DESCRIPTION = 400`, `MAX_SCHEMA_BYTES = 4096`, `MAX_SCHEMA_DEPTH <= 6`, `MAX_SCHEMA_PROPERTIES <= 24`.
 
 ---
 
-## 2. Direction A: `conversation_agent` → `location` (Tool Calls)
+## 3. Required Saiy Host Configuration (Allowlist, Auth Table, Blackboard)
 
-Expose exactly **five** compact tools to `conversation_agent`'s LLM tool registry. Every request schema stays flat (depth $\le 3$, size $\le 4\text{ KiB}$) and returns compact, LLM-ready summaries (never raw multi-MB GeoJSON).
+Before `AgentDaemon` will probe `location.sock` or accept `announce`/`ask` from `locationd`, the Saiy host **MUST** declare `location` in three data files (never bypass these in code):
 
-| Tool Name | `locationd` Endpoint | `LocationEngine` Method | When `conversation_agent` Calls It |
-| :--- | :--- | :--- | :--- |
-| **`location_execute`** | `POST /v1/execute` | `engine.execute(intent)` | User asks for a route (`start_guidance: true`), quick ETA (`eta`), nearby places (`search_nearby`), corridor POIs, time-space isochrone, departure planning (`depart_at`/`arrive_by`), trip history (`trip_history`), or live snapshot. |
-| **`location_memory`** | `POST /v1/memory` | `engine.mutate_memory(cmd, allow)` | User says *"Remember this is Home"*, *"Avoid Andheri Subway when it rains"*, or *"Notify me 10 min before home"*. |
-| **`location_watch`** | `POST /v1/watches` | `engine.sync_watch(cmd)` | Grocery/task skill adds or clears a passive category watch (`supermarket`, `pharmacy`, etc.). |
-| **`location_snapshot`** | `GET /v1/snapshot` | `engine.ambient_snapshot()` | Pull current road, neighborhood (`locality`), nearest landmark, speed, ETA, rain flag, and `hands_free_recommended` on cold start or context refresh. |
-| **`location_resolve_alert`** | `POST /v1/events/{alert_id}/resolve` | `engine.resolve_alert(res)` | User answers *"Yes, stop there"*, *"No, skip it"*, or stays silent past `expires_at`. |
+### 3.1 `config/agent_link.toml` (Development Fallback; `/etc/saiy/agent_link.toml` in Production)
+```toml
+[agents.location]
+socket = "location.sock"
+service = "location"
+claims = [
+  "location.query",
+  "location.memory",
+  "location.watch",
+  "location.snapshot",
+  "location.alert_resolve",
+]
+interactions = ["notice", "question", "approval"]
 
-### Write-Safety Policy (`X-Allow-Persistent-Writes`)
-* Read-only speculative LLM turns or unconfirmed tool proposals **MUST** send `X-Allow-Persistent-Writes: false` on `POST /v1/memory`.
-* `LocationEngine` enforces this at the core boundary (`allow_persistent_writes == false` returns `403 Forbidden` / `EngineError::Refused`).
-* Only after explicit user confirmation (or a trusted direct user command like *"Save this as Home"*) should `conversation_agent` send `X-Allow-Persistent-Writes: true`.
+[agents.location.tools.execute]
+risk = "low"
+guest_ok = false
+timeout_s = 15
+
+[agents.location.tools.memory]
+risk = "low"
+guest_ok = false
+timeout_s = 10
+
+[agents.location.tools.watch]
+risk = "low"
+guest_ok = false
+timeout_s = 5
+
+[agents.location.tools.snapshot]
+risk = "read_only"
+guest_ok = false
+timeout_s = 5
+
+# Internal callback for card / voice alert responses; never offered to the LLM directly.
+[agents.location.tools.resolve_alert]
+risk = "low"
+offered = false
+timeout_s = 5
+```
+
+### 3.2 `crates/saiy-protocol/src/auth_table.rs` (+ Exported `tests/fixtures/auth_table.json`)
+* Permit the `location` process domain to call:
+  * `agent.agent_offer`
+  * `agent.announce`
+  * `agent.ask`
+  * `agent.agent_interaction` (legacy alias, if needed)
+  * `agent.withdraw_interaction` (Stage 6 addition for §5.2)
+  * `board.set`, `board.set_many` (already `ANY_FLEET`)
+* Permit `AgentDaemon` (`Mind`) to call `location.agent.describe` and `location.agent.call`.
+
+### 3.3 `config/board.toml` (`[namespaces.location]`)
+Saiy's blackboard (`crates/saiy-protocol/src/board.rs`) **forbids free-string keys** (`enum | int | float | bool | id | timestamp` only, so model/untrusted strings never land on the board). Publish **only** bounded typed state here:
+
+```toml
+[namespaces.location]
+program = ["target/debug/locationd", "target/release/locationd"]
+pid_file = "location.pid"
+reads = ["sentinel.alert_level"]
+
+[namespaces.location.keys.motion_state]
+kind = "enum"
+values = ["stationary", "moving_guided", "moving_free_roam"]
+reliable = true
+heartbeat_s = 15
+ttl_s = 45
+
+[namespaces.location.keys.vehicle]
+kind = "enum"
+values = ["two_wheeler", "car", "walk", "run"]
+ttl_s = 60
+
+[namespaces.location.keys.speed_kph]
+kind = "float"
+min = 0.0
+max = 300.0
+ttl_s = 30
+
+[namespaces.location.keys.eta_min]
+kind = "float"
+min = 0.0
+max = 1440.0
+ttl_s = 60
+
+[namespaces.location.keys.rain_hazard_active]
+kind = "bool"
+ttl_s = 300
+
+[namespaces.location.keys.hands_free_recommended]
+kind = "bool"
+reliable = true
+heartbeat_s = 15
+ttl_s = 45
+
+[namespaces.location.keys.updated_at]
+kind = "timestamp"
+ttl_s = 60
+```
+* **Free-text strings (`current_road`, `locality`, `nearest_landmark`, `destination_label`, `next_turn.instruction`) MUST NOT be put on `board.sock`.** Fetch them via `location_snapshot` (`agent.call`) when a turn needs spatial prose context.
 
 ---
 
-## 3. Direction B: `location` → `conversation_agent` (Outbound `EventSink` Envelope)
+## 4. Direction A: `conversation_agent` → `locationd` (`location.sock`)
 
-Every outbound event delivered to `config.events.webhook_url` uses a uniform tagged JSON envelope (`OutboundEnvelope` in `src/sinks.rs`):
+### 4.1 Discovery: `agent_offer` + `agent.describe`
+1. After binding `location.sock`, `locationd` connects to `$RUNTIME_DIR/agent.sock` (best-effort) and sends:
+   ```json
+   {"op":"agent_offer","agent_id":"location"}
+   ```
+2. `AgentLinkRegistry` connects to `$RUNTIME_DIR/location.sock` and sends:
+   ```json
+   {"op":"agent.describe","v":1}
+   ```
+3. `locationd` **MUST** reply with a valid `AgentCard` matching `src/shared/agent_link/card.py` rules (sanitized ASCII/NFKC text, no `<`, `>`, `` ` ``, or control characters, tool description ≤ 400 chars, flat parameter schemas depth ≤ 6 and ≤ 4096 bytes):
+   ```json
+   {
+     "ok": true,
+     "v": 1,
+     "card": {
+       "agent_id": "location",
+       "contract": 1,
+       "tools": [
+         {
+           "name": "execute",
+           "description": "Compute routes, ETAs, nearby POIs, corridor stops, time-space isochrones, trip history, or live snapshot.",
+           "parameters": {
+             "type": "object",
+             "properties": {
+               "action": {"type": "string", "enum": ["route", "eta", "search_corridor", "search_nearby", "snapshot", "isochrone", "trip_history"]},
+               "vehicle": {"type": "string", "enum": ["two_wheeler", "car", "walk", "run"]},
+               "origin": {"type": "string"},
+               "destination": {"type": "string"},
+               "start_guidance": {"type": "boolean"},
+               "stops": {"type": "array"},
+               "category": {"type": "string"},
+               "query": {"type": "string"},
+               "radius_m": {"type": "number"},
+               "limit": {"type": "integer"},
+               "depart_at": {"type": "string"},
+               "arrive_by": {"type": "string"},
+               "history_days": {"type": "integer"},
+               "avoid_tags": {"type": "array"},
+               "max_detour_min": {"type": "number"},
+               "time_budget_min": {"type": "number"},
+               "aqi_aware": {"type": "boolean"},
+               "allow_web_lookup": {"type": "boolean"}
+             },
+             "required": ["action"]
+           },
+           "mode": "call",
+           "min_risk": "low",
+           "context_needs": [],
+           "task_kind": "task",
+           "offered": true
+         },
+         {
+           "name": "memory",
+           "description": "Read or manage saved personal places, avoid rules, or ETA geofences.",
+           "parameters": {
+             "type": "object",
+             "properties": {
+               "op": {"type": "string", "enum": ["upsert_note", "add_avoid_rule", "set_geofence", "delete", "list"]},
+               "target": {"type": "string"},
+               "rule_type": {"type": "string"},
+               "osm_id": {"type": "string"},
+               "lat": {"type": "number"},
+               "lon": {"type": "number"},
+               "polygon": {"type": "array"},
+               "note": {"type": "string"},
+               "tags": {"type": "array"},
+               "valid_hours": {"type": "string"},
+               "weight_delta": {"type": "number"},
+               "eta_threshold_min": {"type": "integer"},
+               "min_speed_kph": {"type": "number"},
+               "webhook_action": {"type": "string"}
+             },
+             "required": ["op"]
+           },
+           "mode": "call",
+           "min_risk": "low",
+           "context_needs": [],
+           "task_kind": "task",
+           "offered": true
+         },
+         {
+           "name": "watch",
+           "description": "Set, remove, or list passive corridor POI watches such as supermarket or pharmacy.",
+           "parameters": {
+             "type": "object",
+             "properties": {
+               "op": {"type": "string", "enum": ["set", "remove", "list"]},
+               "watch_id": {"type": "string"},
+               "owner_module": {"type": "string"},
+               "categories": {"type": "array"},
+               "max_detour_m": {"type": "integer"},
+               "ttl_s": {"type": "integer"}
+             },
+             "required": ["op"]
+           },
+           "mode": "call",
+           "min_risk": "low",
+           "context_needs": [],
+           "task_kind": "task",
+           "offered": true
+         },
+         {
+           "name": "snapshot",
+           "description": "Read current road, locality, landmark, speed, ETA, rain flag, next turn, and hands-free recommendation.",
+           "parameters": {"type": "object", "properties": {}, "required": []},
+           "mode": "call",
+           "min_risk": "read_only",
+           "context_needs": [],
+           "task_kind": "task",
+           "offered": true
+         },
+         {
+           "name": "resolve_alert",
+           "description": "Apply a user outcome (approved, rejected, ignored, expired) to a pending spatial alert.",
+           "parameters": {
+             "type": "object",
+             "properties": {
+               "alert_id": {"type": "string"},
+               "outcome": {"type": "string", "enum": ["approved", "rejected", "ignored", "expired"]},
+               "user_text": {"type": "string"}
+             },
+             "required": ["alert_id", "outcome"]
+           },
+           "mode": "call",
+           "min_risk": "low",
+           "context_needs": [],
+           "task_kind": "task",
+           "offered": false
+         }
+       ],
+       "claims": [
+         {"category": "location.query", "tool": "execute"},
+         {"category": "location.memory", "tool": "memory"},
+         {"category": "location.watch", "tool": "watch"},
+         {"category": "location.snapshot", "tool": "snapshot"},
+         {"category": "location.alert_resolve", "tool": "resolve_alert"}
+       ],
+       "interactions": ["notice", "question", "approval"]
+     }
+   }
+   ```
+* `AgentLinkRegistry` registers the `offered: true` tools in `ToolRegistry` as **`location_execute`**, **`location_memory`**, **`location_watch`**, and **`location_snapshot`**, while **`resolve_alert`** stays hidden (`offered: false`) and is invoked by `AgentDaemon` via `AgentCalls` (`location.alert_resolve`) when the user responds to an `ask` prompt/card.
 
-### 3.1 Proactive Alert (`"kind": "alert"`)
+### 4.2 Tool Invocation: `agent.call`
+Inbound calls arrive on `location.sock` as:
 ```json
 {
-  "kind": "alert",
-  "alert": {
+  "op": "agent.call",
+  "v": 1,
+  "request_id": "9f2a8c4e1b0d4c77a8e1...",
+  "tool": "execute",
+  "args": {
+    "action": "route",
+    "destination": "home",
+    "start_guidance": true
+  },
+  "context": {
+    "episode_id": "ep_1",
+    "turn_id": "turn_42",
+    "origin_ref": "cv1/c42",
+    "caller": "owner_typed",
+    "voice_band": "",
+    "authorization": "review",
+    "tainted": false,
+    "needs": {}
+  }
+}
+```
+**Mandatory Handler Rules in `locationd`:**
+1. **Strict Argument Filtering & Validation:** Reject missing `request_id`, unknown `tool`, args > 256 KiB, missing required fields, or invalid enum/type values with `error_code: "bad_args"` / `"bad_request"` / `"unknown_tool"`. Strip undeclared properties.
+2. **`request_id` Idempotency & In-Flight Deduplication:** Maintain a bounded LRU cache (capacity ≥ 256) of successful (`ok: true`) replies keyed by `request_id`, and share in-flight execution if the same `request_id` arrives concurrently (never double-execute `memory` or `resolve_alert` on retry). Do **not** cache error replies so transient failures can be retried.
+3. **Compact Replies (Never Raw Multi-MB GeoJSON):**
+   * Success: `{"ok": true, "v": 1, "result": <SpatialResult | MemoryResult | WatchResult | AmbientContext | ResolutionOutcome>}`
+   * Error / Refusal: `{"ok": false, "v": 1, "error_code": "...", "error": "...", "retryable": false}`
+
+| `EngineError` / Condition | `error_code` | `retryable` | `AgentLink` Semantics |
+| :--- | :--- | :--- | :--- |
+| Invalid JSON / missing `request_id` | `"bad_request"` | `false` | Refusal (do not retry) |
+| Undeclared tool name | `"unknown_tool"` | `false` | Refusal |
+| `EngineError::BadArgs` / schema mismatch | `"bad_args"` | `false` | Refusal |
+| `EngineError::Refused` / unauthorized write | `"forbidden"` | `false` | Refusal (explain to user/model) |
+| `EngineError::NotFound` | `"refused"` | `false` | Refusal (unknown `alert_id`/alias) |
+| `EngineError::Unavailable` (e.g. Valhalla down) | `"unavailable"` | `true` | Outage (retryable) |
+| `EngineError::Internal` | `"internal"` | `true` | Outage (retryable) |
+| Unsupported wire `v` | `"unsupported_version"` | `false` | Include `"supported": [1, 2]` |
+
+### 4.3 Tightening-Only `CallContext` & Write-Safety Guard (Replaces `X-Allow-Persistent-Writes`)
+`locationd` **MUST** validate `context` tightening-only (matching `CallContext.from_wire` in `src/shared/agent_link/envelopes.py`):
+* Recognized `caller` values: `"admin" | "owner_typed" | "guest" | "unauthorized" | "unknown"`. Any other value **MUST** normalize to `"unauthorized"`.
+* `authorization` is `"preapproved"` **ONLY** when `raw.authorization == "preapproved"` AND `caller in ("admin", "owner_typed")` AND `tainted == false`; otherwise force `"review"`.
+* **Persistent Write Policy for `tool == "memory"`:**
+  * `op == "list"` is read-only (`allow_persistent_writes = false` succeeds for `MemoryOp::List`).
+  * Any mutating `op` (`upsert_note`, `add_avoid_rule`, `set_geofence`, `delete`):
+    * **MUST** refuse (`error_code: "forbidden"`) if `caller not in ("admin", "owner_typed")` or `tainted == true`.
+    * **MUST** pass `allow_persistent_writes = true` to `LocationEngine::mutate_memory` **only** when the caller is untainted owner/admin (`caller in ("admin", "owner_typed") && !tainted`) **and** either `authorization == "preapproved"` or the call passed `AgentDaemon`'s explicit turn/card approval check. Speculative/unconfirmed calls **MUST** pass `allow_persistent_writes = false` so `LocationEngine::mutate_memory` enforces `EngineError::Refused`.
+
+---
+
+## 5. Direction B: `locationd` → `conversation_agent` (`agent.sock` & `board.sock`)
+
+Implement `SaiyEventSink` (`location::ports::EventSink`) to route the three `EventSink` methods strictly onto Saiy's existing outbound channels:
+
+### 5.1 `emit_alert(alert: SpatialAlert)` → `announce` / `ask` on `agent.sock`
+`SaiyEventSink` **MUST** enqueue outgoing interactions onto a bounded in-memory FIFO retry queue (matching `AgentSendQueue`, capacity e.g. 500–2000, exponential backoff 0.5 s → 15 s) that sends lines to `$RUNTIME_DIR/agent.sock` until `AgentDaemon` replies `{"ok": true, "accepted": true}` (or permanently refuses with `retryable: false`).
+
+#### Branch 1 — Informational / Non-Actionable (`alert.requires_action == false`) → `op: "announce"`
+Covers `NAVIGATION_CUE`, `TRIP_INFERRED`, non-actionable `HAZARD_ALERT`, and informational `GEOFENCE_ACTION`. Send with `kind: "notice"` and a `payload.notice` (`notice_record`) object so `AgentDaemon._handle_agent_interaction` commits a durable row into `outbox.db` **before** replying `accepted: true`:
+
+```json
+{
+  "op": "announce",
+  "v": 1,
+  "agent_id": "location",
+  "interaction_id": "n-f3c18a20-7e44-5b91-a210-91b7c32a881e",
+  "kind": "notice",
+  "event": "HAZARD_ALERT",
+  "subject_id": "corridor:western_express",
+  "summary": "Standstill traffic ahead on Western Express Hwy (+12 min).",
+  "title": "Severe Traffic Ahead",
+  "detail": "",
+  "payload": {
     "alert_id": "f3c18a20-7e44-5b91-a210-91b7c32a881e",
-    "event": "CORRIDOR_MATCH",
-    "urgency": "timely_window",
-    "requires_action": true,
-    "subject_id": "watch:grocery",
-    "title": "Grocery Stop Ahead",
-    "summary": "Reliance Fresh is 600 m ahead (+3 min detour, open until 10 PM). Want to stop?",
-    "spoken_brief": "Reliance Fresh 600 meters ahead, stop for groceries?",
-    "created_at": 1795678950,
+    "spoken_brief": "Traffic jam ahead, expect 12 minute delay.",
     "expires_at": 1795679070,
-    "payload": {
-      "poi_id": "node:123456789",
-      "poi_name": "Reliance Fresh",
-      "category": "supermarket",
-      "lat": 19.0812,
-      "lon": 72.8790,
-      "distance_ahead_m": 600,
-      "detour_min": 3.0,
-      "open_now": true
+    "notice": {
+      "notice_id": "f3c18a20-7e44-5b91-a210-91b7c32a881e",
+      "kind": "warning",
+      "text": "Traffic jam ahead, expect 12 minute delay.",
+      "subject": {"id": "corridor:western_express", "event": "HAZARD_ALERT"},
+      "severity": "high",
+      "late": false,
+      "importance": "now"
     }
   }
 }
 ```
 
-### 3.2 Stale Alert Withdrawal (`"kind": "withdraw"`)
-```json
-{
-  "kind": "withdraw",
-  "alert_id": "f3c18a20-7e44-5b91-a210-91b7c32a881e",
-  "reason": "passed_poi",
-  "ts_unix": 1795679012
-}
-```
-* **Mandatory Behavior in `conversation_agent`:** If `alert_id` is still queued for speech or shown as a pending prompt, cancel/dismiss it immediately without speaking. Never ask the user to stop at a shop they already passed.
+**Deterministic `SpatialAlert.urgency` → Saiy `notice_record` Mapping:**
 
-### 3.3 Silent Ambient Context Update (`"kind": "ambient"`)
+| `SpatialAlert.urgency` | `notice.importance` | `notice.severity` | `notice.kind` | Conversation Delivery Rule |
+| :--- | :--- | :--- | :--- | :--- |
+| **`critical_interrupt`** | `"now"` | `"high"` | `"warning"` | Interrupt immediately (`Announcer` floor guarantees `now`). When `hands_free_recommended` is `true` on `board.sock` / snapshot (or for `NAVIGATION_CUE`), speak `spoken_brief` verbatim ($\le 12$ words) without extra LLM rewording delay. |
+| **`timely_window`** | `"now"` | `"medium"` | `"warning"` (hazard/nav) or `"intervention"` | Speak at next natural pause if `now < expires_at`. Drop without speaking if expired. |
+| **`deferrable`** | `"later"` | `"low"` | `"intervention"` | Held in `outbox.db` when owner is away/riding (`PresenceTracker`), surfaced at return or next stationary turn. |
+| **`silent_log`** | `"quiet"` | `"low"` | `"intervention"` | Recorded in `outbox.db` as silent background context (`TRIP_INFERRED`); never spoken aloud. |
+
+> **Important `NAVIGATION_CUE` Fast-Path:** Because `NavigationCue` braking/turn advisories expire within seconds (`expires_at`), `SaiyEventSink` **SHOULD** drop queued `NAVIGATION_CUE` items whose `now >= expires_at` before sending, and `AgentDaemon`'s voice door **SHOULD** speak `spoken_brief` directly when `event == "NAVIGATION_CUE"` and `now < expires_at` rather than waiting on a slow LLM reword round-trip.
+
+#### Branch 2 — Actionable Prompt (`alert.requires_action == true`) → `op: "ask"`
+Covers `CORRIDOR_MATCH` (*"Reliance Fresh 600m ahead, stop?"*), reroute `HAZARD_ALERT` (*"Closure ahead, reroute saves 9 min?"*), and approval-gated `GEOFENCE_ACTION`. Send with `op: "ask"`, `kind: "question"` (with short options for voice/phone card) or `kind: "approval"`:
+
 ```json
 {
-  "kind": "ambient",
-  "context": {
-    "motion_state": "MOVING_GUIDED",
-    "vehicle": "two_wheeler",
-    "speed_kph": 38.5,
-    "heading_deg": 352.0,
-    "current_road": "Western Express Hwy",
-    "locality": "Andheri West",
-    "nearest_landmark": "Infiniti Mall",
-    "destination_label": "Home",
-    "inferred_destination": false,
-    "eta_min": 14.2,
-    "rain_hazard_active": false,
-    "hands_free_recommended": true,
-    "updated_at": 1795678950
+  "op": "ask",
+  "v": 1,
+  "agent_id": "location",
+  "interaction_id": "f3c18a20-7e44-5b91-a210-91b7c32a881e",
+  "kind": "question",
+  "event": "CORRIDOR_MATCH",
+  "subject_id": "watch:grocery",
+  "summary": "Reliance Fresh is 600 m ahead (+3 min detour, open until 10 PM). Want to stop?",
+  "title": "Grocery Stop Ahead",
+  "detail": "",
+  "payload": {
+    "alert_id": "f3c18a20-7e44-5b91-a210-91b7c32a881e",
+    "spoken_brief": "Reliance Fresh 600 meters ahead, stop for groceries?",
+    "expires_at": 1795679070,
+    "options": ["Yes, add stop", "No, skip"],
+    "poi_id": "node:123456789",
+    "poi_name": "Reliance Fresh",
+    "category": "supermarket",
+    "lat": 19.0812,
+    "lon": 72.8790,
+    "distance_ahead_m": 600,
+    "detour_min": 3.0,
+    "open_now": true
   }
 }
 ```
-* **Mandatory Behavior in `conversation_agent`:** Never speak or interrupt on `"ambient"` updates. Simply overwrite the agent's compact runtime context block so the LLM already knows where the user is, whether it is raining, and whether to enforce short hands-free TTS replies (`hands_free_recommended == true`).
+* **Constraints (from `src/shared/agent_link/interactions.py`):**
+  * `event` **MUST** match `^[A-Z][A-Z0-9_]{0,47}$` (`CORRIDOR_MATCH`, `HAZARD_ALERT`, `TRIP_INFERRED`, `GEOFENCE_ACTION`, `NAVIGATION_CUE`).
+  * `interaction_id` **MUST** match `^[A-Za-z0-9_.:\-]{1,128}$` (UUIDv5 `alert_id` fits directly; for `announce` notice records use `"n-" + alert_id` or deterministic hash ≤ 128 chars).
+  * `summary`, `title`, `detail` capped at 4000 chars; `subject_id` capped at 160 chars; `payload` ≤ 256 KiB.
+
+### 5.2 `withdraw_alert(alert_id, reason)` → Cancel Queued / Pending Prompt
+When the user drives >200 m past a shop (`"passed_poi"`), passes a turn (`"passed_turn"`), or the route changes (`"route_updated"`):
+1. **Local Queue Cancel (Mandatory):** `SaiyEventSink::withdraw_alert` **MUST** immediately purge any unsent interaction with that `alert_id` from `locationd`'s own outbound send queue so stale prompts never leave `locationd` after withdrawal.
+2. **Host Withdraw on `agent.sock` (Stage 6 Saiy Extension):** Because `agent_link` does not yet expose a generic withdraw op, the Saiy-side Stage 6 wiring **MUST** add a small `withdraw_interaction` op on `agent.sock` (plus `agent.withdraw_interaction` in `auth_table.rs` for `location`):
+   ```json
+   {
+     "op": "withdraw_interaction",
+     "v": 1,
+     "agent_id": "location",
+     "interaction_id": "f3c18a20-7e44-5b91-a210-91b7c32a881e",
+     "reason": "passed_poi"
+   }
+   ```
+   `AgentDaemon` uses this to cancel any pending unspoken `InteractionBroker` / `outbox.db` entry and dismiss the active card on the phone/voice door without speaking. Until `withdraw_interaction` is wired, `AgentDaemon` **MUST** still check `now < expires_at` before voicing any `location` interaction.
+
+### 5.3 `publish_ambient(ctx: AmbientContext)` → `board.sock` (`board.set_many`)
+* `SaiyEventSink::publish_ambient` **MUST** publish only the typed fields declared in `[namespaces.location]` (`motion_state`, `vehicle`, `speed_kph`, `eta_min`, `rain_hazard_active`, `hands_free_recommended`, `updated_at`) to `$RUNTIME_DIR/board.sock` (coalesced/throttled so stationary ticks don't spam).
+* **MUST NOT** send `"ambient"` envelopes to `agent.sock`, and **MUST NOT** write free-text fields (`current_road`, `locality`, `nearest_landmark`, `destination_label`) to `board.sock`.
 
 ---
 
-## 4. Urgency Gating & Closed-Loop Dialog Flow
+## 6. Closed-Loop End-to-End Flow (Example: Grocery Stop While Riding)
 
-`conversation_agent` applies deterministic interruption rules based on `alert.urgency` and `ambient.hands_free_recommended`:
+1. **Startup:** `locationd` acquires `location.pid`, binds `location.sock` (`0600`), starts HTTP/WS telemetry (`:8765`), and sends `{"op":"agent_offer","agent_id":"location"}` to `agent.sock`. `AgentDaemon` calls `agent.describe` on `location.sock`, validates the `AgentCard` against `config/agent_link.toml`, and registers `location_execute`, `location_memory`, `location_watch`, and `location_snapshot` (`resolve_alert` stays internal under `location.alert_resolve`).
+2. **Watch Registration:** `conversation_agent` (or grocery skill) calls `location_watch` → `agent.call` (`tool: "watch"`, `args: {"op":"set","watch_id":"watch:grocery","owner_module":"grocery","categories":["supermarket"],"max_detour_m":250}`).
+3. **Detection & Ambient State:** Phone streams GPS to `locationd` (`POST /v1/telemetry` or WS). `Radar` updates typed state (`motion_state: "moving_guided"`, `hands_free_recommended: true`) on `board.sock`, spots *Reliance Fresh* 600 m ahead (+3 min detour, open), computes deterministic UUIDv5 `alert_id`, and `SaiyEventSink` sends `op: "ask"` (`kind: "question"`) to `agent.sock`.
+4. **Delivery:** `InteractionBroker` deduplicates by `location:<interaction_id>`, checks `agent_link.toml` allows `"question"` for `"location"`, and hands it to `AgentEventBridge` → voice/phone asks *"Reliance Fresh 600 meters ahead, stop for groceries?"*.
+5. **User Answers or Passes:**
+   * **Branch A — Approves (*"Yes, add it"*):** `AgentDaemon` calls `agent.call` on `location.sock` via `AgentCalls` (`tool: "resolve_alert"`, `args: {"alert_id":"...","outcome":"approved","user_text":"Yes, add it"}`). `LocationEngine` splices *Reliance Fresh* into Valhalla and returns the updated ETA & maneuver summary.
+   * **Branch B — Rejects (*"Not today"*):** `AgentDaemon` calls `resolve_alert` with `"rejected"`; `locationd` suppresses `node:123456789` for 4 hours on `watch:grocery`.
+   * **Branch C — Silent & Rides Past (>200 m):** `locationd` calls `withdraw_alert(&alert_id, "passed_poi")` → purges its send queue and sends `withdraw_interaction` to `agent.sock` so `AgentDaemon` silently dismisses the prompt.
 
-| `urgency` | `conversation_agent` Delivery Rule |
-| :--- | :--- |
-| **`critical_interrupt`** | Interrupt immediately (e.g., severe standstill jam or flood ahead). If `hands_free_recommended`, speak `spoken_brief` verbatim ($\le 12$ words). |
-| **`timely_window`** | Speak at the next natural pause before `expires_at`. Use `spoken_brief` when moving; use `summary` in text chat. |
-| **`deferrable`** | Hold until stationary or next user turn; never interrupt active riding/driving. |
-| **`silent_log`** | Update internal state only (e.g., `TRIP_INFERRED`); do not speak. |
+---
 
-### Complete End-to-End Handshake (Example: Grocery Stop While Riding)
-1. **Watch Registration:** Grocery module (via `conversation_agent`) calls `POST /v1/watches` with `{"op":"set","watch_id":"watch:grocery","owner_module":"grocery","categories":["supermarket"],"max_detour_m":250}`.
-2. **Detection:** Phone streams GPS to `locationd`. Lookahead Radar projects 1.5 km H3 corridor, finds *Reliance Fresh* open with a 3 min detour, computes deterministic UUIDv5 `alert_id`, and pushes `{"kind":"alert", ...}` via `EventSink`.
-3. **Deduplication & Speech:** `conversation_agent` deduplicates by `alert_id`, sees `hands_free_recommended: true`, and speaks `spoken_brief`: *"Reliance Fresh 600 meters ahead, stop for groceries?"*
-4. **Branch A — User Approves (*"Yes, add it"*):**
-   * `conversation_agent` calls `POST /v1/events/{alert_id}/resolve` with `{"outcome":"approved","user_text":"Yes, add it"}`.
-   * `locationd` splices *Reliance Fresh* into the active Valhalla route and returns the updated ETA & maneuver summary for `conversation_agent` to confirm concisely.
-5. **Branch B — User Rejects (*"Not today"*):**
-   * `conversation_agent` calls `POST /v1/events/{alert_id}/resolve` with `{"outcome":"rejected","user_text":"Not today"}`.
-   * `locationd` suppresses `node:123456789` for 4 hours on `watch:grocery`.
-6. **Branch C — User Stays Silent & Rides Past:**
-   * Once the shop is $> 200\text{ m}$ behind the user's heading, `locationd` emits `{"kind":"withdraw","alert_id":"...","reason":"passed_poi"}` so `conversation_agent` silently clears the pending question.
+## 7. Stage 6 Deviation Self-Audit Checklist (Mandatory Before Marking Stage 6 Done)
+
+- [ ] **No LLMs in `locationd` & no `evaluator`-style LLM wrapper daemon:** `LocationEngine` stays 100% deterministic Rust; no Python/Rust LLM proxy sits between `AgentDaemon` and `locationd`.
+- [ ] **Zero gRPC / zero HTTP webhooks for Saiy integration:** All `conversation_agent` traffic uses newline-JSON over `location.sock` ↔ `agent.sock` + `board.sock`.
+- [ ] **Core untouched:** `src/executor.rs`, `src/radar.rs`, `src/memory.rs`, `src/valhalla.rs`, `src/vrp.rs`, `src/navigation.rs`, and `src/feeds/` contain zero `agent_link` or `board.sock` imports.
+- [ ] **Peer auth & tightening enforced:** Every `location.sock` / `agent.sock` connection verifies `SO_PEERCRED` `uid == getuid()`, `CallContext` is parsed tightening-only, and `memory` mutations obey `allow_persistent_writes`.
+- [ ] **Idempotency preserved:** `agent.call` caches `ok: true` replies by `request_id`; `announce` embeds `payload.notice` for durable `outbox.db` commit before `accepted: true`; `ask` uses deterministic UUIDv5 `alert_id`.
+- [ ] **Board hygiene:** Only typed (`enum`, `float`, `bool`, `timestamp`) keys are sent to `board.sock`; zero free-string fields.
+- [ ] **Saiy config updated cleanly:** `[agents.location]` in `config/agent_link.toml`, `[namespaces.location]` in `config/board.toml`, and `crates/saiy-protocol/src/auth_table.rs` + `tests/fixtures/auth_table.json` are updated in lockstep (`cargo test -p saiy-protocol` passes).
