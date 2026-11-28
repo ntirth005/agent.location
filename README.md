@@ -34,6 +34,40 @@ Default evaluation anchor (Ranchi):
 
 ---
 
+### Copy-Paste Workbench Stress-Test Prompts (Ranchi · `23.3463, 85.2841`)
+
+Drop the pin near **Pundag Road / Argora (`23.3463, 85.2841`)** and paste any of these straight into the workbench (or launch them one-click from the **Beyond Google Maps** tab) to stress-test multiple upgrade layers at once:
+
+1. **Chained Roads + Abbreviation + Strict Road Number + Ephemeral Avoid**
+   > `"Take me to Birsa Munda Airport via Argora Chwk -> Ashok Ngr Rd 1, just don't take Kadru Road today."`
+   - **Tests together:** Chain splitting (`->`), Indian abbreviations (`Chwk`, `Ngr`, `Rd 1`), strict road-number lock (won't substitute Road No. 2), continuous `through` waypoints, and one-shot `avoid_places` without writing to personal memory.
+
+2. **Relative Stop Ordering (`before_via` + `after_via`) + Exact Road Pass-Through**
+   > `"I'm heading to Birsa Munda Airport via Ashok Nagar Road Number 1. Stop at a pharmacy before Argora Chowk, and grab flowers after Ashok Nagar — I have 30 minutes extra."`
+   - **Tests together:** Joint partial-order VRP (`prereq_masks`) across mixed stops and `via_roads`, prefix/suffix corridor search, generous `max_detour_min`, numbered map stop markers, and live drive-simulation stop approach/arrival alerts.
+
+3. **Landmark-Anchored Unnamed Road + Area Pass-Through + No Flyovers**
+   > `"Go to Ranchi Railway Station using the road right beside Ashok Nagar Park, cut through the Doranda side, and skip any flyovers."`
+   - **Tests together:** Landmark-anchored road resolution (`beside Ashok Nagar Park` → adjacent road in `osm_roads`), `via_areas` (`Doranda`) with wide arterial pass-through, and `route_prefs: ["no_flyovers"]`.
+
+4. **Long Highway / Ring Road + Comfort & Safety Preferences**
+   > `"Take me to Birsa Munda Airport via Ranchi Ring Road — stick to wide main roads with the fewest turns, no narrow lanes."`
+   - **Tests together:** Multi-segment corridor-closest Ring Road selection (`osm_roads`), `route_prefs: ["main_roads", "fewer_turns"]`, and fewest-maneuver alternate selection.
+
+5. **Night Safety + Multi-Place Ephemeral Avoidance + Nearby Stop Anchor**
+   > `"I'm riding a two-wheeler at night to Ranchi Railway Station — avoid Main Road and Kantatoli Chowk, stick to well-lit main roads, and stop at an ATM near Hinoo."`
+   - **Tests together:** Multi-entry ephemeral `avoid_places` (road polygon + chowk exclusion), `route_prefs: ["lit_only", "main_roads"]`, and `stops[].near` anchor biasing.
+
+6. **Target-Distance Round-Trip Loop + Highway Avoidance**
+   > `"Plan a 5 km morning run loop starting and ending right here, avoiding main highways."`
+   - **Tests together:** Round-trip sentinel detection, calibrated loop generation with radius retry, `vehicle: "run"`, and `route_prefs: ["avoid_highways"]`.
+
+7. **Round-Trip Errand Run + Multi-Stop VRP + Persistent vs Ephemeral Memory Boundary**
+   > `"Take me to pick up flowers and medicines and come back here, and avoid Kadru Road for this trip only."`
+   - **Tests together:** Round-trip return to origin with multi-stop VRP + verifying **Memory & Watches** stays clean (no permanent avoid rule saved because you didn't say `"always avoid"`).
+
+---
+
 ### Vague Human Path Queries — Robustness Evaluation Matrix
 
 These 9 categories represent natural, underspecified, or complex human path requests designed to stress-test the spatial engine.

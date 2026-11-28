@@ -40,6 +40,7 @@ interface SpatialMapProps {
 }
 
 const QUICK_LOCATIONS = [
+  { label: 'Ranchi · Argora', lat: 23.3463, lon: 85.2841 },
   { label: 'Mumbai · Dadar', lat: 19.0178, lon: 72.8478 },
   { label: 'Mumbai · Bandra', lat: 19.0596, lon: 72.8295 },
   { label: 'Delhi · CP', lat: 28.6315, lon: 77.2167 },

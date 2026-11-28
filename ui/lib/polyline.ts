@@ -171,18 +171,104 @@ export function sampleAlongPolyline(
 
 export interface AdvancedTestPrompt {
   id: string;
+  group: 'ranchi_stress' | 'core_spatial';
   category: string;
   label: string;
   prompt: string;
   whyBeyondGoogleMaps: string;
+  recommendedPin?: { lat: number; lon: number; label: string };
 }
+
+export const RANCHI_ANCHOR_PIN = {
+  lat: 23.3463,
+  lon: 85.2841,
+  label: 'Ranchi · Pundag / Argora',
+};
 
 /**
  * Curated prompts exercising capabilities that standard Google Maps does not represent natively.
  */
 export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   {
+    id: 'ranchi-chain-abbrev-avoid',
+    group: 'ranchi_stress',
+    category: 'Chained Paths + Ephemeral Avoid',
+    label: 'Chained Roads + Abbreviation + Strict Road Number + Ephemeral Avoid',
+    prompt:
+      "Take me to Birsa Munda Airport via Argora Chwk -> Ashok Ngr Rd 1, just don't take Kadru Road today.",
+    whyBeyondGoogleMaps:
+      'Splits chained paths (->), expands Indian road abbreviations (Chwk, Ngr, Rd 1), enforces strict road-number locking (never substitutes Road No. 2), uses continuous through waypoints, and applies one-shot ephemeral avoid_places without writing to permanent memory.',
+    recommendedPin: RANCHI_ANCHOR_PIN,
+  },
+  {
+    id: 'ranchi-before-after-via-stops',
+    group: 'ranchi_stress',
+    category: 'Partial-Order VRP + Stop Guidance',
+    label: 'Relative Stop Ordering (before_via + after_via) + Exact Road Pass-Through',
+    prompt:
+      "I'm heading to Birsa Munda Airport via Ashok Nagar Road Number 1. Stop at a pharmacy before Argora Chowk, and grab flowers after Ashok Nagar — I have 30 minutes extra.",
+    whyBeyondGoogleMaps:
+      'Jointly solves partial-order VRP (prereq_masks) across mixed stops and via_roads with prefix/suffix corridor search, pins numbered stops on the map, and fires live approaching/arrived stop alerts during turn-by-turn drive simulation.',
+    recommendedPin: RANCHI_ANCHOR_PIN,
+  },
+  {
+    id: 'ranchi-landmark-area-noflyover',
+    group: 'ranchi_stress',
+    category: 'Landmark Road + Area + No Flyovers',
+    label: 'Landmark-Anchored Unnamed Road + Area Pass-Through + No Flyovers',
+    prompt:
+      'Go to Ranchi Railway Station using the road right beside Ashok Nagar Park, cut through the Doranda side, and skip any flyovers.',
+    whyBeyondGoogleMaps:
+      'Resolves relative spatial prepositions ("road right beside Ashok Nagar Park") to adjacent osm_roads geometry, threads smoothly through neighborhood via_areas (Doranda) on arterials, and penalizes bridge/flyover edges via route_prefs: ["no_flyovers"].',
+    recommendedPin: RANCHI_ANCHOR_PIN,
+  },
+  {
+    id: 'ranchi-ring-road-comfort',
+    group: 'ranchi_stress',
+    category: 'Corridor Segment + Comfort Prefs',
+    label: 'Long Highway / Ring Road + Comfort & Safety Preferences',
+    prompt:
+      'Take me to Birsa Munda Airport via Ranchi Ring Road — stick to wide main roads with the fewest turns, no narrow lanes.',
+    whyBeyondGoogleMaps:
+      'Selects the corridor-closest multi-segment span of Ranchi Ring Road from osm_roads instead of a random midpoint, and applies main_roads + fewer_turns router costing and fewest-maneuver alternate scoring.',
+    recommendedPin: RANCHI_ANCHOR_PIN,
+  },
+  {
+    id: 'ranchi-night-safety-multi-avoid',
+    group: 'ranchi_stress',
+    category: 'Night Safety + Multi-Avoid + Anchor',
+    label: 'Night Safety + Multi-Place Ephemeral Avoidance + Nearby Stop Anchor',
+    prompt:
+      "I'm riding a two-wheeler at night to Ranchi Railway Station — avoid Main Road and Kantatoli Chowk, stick to well-lit main roads, and stop at an ATM near Hinoo.",
+    whyBeyondGoogleMaps:
+      'Combines multi-entry ephemeral road/chowk avoidance polygons, lit_only + main_roads night-safety costing, and stops[].near landmark biasing in a single deterministic execution.',
+    recommendedPin: RANCHI_ANCHOR_PIN,
+  },
+  {
+    id: 'ranchi-distance-loop',
+    group: 'ranchi_stress',
+    category: 'Calibrated Distance Loop',
+    label: 'Target-Distance Round-Trip Loop + Highway Avoidance',
+    prompt:
+      'Plan a 5 km morning run loop starting and ending right here, avoiding main highways.',
+    whyBeyondGoogleMaps:
+      'Detects round-trip loop intent, generates a calibrated multi-waypoint running loop with automatic radius retry to match the 5 km target, and avoids main highways.',
+    recommendedPin: RANCHI_ANCHOR_PIN,
+  },
+  {
+    id: 'ranchi-roundtrip-ephemeral-boundary',
+    group: 'ranchi_stress',
+    category: 'Round-Trip VRP + Memory Boundary',
+    label: 'Round-Trip Errand Run + Multi-Stop VRP + Persistent vs Ephemeral Memory Boundary',
+    prompt:
+      'Take me to pick up flowers and medicines and come back here, and avoid Kadru Road for this trip only.',
+    whyBeyondGoogleMaps:
+      'Plans a round-trip multi-stop errand chain back to origin while strictly separating one-shot per-trip avoidances from persistent personal memory (Memory & Watches stays clean unless you explicitly say "always avoid").',
+    recommendedPin: RANCHI_ANCHOR_PIN,
+  },
+  {
     id: 'errand-chain-order',
+    group: 'core_spatial',
     category: 'Constraint VRP',
     label: 'Ordered errand chain + detour cap',
     prompt:
@@ -192,6 +278,7 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   },
   {
     id: 'rain-avoid-memory',
+    group: 'core_spatial',
     category: 'Personal Spatial Memory',
     label: 'Teach personal rain-flood avoid rule',
     prompt:
@@ -201,6 +288,7 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   },
   {
     id: 'corridor-watch',
+    group: 'core_spatial',
     category: 'Passive Lookahead Radar',
     label: 'Set passive grocery corridor watch',
     prompt:
@@ -210,6 +298,7 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   },
   {
     id: 'clean-air-route',
+    group: 'core_spatial',
     category: 'BreathBudget AQI',
     label: 'Cleanest-air two-wheeler route',
     prompt:
@@ -219,6 +308,7 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   },
   {
     id: 'time-space-prism',
+    group: 'core_spatial',
     category: 'Time-Space Isochrone',
     label: '15-minute reachable isochrone',
     prompt:
@@ -228,6 +318,7 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   },
   {
     id: 'arrive-by-history',
+    group: 'core_spatial',
     category: 'Offline Speed History',
     label: 'Arrive-by departure planning',
     prompt:
@@ -237,6 +328,7 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   },
   {
     id: 'nearby-open',
+    group: 'core_spatial',
     category: 'Local OSM Search',
     label: 'Nearby pharmacies around dropped pin',
     prompt: 'What pharmacies or cafes are nearby my current location right now?',
@@ -245,11 +337,12 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   },
   {
     id: 'ambient-context',
+    group: 'core_spatial',
     category: 'Live Spatial Awareness',
-    label: 'Live road, speed & upcoming turn check',
+    label: 'Live road, speed, turn & stop arrival check',
     prompt:
-      'Where am I right now, what is my next turn, and do I need to slow down?',
+      'Where am I right now, what is my next turn or scheduled stop, and do I need to slow down?',
     whyBeyondGoogleMaps:
-      'Reads live AmbientContext with speed-adaptive braking distance, wet-road safety margin, and next maneuver stage.',
+      'Reads live AmbientContext with physics-based speed-adaptive braking distance, wet-road safety margin, next maneuver stage, and upcoming stop arrival countdown.',
   },
 ];

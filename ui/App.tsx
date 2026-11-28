@@ -5,6 +5,7 @@ import { AgentChatPanel } from './components/AgentChatPanel';
 import { MemoryWatchesPanel } from './components/MemoryWatchesPanel';
 import { ProtocolInspectorPanel } from './components/ProtocolInspectorPanel';
 import { SpatialMap } from './components/SpatialMap';
+import { haversineMeters, RANCHI_ANCHOR_PIN } from './lib/polyline';
 import {
   authPresetToContext,
   type AuthPreset,
@@ -196,12 +197,28 @@ export function App() {
   }, [fetchState]);
 
   const handleAskAdvancedQuestion = useCallback(
-    (prompt: string) => {
+    async (prompt: string, recommendedPin?: { lat: number; lon: number; label: string }) => {
       setActiveTab('map');
+      if (recommendedPin && state?.currentPin) {
+        const distM = haversineMeters(state.currentPin, recommendedPin);
+        if (distM > 5000) {
+          await handleDropPin(recommendedPin.lat, recommendedPin.lon, recommendedPin.label, true);
+        }
+      }
       void handleSendMessage(prompt);
     },
-    [handleSendMessage],
+    [handleDropPin, handleSendMessage, state?.currentPin],
   );
+
+  const handleDropRanchiPin = useCallback(() => {
+    setActiveTab('map');
+    void handleDropPin(
+      RANCHI_ANCHOR_PIN.lat,
+      RANCHI_ANCHOR_PIN.lon,
+      RANCHI_ANCHOR_PIN.label,
+      true,
+    );
+  }, [handleDropPin]);
 
   const snap = state?.snapshot;
 
@@ -345,7 +362,10 @@ export function App() {
             wireLog={state.wireLog}
           />
         ) : (
-          <AdvancedQuestionsPanel onAskQuestion={handleAskAdvancedQuestion} />
+          <AdvancedQuestionsPanel
+            onAskQuestion={(prompt, pin) => void handleAskAdvancedQuestion(prompt, pin)}
+            onDropRanchiPin={handleDropRanchiPin}
+          />
         )}
       </main>
     </div>
