@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 
 use crate::memory::cell_to_i64;
 use crate::ports::EngineError;
-use crate::types::{RouteManeuver, TurnDirection, VehicleProfile, haversine_m};
+use crate::types::{
+    RouteManeuver, RoutePreference, RouteWaypoint, TurnDirection, VehicleProfile, haversine_m,
+};
 
 /// Decode a Valhalla precision-6 encoded polyline into `(lat, lon)` coordinate pairs.
 pub fn decode_polyline6(shape: &str) -> Result<Vec<(f64, f64)>> {
@@ -97,7 +99,16 @@ pub fn sample_polyline_h3_res9(
 
 /// Build Valhalla `costing_options` JSON for the given vehicle profile (Doc 03 §3.2).
 pub fn vehicle_costing_options(vehicle: VehicleProfile, after_sunset: bool) -> Value {
-    match vehicle {
+    vehicle_costing_options_with_prefs(vehicle, after_sunset, &[])
+}
+
+/// Build Valhalla `costing_options` JSON incorporating road-class, comfort, and safety preferences.
+pub fn vehicle_costing_options_with_prefs(
+    vehicle: VehicleProfile,
+    after_sunset: bool,
+    prefs: &[RoutePreference],
+) -> Value {
+    let mut base = match vehicle {
         VehicleProfile::TwoWheeler => json!({
             "motorcycle": {
                 "use_highways": 0.4,
@@ -137,18 +148,103 @@ pub fn vehicle_costing_options(vehicle: VehicleProfile, after_sunset: bool) -> V
                 "use_roads": 0.2
             }
         }),
+    };
+
+    let key = vehicle.valhalla_costing();
+    if let Some(obj) = base.get_mut(key).and_then(Value::as_object_mut) {
+        let is_ped = matches!(vehicle, VehicleProfile::Walk | VehicleProfile::Run);
+        for pref in prefs {
+            match pref {
+                RoutePreference::MainRoads => {
+                    if !is_ped {
+                        obj.insert("use_living_streets".to_string(), json!(0.0));
+                        obj.insert("alley_factor".to_string(), json!(10.0));
+                        obj.insert("service_penalty".to_string(), json!(120));
+                        obj.insert("use_highways".to_string(), json!(0.9));
+                        obj.insert("use_tracks".to_string(), json!(0.0));
+                    } else {
+                        obj.insert("use_roads".to_string(), json!(0.9));
+                        obj.insert("alley_factor".to_string(), json!(8.0));
+                    }
+                }
+                RoutePreference::NoAlleys => {
+                    obj.insert("use_living_streets".to_string(), json!(0.0));
+                    obj.insert("alley_factor".to_string(), json!(12.0));
+                    if !is_ped {
+                        obj.insert("service_penalty".to_string(), json!(150));
+                        obj.insert("use_tracks".to_string(), json!(0.0));
+                    }
+                }
+                RoutePreference::NoHighways => {
+                    if !is_ped {
+                        obj.insert("use_highways".to_string(), json!(0.0));
+                    } else {
+                        obj.insert("use_roads".to_string(), json!(0.1));
+                    }
+                }
+                RoutePreference::NoTolls => {
+                    if !is_ped {
+                        obj.insert("use_tolls".to_string(), json!(0.0));
+                        obj.insert("toll_booth_penalty".to_string(), json!(3600));
+                    }
+                }
+                RoutePreference::NoFerries => {
+                    obj.insert("use_ferry".to_string(), json!(0.0));
+                }
+                RoutePreference::NoUnpaved => {
+                    if !is_ped {
+                        obj.insert("use_tracks".to_string(), json!(0.0));
+                        obj.insert("exclude_unpaved".to_string(), json!(true));
+                    } else {
+                        obj.insert("use_tracks".to_string(), json!(0.0));
+                    }
+                }
+                RoutePreference::NoFlyovers => {
+                    if !is_ped {
+                        obj.insert("exclude_bridges".to_string(), json!(true));
+                    }
+                }
+                RoutePreference::WellLit => {
+                    if is_ped {
+                        obj.insert("use_lit".to_string(), json!(1.0));
+                        obj.insert("alley_factor".to_string(), json!(8.0));
+                    } else {
+                        obj.insert("use_living_streets".to_string(), json!(0.0));
+                        obj.insert("alley_factor".to_string(), json!(8.0));
+                        obj.insert("use_highways".to_string(), json!(0.85));
+                    }
+                }
+                RoutePreference::FewerTurns => {
+                    obj.insert("maneuver_penalty".to_string(), json!(30));
+                }
+                RoutePreference::Shortest => {
+                    obj.insert("shortest".to_string(), json!(true));
+                }
+                RoutePreference::Scenic => {
+                    if is_ped {
+                        obj.insert("walkway_factor".to_string(), json!(0.7));
+                        obj.insert("use_roads".to_string(), json!(0.15));
+                    } else {
+                        obj.insert("use_highways".to_string(), json!(0.2));
+                    }
+                }
+                RoutePreference::RoundTrip => {}
+            }
+        }
     }
+
+    base
 }
 
 #[derive(Debug, Clone)]
 pub struct RouteRequest {
-    pub waypoints: Vec<(f64, f64)>,
-    pub through_indices: Vec<usize>,
+    pub waypoints: Vec<RouteWaypoint>,
     pub vehicle: VehicleProfile,
     pub alternates: u8,
     pub exclude_locations: Vec<(f64, f64)>,
     pub exclude_polygons: Vec<Vec<[f64; 2]>>,
     pub after_sunset: bool,
+    pub route_prefs: Vec<RoutePreference>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,20 +310,29 @@ impl ValhallaClient {
         let locations: Vec<Value> = req
             .waypoints
             .iter()
-            .enumerate()
-            .map(|(idx, &(lat, lon))| {
-                if req.through_indices.contains(&idx) {
-                    json!({ "lat": lat, "lon": lon, "type": "through" })
-                } else {
-                    json!({ "lat": lat, "lon": lon, "type": "break" })
+            .map(|wp| {
+                let mut loc = json!({
+                    "lat": wp.lat,
+                    "lon": wp.lon,
+                    "type": wp.kind.as_valhalla_str(),
+                });
+                if let Some(radius) = wp.radius_m
+                    && radius > 0
+                {
+                    loc["radius"] = json!(radius);
                 }
+                loc
             })
             .collect();
 
         let mut body = json!({
             "locations": locations,
             "costing": req.vehicle.valhalla_costing(),
-            "costing_options": vehicle_costing_options(req.vehicle, req.after_sunset),
+            "costing_options": vehicle_costing_options_with_prefs(
+                req.vehicle,
+                req.after_sunset,
+                &req.route_prefs
+            ),
             "alternates": req.alternates,
             "units": "kilometers"
         });

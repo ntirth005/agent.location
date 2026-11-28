@@ -113,6 +113,10 @@ fn base_intent(action: IntentAction) -> SpatialIntent {
         start_guidance: false,
         stops: vec![],
         via_roads: vec![],
+        via_areas: vec![],
+        avoid_places: vec![],
+        route_prefs: vec![],
+        target_distance_km: None,
         category: None,
         query: None,
         radius_m: None,
@@ -608,15 +612,14 @@ async fn test_corridor_stops_detour_and_order() {
     intent.stops = vec![
         StopConstraint {
             category: "supermarket".to_string(),
-            query: None,
             order: StopOrder::Last,
-            before_hhmm: None,
+            ..Default::default()
         },
         StopConstraint {
             category: "pharmacy".to_string(),
             query: Some("Apollo".to_string()),
             order: StopOrder::Any,
-            before_hhmm: None,
+            ..Default::default()
         },
     ];
 
@@ -656,9 +659,7 @@ async fn test_corridor_stops_detour_and_order() {
     missing_stop.destination = Some("19.1136,72.8697".to_string());
     missing_stop.stops = vec![StopConstraint {
         category: "ev_charge".to_string(),
-        query: None,
-        order: StopOrder::Any,
-        before_hhmm: None,
+        ..Default::default()
     }];
     let missing_res = engine.execute(missing_stop).await.unwrap();
     assert!(!missing_res.feasible);
@@ -753,15 +754,12 @@ async fn test_corridor_stops_match_detour_bbox_synonyms_and_ignore_stationary_te
     intent.stops = vec![
         StopConstraint {
             category: "flowers".to_string(),
-            query: None,
-            order: StopOrder::Any,
-            before_hhmm: None,
+            ..Default::default()
         },
         StopConstraint {
             category: "pharmacy".to_string(),
             query: Some("Appolo pharmcy".to_string()),
-            order: StopOrder::Any,
-            before_hhmm: None,
+            ..Default::default()
         },
     ];
 

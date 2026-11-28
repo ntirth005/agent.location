@@ -1,10 +1,10 @@
 # 03 — Spatial Core, SQLite Memory Schemas, Valhalla & Single-Shot Compiler
 
-> **Goal:** Specify the exact SQLite WAL schemas, Uber H3 (`h3o 0.11`) indexing strategy, Valhalla loopback HTTP client, deterministic Single-Shot Intent Compiler (`executor.rs`), and Phase 2 VRP constraint solver (`vrp.rs`).
+> **Goal:** Specify the exact SQLite WAL schemas (`src/memory/`), Uber H3 (`h3o 0.11`) indexing strategy, Valhalla loopback HTTP client (`src/valhalla.rs`), deterministic Single-Shot Intent Compiler (`src/executor/`), and constraint-aware partial-order VRP solver (`src/vrp.rs`).
 
 ---
 
-## 1. SQLite WAL Database Schema (`src/memory.rs`)
+## 1. SQLite WAL Database Schema (`src/memory/`)
 
 All persistent state lives in a single SQLite database (`data/location.db`) opened with:
 ```sql
@@ -171,7 +171,64 @@ CREATE TABLE IF NOT EXISTS trip_log (
     distance_km   REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_trip_log_ended ON trip_log(ended_at DESC);
+
+-- 11. Named Linear Road Segments (Populated by osm_ingest for named/ref-tagged highway ways only)
+CREATE TABLE IF NOT EXISTS osm_roads (
+    way_id         TEXT PRIMARY KEY,        -- e.g. "way:123456"
+    name           TEXT NOT NULL,           -- original OSM name (or ref when unnamed highway)
+    name_norm      TEXT NOT NULL,           -- normalized canonical form ("ashok nagar road 1")
+    ref_code       TEXT,                    -- normalized highway ref (e.g. "NH33", "SH1")
+    highway_class  TEXT NOT NULL,           -- motorway, trunk, primary, secondary, tertiary, residential, etc.
+    locality       TEXT,                    -- optional suburb/locality tag
+    oneway         INTEGER NOT NULL DEFAULT 0, -- 0=both, 1=forward, -1=reverse
+    bridge         INTEGER NOT NULL DEFAULT 0, -- 1 for flyovers/bridges
+    surface        TEXT,                    -- asphalt, paved, unpaved, gravel, dirt
+    lit            INTEGER,                 -- 1=yes, 0=no, NULL=unknown
+    min_lat        REAL NOT NULL,
+    max_lat        REAL NOT NULL,
+    min_lon        REAL NOT NULL,
+    max_lon        REAL NOT NULL,
+    centroid_lat   REAL NOT NULL,
+    centroid_lon   REAL NOT NULL,
+    length_m       REAL NOT NULL,
+    polyline6      TEXT NOT NULL,           -- precision-6 encoded geometry of the way
+    h3_res9_mid    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_roads_bbox ON osm_roads(min_lat, max_lat, min_lon, max_lon);
+CREATE INDEX IF NOT EXISTS idx_roads_name_norm ON osm_roads(name_norm);
+CREATE INDEX IF NOT EXISTS idx_roads_ref ON osm_roads(ref_code);
+CREATE INDEX IF NOT EXISTS idx_roads_h3 ON osm_roads(h3_res9_mid);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS osm_roads_fts USING fts5(
+    name,
+    name_norm,
+    ref_code,
+    locality,
+    content='osm_roads',
+    content_rowid='rowid'
+);
+CREATE TRIGGER IF NOT EXISTS osm_roads_ai AFTER INSERT ON osm_roads BEGIN
+    INSERT INTO osm_roads_fts(rowid, name, name_norm, ref_code, locality)
+    VALUES (new.rowid, new.name, new.name_norm, COALESCE(new.ref_code, ''), COALESCE(new.locality, ''));
+END;
+CREATE TRIGGER IF NOT EXISTS osm_roads_ad AFTER DELETE ON osm_roads BEGIN
+    INSERT INTO osm_roads_fts(osm_roads_fts, rowid, name, name_norm, ref_code, locality)
+    VALUES('delete', old.rowid, old.name, old.name_norm, COALESCE(old.ref_code, ''), COALESCE(old.locality, ''));
+END;
+CREATE TRIGGER IF NOT EXISTS osm_roads_au AFTER UPDATE ON osm_roads BEGIN
+    INSERT INTO osm_roads_fts(osm_roads_fts, rowid, name, name_norm, ref_code, locality)
+    VALUES('delete', old.rowid, old.name, old.name_norm, COALESCE(old.ref_code, ''), COALESCE(old.locality, ''));
+    INSERT INTO osm_roads_fts(rowid, name, name_norm, ref_code, locality)
+    VALUES (new.rowid, new.name, new.name_norm, COALESCE(new.ref_code, ''), COALESCE(new.locality, ''));
+END;
 ```
+
+**Modular `src/memory/` Layout:**
+* `memory/mod.rs` — `MemoryStore` WAL connection pool, DDL bootstrap, H3 helpers
+* `memory/pois.rs` — `osm_pois` + `osm_pois_fts` queries
+* `memory/roads.rs` — `osm_roads` + `osm_roads_fts` bulk upsert, bbox/corridor, proximity, and bridge/flyover queries
+* `memory/overlay.rs` — `private_overlay`, exclusions, geofences, and watches
+* `memory/history.rs` — `habit_trips`, `trip_log`, `edge_speed_history`, `regret_log`, and caches
 
 ---
 
@@ -220,54 +277,35 @@ Map `avoid_point` rows into Valhalla `exclude_locations: [{"lat": ..., "lon": ..
 **Spatial Pre-Filtering & Valhalla Limit Guard:**
 Valhalla enforces a hard cap on `exclude_locations` (default 50 points) and polygon count/perimeter. Before sending exclusions to `/route`, `executor.rs` **MUST** spatially pre-filter candidate exclusion points/polygons to the origin–destination bounding box expanded by a `0.05°` (~5.5 km) margin, prioritize severe closures and weather/flood tags over minor surface notes, and cap `exclude_locations` at `50` entries so accumulated overlay/pothole history never triggers a Valhalla `400` error.
 
----
-
-## 4. Single-Shot Declarative Intent Compiler (`src/executor.rs`)
-
-When `LocationEngine::execute(intent)` runs, it compiles the entire mission in one deterministic pass:
-
-1. **Fast-Path Non-Routing Actions:**
-   * `action == "snapshot"`: returns enriched `AmbientContext` (including nearest `locality` and `nearest_landmark` via H3 lookup).
-   * `action == "trip_history"`: queries `trip_log` for the last `history_days` (default `7`), returning compact per-trip summaries plus total distance and trip count.
-   * `action == "search_nearby"`: resolves `origin`, expands H3 Res 9 `grid_disk(k)` covering `radius_m` (default `2000 m`), filters by `category` / FTS5 `query`, joins `private_overlay` boosts & `web_cache`, ranks top candidates via Valhalla `/sources_to_targets` (one-to-many travel time), and returns the top `limit` (default `5`) stops without mutating active guidance.
-2. **Resolve Origin & Destination (`route`, `eta`, `search_corridor`, `isochrone`):**
-   * `"live_gps"` (or omitted `origin`): read latest valid GPS fix from `radar.rs`.
-   * `"lat,lon"`: parse coordinates directly.
-   * **Priority 1 — Private Overlay:** exact/case-insensitive match on `private_overlay.target_label` (including auto-maintained `"last_parked"`, `"Home"`, `"Office"`, `"My Mechanic"`).
-   * **Priority 2 — Local SQLite FTS5 (`osm_pois_fts`):** multi-token prefix/substring match over `osm_pois` (covering neighborhoods, transit stations, airports, malls, parks, and POIs), ranked by FTS5 relevance + proximity to origin.
-   * **Priority 3 — Lazy Geocoder Fallback:** if local lookup misses and `allow_web_lookup == true`, check `geocode_cache` (`expires_at > now`) then call `GeocoderProvider` (2 s timeout) and cache for 30 days.
-   * If `destination` is omitted for `route`/`eta`, check `radar.rs` for an active inferred destination (confidence $\ge 75\%$). If none exists, return `EngineError::BadArgs`.
-3. **Assemble Exclusions & Costing:**
-   * Merge vehicle profile + spatially pre-filtered & 50-point capped `private_overlay` exclusions + live traffic closures from `feeds/traffic.rs` + live rain triggers from `feeds/weather_aqi.rs`.
-4. **Compute Base Route(s) & Future-Time Adjustment (`depart_at` / `arrive_by`):**
-   * Call Valhalla `/route` with `alternates: 2`.
-   * If `depart_at` or `arrive_by` is provided, apply Tier 2 `edge_speed_history` congestion multiplier for that `(day_of_week, slot_5min)` to adjust duration; when `arrive_by` is set, compute `recommended_depart_local = arrive_by - adjusted_duration`.
-   * If `aqi_aware == true` (Phase 2), score each alternate using the BreathBudget objective:
-     $$J(r) = T(r) + \lambda \cdot \sum_{k \in r} \text{PM}_{2.5}(k) \cdot \Delta t_k$$
-     where $T(r)$ is travel time in minutes and $\lambda$ is the configurable exposure weight.
-5. **Resolve Stops / Corridor POIs (if `stops` provided or `action == "search_corridor"`):**
-   * Expand the chosen route polyline into H3 Res 9 cells.
-   * Pull candidate POIs matching each stop's `category` (and optional `query`) + join `private_overlay` notes and `web_cache`.
-   * Rank top 15 candidates per stop using Valhalla `/sources_to_targets` to compute exact detour seconds:
-     $$\Delta t_{\text{detour}} = t(\text{origin} \to p) + t(p \to \text{dest}) - t(\text{origin} \to \text{dest})$$
-   * Reject candidates exceeding `max_detour_min`.
-   * If `allow_web_lookup == true` and top 3 candidates have a `web_cache` miss (or expired TTL), fire concurrent enrichment with a hard **2,500 ms** timeout; drop any shop confirmed closed.
-   * Sequence multi-stop requests via `vrp.rs` (Phase 1: deterministic `first`/`last` + greedy minimal detour; Phase 2: exact time-window branch-and-bound).
-6. **Compile Compact `SpatialResult` (No Accidental Guidance Hijack):**
-   * Re-route final ordered waypoints via Valhalla `/route`.
-   * Update the Radar's active guided route **ONLY** when `action == "route"` and `start_guidance == true` (so `action == "eta"` or preview calls never overwrite an active trip). Return the compact `SpatialResult` defined in Document 02.
+**Route Waypoints & Costing Preferences (`src/valhalla.rs`):**
+* Each waypoint in `RouteRequest.waypoints` is a typed `RouteWaypoint { lat, lon, kind: Break | Through | Via, radius_m: Option<u32> }`. Origin, stops, and destination serialize as `"type": "break"`; road/chowk/area shaping points serialize as `"type": "through"` (with optional `radius` e.g. `45 m` for junctions, `350 m` for neighborhood pass-throughs) so Valhalla routes continuously without splitting legs or dwelling.
+* `RouteRequest.route_prefs` translates `SpatialIntent.route_prefs` into Valhalla `costing_options` overrides (`main_roads`/`no_alleys` → `use_living_streets: 0.0`, `alley_factor: 10.0`, `service_penalty: 120`; `no_highways` → `use_highways: 0.0`; `no_tolls` → `use_tolls: 0.0`; `no_ferries` → `use_ferries: 0.0`; `no_unpaved` → `exclude_unpaved: true`, `use_tracks: 0.0`; `no_flyovers` → `use_bridges: 0.0` + bridge segment exclusions; `well_lit`/`night_safe` → `use_lit: 1.0`, `alley_factor: 8.0`; `fewer_turns` → `maneuver_penalty: 30`; `shortest` → `shortest: true`).
 
 ---
 
-## 5. Phase 2 — Constraint-Aware VRP & Time-Space Prisms (`src/vrp.rs`)
+## 4. Single-Shot Declarative Intent Compiler (`src/executor/`)
 
-### 5.1 Multi-Stop Errand Chaining (Exact Solver for $N \le 8$ Stops)
-Implement a pure-Rust Held-Karp dynamic programming / branch-and-bound solver over the Valhalla `/sources_to_targets` time matrix (no heavy C++ OR-Tools):
+`LocationEngine` is decomposed into focused submodules under `src/executor/`:
+* `executor/mod.rs` — `LocationEngine` state, `execute()` dispatch, telemetry intake, ambient snapshot, alert resolution
+* `executor/normalize.rs` — Indian road abbreviation expansion (`rd`, `ngr`, `chk`, `no`, `nh`), chained-via splitting (`->`, `and`), strict road-number locking (`Road 1 != Road 2`), bounded Levenshtein typo tolerance on non-numeric tokens $\ge 4$ chars, and spatial preposition parsing (`beside`, `next to`, `behind`, `along`, `past`)
+* `executor/via.rs` — typed pass-through resolution (`Road`, `Junction`, `Area`, `LandmarkRoad`): selects corridor-closest `osm_roads` segment(s) for long highways/Ring Roads, emits single `45 m`-radius `through` waypoints for chowks/junctions, emits `350 m`-radius arterial `through` waypoints for `via_areas` neighborhoods, and snaps landmark-anchored phrases to adjacent `osm_roads` segments
+* `executor/avoid.rs` — ephemeral per-trip `avoid_places` resolver (never mutates `private_overlay`): converts avoided roads/flyovers/areas into narrow buffered `exclude_polygons` and sampled `exclude_locations` (within Valhalla's 50-point cap) and retries once if post-route inspection detects an unblocked edge
+* `executor/loops.rs` — round-trip (`dest = origin`) and `target_distance_km` / `time_budget_min` triangular loop generation with 1-shot distance calibration retry
+* `executor/search.rs` — `search_nearby`, `isochrone`, and corridor stop candidate search (including prefix/suffix polyline slicing for `before_via` / `after_via` stops and `near` anchor bias)
+* `executor/routing.rs` — `execute_routing_intent`, AQI BreathBudget & `route_prefs` alternate scoring, conditional traffic/rain fallback evaluation, ETA/fuel-range calculation, and **Post-Route Compliance Verification** (verifies returned polyline/maneuvers actually honor requested `via_roads`, `via_areas`, and `avoid_places`, setting `feasible: false` with an explicit explanation if a hard constraint could not be satisfied)
+
+---
+
+## 5. Phase 2 — Constraint-Aware Partial-Order VRP & Time-Space Prisms (`src/vrp.rs`)
+
+### 5.1 Multi-Stop & Via-Anchor Sequencing (Exact Held-Karp Solver for $N \le 8$ Nodes)
+Pure-Rust Held-Karp dynamic programming solver over the Valhalla `/sources_to_targets` time matrix:
 * **Hard Constraints:**
-  * `order == "first"` $\implies$ stop occupies index `0`.
-  * `order == "last"` $\implies$ stop occupies index $N - 1$ (e.g., cold groceries right before home).
-  * `before_hhmm` $\implies$ $t_{\text{arrival}}(i) + \text{service\_min}(i) \le t_{\text{deadline}}(i)$ (default service dwell: 5 min).
-* **Objective:** Minimize total arrival time at `destination`. If infeasible, return `feasible: false` with an explicit explanation of which deadline conflicted.
+  * `order == "first"` $\implies$ node belongs to the leading prefix.
+  * `order == "last"` $\implies$ node belongs to the trailing suffix (e.g., cold groceries right before home).
+  * `prereq_mask: usize` $\implies$ arbitrary partial-order DAG edges enforcing ordered `via_roads` / `via_areas` chains ($V_0 \to V_1 \to \dots$) and stop-to-via ordering (`before_via`, `after_via`).
+  * `before_hhmm` $\implies$ $t_{\text{arrival}}(i) + \text{service\_min}(i) \le t_{\text{deadline}}(i)$ (default service dwell: 5 min for stops, 0 min for pass-through anchors).
+* **Objective:** Minimize total arrival time at `destination`. If infeasible, return `feasible: false` with an explicit explanation of which deadline or precedence conflicted.
 
 ### 5.2 Dynamic Time-Space Prism (`action == "isochrone"`)
 Given origin $A$, optional next location $B$, and `time_budget_min` $T$:

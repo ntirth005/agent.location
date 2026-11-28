@@ -55,6 +55,17 @@ pub struct VrpSolution {
 /// If no sequence satisfies all deadlines, computes the fastest precedence-valid sequence and
 /// returns `feasible: false` with a concrete conflict explanation.
 pub fn solve_vrp(stops: &[VrpStop], travel_min: &[Vec<f64>]) -> VrpSolution {
+    let empty_prereqs = vec![0usize; stops.len()];
+    solve_vrp_with_prereqs(stops, travel_min, &empty_prereqs)
+}
+
+/// General partial-order variant of `solve_vrp` enforcing arbitrary DAG prerequisites:
+/// node `v` may only be visited once all nodes in bitmask `prereq_masks[v]` have been visited.
+pub fn solve_vrp_with_prereqs(
+    stops: &[VrpStop],
+    travel_min: &[Vec<f64>],
+    prereq_masks: &[usize],
+) -> VrpSolution {
     let n = stops.len();
     let expected_dim = n + 2;
 
@@ -81,22 +92,36 @@ pub fn solve_vrp(stops: &[VrpStop], travel_min: &[Vec<f64>]) -> VrpSolution {
         };
     }
 
+    let mut normalized_prereqs = vec![0usize; n];
+    let all_mask = if n < usize::BITS as usize {
+        (1usize << n) - 1
+    } else {
+        usize::MAX
+    };
+    for (i, slot) in normalized_prereqs.iter_mut().enumerate() {
+        let raw = prereq_masks.get(i).copied().unwrap_or(0) & all_mask;
+        // Strip self-dependency bits defensively.
+        let self_bit = if i < usize::BITS as usize { 1usize << i } else { 0 };
+        *slot = raw & !self_bit;
+    }
+
     if n <= EXACT_VRP_MAX_STOPS {
-        if let Some(exact) = solve_held_karp(stops, travel_min, true) {
+        if let Some(exact) = solve_held_karp(stops, travel_min, &normalized_prereqs, true) {
             return exact;
         }
         // Infeasible under hard deadlines: compute fastest precedence-valid schedule and explain conflict.
-        let relaxed = solve_held_karp(stops, travel_min, false);
+        let relaxed = solve_held_karp(stops, travel_min, &normalized_prereqs, false);
         return build_infeasible_solution(stops, travel_min, relaxed);
     }
 
-    // Defensive heuristic fallback for N > 8: precedence groups + earliest-deadline / nearest-neighbor.
-    solve_heuristic_large(stops, travel_min)
+    // Defensive heuristic fallback for N > 8: precedence groups + topological prereqs + earliest-deadline.
+    solve_heuristic_large(stops, travel_min, &normalized_prereqs)
 }
 
 fn solve_held_karp(
     stops: &[VrpStop],
     travel_min: &[Vec<f64>],
+    prereq_masks: &[usize],
     enforce_deadlines: bool,
 ) -> Option<VrpSolution> {
     let n = stops.len();
@@ -122,6 +147,9 @@ fn solve_held_karp(
     // Base cases: first stop visited directly from origin (node 0).
     for (i, stop) in stops.iter().enumerate() {
         let bit = 1usize << i;
+        if prereq_masks[i] != 0 {
+            continue;
+        }
         if first_mask != 0 && (first_mask & bit) == 0 {
             continue;
         }
@@ -160,6 +188,10 @@ fn solve_held_karp(
                 let v_bit = 1usize << v;
                 rem_iter &= rem_iter - 1;
 
+                // Enforce explicit partial-order DAG prerequisites (e.g. before_via / after_via / ordered vias).
+                if (mask & prereq_masks[v]) != prereq_masks[v] {
+                    continue;
+                }
                 // Enforce First prefix before any non-First stop.
                 if !all_first_done && (first_mask & v_bit) == 0 {
                     continue;
@@ -306,43 +338,59 @@ fn build_infeasible_solution(
     }
 }
 
-fn solve_heuristic_large(stops: &[VrpStop], travel_min: &[Vec<f64>]) -> VrpSolution {
-    let mut first_group = Vec::new();
-    let mut any_group = Vec::new();
-    let mut last_group = Vec::new();
-    for (i, s) in stops.iter().enumerate() {
-        match s.order {
-            StopOrder::First => first_group.push(i),
-            StopOrder::Any => any_group.push(i),
-            StopOrder::Last => last_group.push(i),
-        }
-    }
-
+fn solve_heuristic_large(
+    stops: &[VrpStop],
+    travel_min: &[Vec<f64>],
+    prereq_masks: &[usize],
+) -> VrpSolution {
+    let mut remaining: Vec<usize> = (0..stops.len()).collect();
+    let mut visited_mask = 0usize;
     let mut ordered = Vec::with_capacity(stops.len());
     let mut cur_node = 0usize;
 
-    for group in [first_group, any_group, last_group] {
-        let mut remaining = group;
-        while !remaining.is_empty() {
-            // Prefer earliest deadline first, breaking ties by shortest travel time from cur_node.
-            let best_pos = remaining
-                .iter()
-                .enumerate()
-                .min_by(|&(_, &a), &(_, &b)| {
-                    let da = stops[a].deadline_rel_min.unwrap_or(f64::INFINITY);
-                    let db = stops[b].deadline_rel_min.unwrap_or(f64::INFINITY);
-                    da.total_cmp(&db).then_with(|| {
-                        let ta = matrix_get(travel_min, cur_node, a + 1).unwrap_or(f64::INFINITY);
-                        let tb = matrix_get(travel_min, cur_node, b + 1).unwrap_or(f64::INFINITY);
-                        ta.total_cmp(&tb)
-                    })
+    while !remaining.is_empty() {
+        let has_first = remaining.iter().any(|&i| stops[i].order == StopOrder::First);
+        let has_non_last = remaining.iter().any(|&i| stops[i].order != StopOrder::Last);
+
+        let eligible: Vec<usize> = remaining
+            .iter()
+            .enumerate()
+            .filter(|&(_, &idx)| {
+                let prereq_ok = idx >= usize::BITS as usize
+                    || (visited_mask & prereq_masks[idx]) == prereq_masks[idx];
+                let first_ok = !has_first || stops[idx].order == StopOrder::First;
+                let last_ok = !has_non_last || stops[idx].order != StopOrder::Last;
+                prereq_ok && first_ok && last_ok
+            })
+            .map(|(pos, _)| pos)
+            .collect();
+
+        let candidates = if eligible.is_empty() {
+            (0..remaining.len()).collect::<Vec<_>>()
+        } else {
+            eligible
+        };
+
+        let best_pos = *candidates
+            .iter()
+            .min_by(|&&pos_a, &&pos_b| {
+                let a = remaining[pos_a];
+                let b = remaining[pos_b];
+                let da = stops[a].deadline_rel_min.unwrap_or(f64::INFINITY);
+                let db = stops[b].deadline_rel_min.unwrap_or(f64::INFINITY);
+                da.total_cmp(&db).then_with(|| {
+                    let ta = matrix_get(travel_min, cur_node, a + 1).unwrap_or(f64::INFINITY);
+                    let tb = matrix_get(travel_min, cur_node, b + 1).unwrap_or(f64::INFINITY);
+                    ta.total_cmp(&tb)
                 })
-                .map(|(pos, _)| pos)
-                .unwrap_or(0);
-            let chosen = remaining.remove(best_pos);
-            ordered.push(chosen);
-            cur_node = chosen + 1;
+            })
+            .unwrap_or(&0);
+        let chosen = remaining.remove(best_pos);
+        if chosen < usize::BITS as usize {
+            visited_mask |= 1usize << chosen;
         }
+        ordered.push(chosen);
+        cur_node = chosen + 1;
     }
 
     let (arrivals, completions, total_min) = evaluate_sequence(stops, travel_min, &ordered);

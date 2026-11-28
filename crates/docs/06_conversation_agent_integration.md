@@ -10,7 +10,7 @@
 ## 1. Strict Anti-Deviation Contract (DO NOT VIOLATE)
 
 1. **Deterministic Pure-Rust Core Lock (Zero LLMs in `locationd`):**
-   * `LocationEngine` (`src/executor.rs`, `src/radar.rs`, `src/navigation.rs`, `src/geofence.rs`, `src/memory.rs`, `src/valhalla.rs`, `src/vrp.rs`, `src/feeds/`) **MUST** remain 100% deterministic Rust.
+   * `LocationEngine` (`src/executor/`, `src/radar.rs`, `src/navigation.rs`, `src/geofence.rs`, `src/memory/`, `src/valhalla.rs`, `src/vrp.rs`, `src/feeds/`) **MUST** remain 100% deterministic Rust.
    * You **MUST NOT** embed LLM clients, prompt templates, or model calls inside `locationd`.
 2. **No `evaluator`-Style LLM Wrapper Daemon Lock:**
    * You **MUST NOT** build a separate Python or Rust LLM wrapper daemon around `locationd` (unlike Saiy's `EvaluatorService` wrapping `crates/scheduler`).
@@ -226,6 +226,11 @@ ttl_s = 60
                "destination": {"type": "string"},
                "start_guidance": {"type": "boolean"},
                "stops": {"type": "array"},
+               "via_roads": {"type": "array"},
+               "via_areas": {"type": "array"},
+               "avoid_places": {"type": "array"},
+               "route_prefs": {"type": "array"},
+               "target_distance_km": {"type": "number"},
                "category": {"type": "string"},
                "query": {"type": "string"},
                "radius_m": {"type": "number"},
@@ -518,7 +523,7 @@ When the user drives >200 m past a shop (`"passed_poi"`), passes a turn (`"passe
 
 - [ ] **No LLMs in `locationd` & no `evaluator`-style LLM wrapper daemon:** `LocationEngine` stays 100% deterministic Rust; no Python/Rust LLM proxy sits between `AgentDaemon` and `locationd`.
 - [ ] **Zero gRPC / zero HTTP webhooks for Saiy integration:** All `conversation_agent` traffic uses newline-JSON over `location.sock` ↔ `agent.sock` + `board.sock`.
-- [ ] **Core untouched:** `src/executor.rs`, `src/radar.rs`, `src/memory.rs`, `src/valhalla.rs`, `src/vrp.rs`, `src/navigation.rs`, and `src/feeds/` contain zero `agent_link` or `board.sock` imports.
+- [ ] **Core untouched:** `src/executor/`, `src/radar.rs`, `src/memory/`, `src/valhalla.rs`, `src/vrp.rs`, `src/navigation.rs`, and `src/feeds/` contain zero `agent_link` or `board.sock` imports.
 - [ ] **Peer auth & tightening enforced:** Every `location.sock` / `agent.sock` connection verifies `SO_PEERCRED` `uid == getuid()`, `CallContext` is parsed tightening-only, and `memory` mutations obey `allow_persistent_writes`.
 - [ ] **Idempotency preserved:** `agent.call` caches `ok: true` replies by `request_id`; `announce` embeds `payload.notice` for durable `outbox.db` commit before `accepted: true`; `ask` uses deterministic UUIDv5 `alert_id`.
 - [ ] **Board hygiene:** Only typed (`enum`, `float`, `bool`, `timestamp`) keys are sent to `board.sock`; zero free-string fields.

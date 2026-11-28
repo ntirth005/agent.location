@@ -18,9 +18,9 @@ use crate::memory::{
 use crate::navigation::evaluate_turn_by_turn;
 use crate::ports::{EventSink, deterministic_alert_id};
 use crate::types::{
-    AlertEventType, AlertUrgency, BoundingBox, HabitTrip, MotionState, SpatialAlert, TelemetryFix,
-    TripLogEntry, VehicleProfile, haversine_m, point_to_polyline_distance_m, project_point,
-    signed_along_track_m,
+    AlertEventType, AlertUrgency, BoundingBox, HabitTrip, MotionState, RouteWaypoint, SpatialAlert,
+    TelemetryFix, TripLogEntry, VehicleProfile, haversine_m, point_to_polyline_distance_m,
+    project_point, signed_along_track_m,
 };
 use crate::valhalla::{RouteRequest, ValhallaClient, sample_polyline_h3_res9};
 
@@ -116,6 +116,8 @@ struct RadarState {
     /// Active turn-by-turn maneuver index and pending cue alert IDs for the current guided route.
     current_maneuver_idx: usize,
     active_nav_cues: HashMap<String, usize>,
+    active_stop_cues: HashMap<String, usize>,
+    passed_stop_orders: HashSet<usize>,
     last_guided_polyline: String,
 }
 
@@ -145,6 +147,8 @@ impl RadarState {
             refuel_reset_done: false,
             current_maneuver_idx: 0,
             active_nav_cues: HashMap::new(),
+            active_stop_cues: HashMap::new(),
+            passed_stop_orders: HashSet::new(),
             last_guided_polyline: String::new(),
         }
     }
@@ -358,13 +362,17 @@ async fn process_fix<S: EventSink>(
         false
     };
 
-    // 3b. Speed-adaptive Turn-by-Turn & Deceleration Guidance whenever an active guided route exists.
+    // 3b. Speed-adaptive Turn-by-Turn & Scheduled-Stop Arrival Guidance whenever an active guided route exists.
     if let Some(ref route) = guided_route {
         if state.last_guided_polyline != route.encoded_polyline6 {
             for (old_id, _) in state.active_nav_cues.drain() {
                 ctx.sink.withdraw_alert(&old_id, "route_updated").await;
             }
+            for (old_id, _) in state.active_stop_cues.drain() {
+                ctx.sink.withdraw_alert(&old_id, "route_updated").await;
+            }
             state.current_maneuver_idx = 0;
+            state.passed_stop_orders.clear();
             state.last_guided_polyline = route.encoded_polyline6.clone();
         }
         evaluate_turn_by_turn(
@@ -374,6 +382,8 @@ async fn process_fix<S: EventSink>(
             &mut state.emitted_alert_ids,
             &mut state.active_nav_cues,
             &mut state.current_maneuver_idx,
+            &mut state.active_stop_cues,
+            &mut state.passed_stop_orders,
             &fix,
             route,
             vehicle,
@@ -696,6 +706,7 @@ async fn close_active_trip<S: EventSink>(
         rt.ambient.inferred_destination = false;
         rt.ambient.eta_min = None;
         rt.ambient.next_turn = None;
+        rt.ambient.next_stop = None;
     }
     state.trip_distance_km = 0.0;
     state.trip_predicted_s = None;
@@ -704,6 +715,8 @@ async fn close_active_trip<S: EventSink>(
     state.inferred_polyline.clear();
     state.emitted_alert_ids.clear();
     state.active_nav_cues.clear();
+    state.active_stop_cues.clear();
+    state.passed_stop_orders.clear();
     state.current_maneuver_idx = 0;
     state.last_guided_polyline.clear();
     state.trip_id = Uuid::new_v4().to_string();
@@ -766,13 +779,16 @@ async fn attempt_habit_destination_inference<S: EventSink>(
     if let Ok(opts) = ctx
         .valhalla
         .route(&RouteRequest {
-            waypoints: vec![(fix.lat, fix.lon), (dest_lat, dest_lon)],
-            through_indices: Vec::new(),
+            waypoints: vec![
+                RouteWaypoint::break_pt(fix.lat, fix.lon),
+                RouteWaypoint::break_pt(dest_lat, dest_lon),
+            ],
             vehicle,
             alternates: 0,
             exclude_locations: Vec::new(),
             exclude_polygons: Vec::new(),
             after_sunset: false,
+            route_prefs: Vec::new(),
         })
         .await
         && let Some(first) = opts.into_iter().next()
@@ -1137,13 +1153,16 @@ async fn poll_corridor_traffic<S: EventSink>(
     let baseline = ctx
         .valhalla
         .route(&RouteRequest {
-            waypoints: vec![(fix.lat, fix.lon), (dest_lat, dest_lon)],
-            through_indices: Vec::new(),
+            waypoints: vec![
+                RouteWaypoint::break_pt(fix.lat, fix.lon),
+                RouteWaypoint::break_pt(dest_lat, dest_lon),
+            ],
             vehicle,
             alternates: 0,
             exclude_locations: Vec::new(),
             exclude_polygons: Vec::new(),
             after_sunset: false,
+            route_prefs: Vec::new(),
         })
         .await
         .ok()
@@ -1152,13 +1171,16 @@ async fn poll_corridor_traffic<S: EventSink>(
     let detour = ctx
         .valhalla
         .route(&RouteRequest {
-            waypoints: vec![(fix.lat, fix.lon), (dest_lat, dest_lon)],
-            through_indices: Vec::new(),
+            waypoints: vec![
+                RouteWaypoint::break_pt(fix.lat, fix.lon),
+                RouteWaypoint::break_pt(dest_lat, dest_lon),
+            ],
             vehicle,
             alternates: 0,
             exclude_locations: exclude_pts,
             exclude_polygons: Vec::new(),
             after_sunset: false,
+            route_prefs: Vec::new(),
         })
         .await
         .ok()

@@ -8,7 +8,6 @@ import { startValhallaBridge, type ValhallaBridgeHandle } from './valhalla_bridg
 import {
   DEFAULT_INDIA_POIS,
   ensureIndiaPlaceInLocationDb,
-  ensureIndiaRoadInLocationDb,
   hydrateIndiaQueryPois,
   listPoisFromLocationDb,
   syncLiveOsmAroundPoint,
@@ -17,6 +16,10 @@ import {
   type MapPoi,
   type OsmSyncResult,
 } from './osm_sync';
+import {
+  hydrateNamedRoadsFromOsmV06,
+  hydrateSpatialIntentEntities,
+} from './osm_roads_sync';
 
 export interface WireFrame {
   id: string;
@@ -246,7 +249,7 @@ queue_capacity = 1000
       vehicle_hint: 'two_wheeler',
     });
 
-    // Kick off non-blocking live OSM v0.6 building & POI fetch around initial pin.
+    // Kick off non-blocking live OSM v0.6 building, POI, and named-road fetch around initial pin.
     void syncLiveOsmAroundPoint(this.dbPath, this.currentPin.lat, this.currentPin.lon)
       .then((sync) => {
         this.mapPois = sync.pois;
@@ -256,6 +259,7 @@ queue_capacity = 1000
       .catch(() => {
         // Keep seeded POIs if initial live sync fails.
       });
+    void hydrateNamedRoadsFromOsmV06(this.dbPath, this.currentPin.lat, this.currentPin.lon, 0.004);
 
     console.log(
       `[SaiyUdsHost] locationd ready | location.sock=${this.locationSockPath} | http=127.0.0.1:${this.httpPort}`,
@@ -485,19 +489,19 @@ queue_capacity = 1000
 
     // Auto-resolve any Indian place names, via-roads, or regional 60-180 km POI queries into SQLite before execute.
     if (tool === 'execute') {
-      if (typeof args.destination === 'string' && args.destination.trim()) {
+      if (
+        typeof args.destination === 'string' &&
+        args.destination.trim() &&
+        !/^(round[\s_]?trip|loop|back here|here|origin|start|same|current location|my location|return)$/i.test(
+          args.destination.trim(),
+        )
+      ) {
         await ensureIndiaPlaceInLocationDb(this.dbPath, args.destination, this.currentPin);
       }
       if (typeof args.origin === 'string' && args.origin.trim()) {
         await ensureIndiaPlaceInLocationDb(this.dbPath, args.origin, this.currentPin);
       }
-      if (Array.isArray(args.via_roads) && args.via_roads.length > 0) {
-        const roadTasks = args.via_roads
-          .filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
-          .slice(0, 4)
-          .map((roadName) => ensureIndiaRoadInLocationDb(this.dbPath, roadName, this.currentPin));
-        await Promise.all(roadTasks);
-      }
+      await hydrateSpatialIntentEntities(this.dbPath, args, this.currentPin);
       if (args.action === 'search_nearby' || args.action === 'search_corridor') {
         const q = typeof args.query === 'string' ? args.query : undefined;
         const cat = typeof args.category === 'string' ? args.category : undefined;
@@ -672,6 +676,7 @@ queue_capacity = 1000
     }
 
     const sync = await syncLiveOsmAroundPoint(this.dbPath, lat, lon);
+    void hydrateNamedRoadsFromOsmV06(this.dbPath, lat, lon, 0.004);
     this.mapPois = sync.pois;
     this.mapBuildings = sync.buildings;
     this.lastOsmNote = sync.note;

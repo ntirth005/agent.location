@@ -7,8 +7,8 @@ use tracing::debug;
 use crate::executor::{ActiveGuidedRoute, EngineRuntimeState};
 use crate::ports::{EventSink, deterministic_alert_id};
 use crate::types::{
-    AlertEventType, AlertUrgency, CueStage, RouteManeuver, SpatialAlert, TelemetryFix,
-    TurnDirection, UpcomingTurn, VehicleProfile, haversine_m,
+    AlertEventType, AlertUrgency, CueStage, RouteManeuver, SelectedStop, SpatialAlert,
+    TelemetryFix, TurnDirection, UpcomingStop, UpcomingTurn, VehicleProfile, haversine_m,
 };
 
 /// Comfortable dry-road braking deceleration (m/s²) by vehicle profile.
@@ -28,6 +28,10 @@ const BACK_TO_BACK_TURN_GAP_M: f64 = 250.0;
 const TURN_PASSED_CLEARANCE_M: f64 = 20.0;
 /// Arrival radius (meters) around the final destination maneuver.
 const ARRIVAL_RADIUS_M: f64 = 25.0;
+/// Arrival radius (meters) around a scheduled intermediate stop (e.g., pharmacy, flower shop).
+const STOP_ARRIVAL_RADIUS_M: f64 = 65.0;
+/// Distance past a scheduled stop (meters) before advancing to the next stop.
+const STOP_PASSED_CLEARANCE_M: f64 = 55.0;
 /// TTL (seconds) for proactive `NAVIGATION_CUE` alerts.
 const NAV_CUE_TTL_S: i64 = 60;
 
@@ -124,6 +128,134 @@ pub struct NavigationCueTrigger {
     pub title: String,
     pub summary: String,
     pub spoken_brief: String,
+}
+
+/// Proactive cue trigger returned when approaching or arriving at a scheduled intermediate stop.
+#[derive(Debug, Clone)]
+pub struct StopCueTrigger {
+    pub stop_order: usize,
+    pub stage: CueStage,
+    pub urgency: AlertUrgency,
+    pub title: String,
+    pub summary: String,
+    pub spoken_brief: String,
+}
+
+/// Pure scheduled-stop evaluator: projects the rider and each scheduled stop onto the active
+/// polyline, marks passed stops, and returns the next `UpcomingStop` plus an optional
+/// `StopCueTrigger` when approaching (`<= 240–500 m`) or arriving (`<= 65 m`).
+pub fn evaluate_upcoming_stop(
+    fix: &TelemetryFix,
+    polyline: &[(f64, f64)],
+    stops: &[SelectedStop],
+    passed_stop_orders: &mut HashSet<usize>,
+    vehicle: VehicleProfile,
+) -> Option<(UpcomingStop, Option<StopCueTrigger>)> {
+    if polyline.len() < 2 || stops.is_empty() {
+        return None;
+    }
+
+    let cum_dist = cumulative_polyline_distances(polyline);
+    let (rider_along_m, _) = project_along_polyline(fix.lat, fix.lon, polyline, &cum_dist);
+
+    let mut ordered: Vec<&SelectedStop> = stops.iter().collect();
+    ordered.sort_by_key(|s| s.order);
+    let total_stops = ordered.len();
+
+    let speed_mps = fix.speed_mps.max(0.0);
+    let approach_lead_m = if matches!(vehicle, VehicleProfile::Walk | VehicleProfile::Run) {
+        (speed_mps * 20.0).clamp(90.0, 180.0)
+    } else {
+        (speed_mps * 18.0).clamp(240.0, 500.0)
+    };
+
+    let mut next_candidate: Option<(&SelectedStop, f64)> = None;
+    for stop in ordered {
+        if passed_stop_orders.contains(&stop.order) {
+            continue;
+        }
+        let (stop_along_m, _) = project_along_polyline(stop.lat, stop.lon, polyline, &cum_dist);
+        let direct_m = haversine_m(fix.lat, fix.lon, stop.lat, stop.lon);
+        if rider_along_m > stop_along_m + STOP_PASSED_CLEARANCE_M
+            && direct_m > STOP_ARRIVAL_RADIUS_M
+        {
+            passed_stop_orders.insert(stop.order);
+            continue;
+        }
+        let along_ahead_m = (stop_along_m - rider_along_m).max(0.0);
+        let dist_m = if direct_m <= STOP_ARRIVAL_RADIUS_M {
+            direct_m.min(along_ahead_m)
+        } else {
+            along_ahead_m
+        };
+        next_candidate = Some((stop, dist_m));
+        break;
+    }
+
+    let (stop, dist_m) = next_candidate?;
+    let effective_speed_mps = speed_mps.max(1.4);
+    let eta_s = dist_m / effective_speed_mps;
+
+    let (stage, trigger) = if dist_m <= STOP_ARRIVAL_RADIUS_M {
+        let title = format!("Arrived at Stop {}: {}", stop.order, stop.name);
+        let summary = format!(
+            "Stop {}/{}: {} ({}) is right here",
+            stop.order, total_stops, stop.name, stop.category
+        );
+        let spoken_brief = format!(
+            "You have arrived at stop {}, {}.",
+            stop.order, stop.name
+        );
+        (
+            CueStage::Arrived,
+            Some(StopCueTrigger {
+                stop_order: stop.order,
+                stage: CueStage::Arrived,
+                urgency: AlertUrgency::TimelyWindow,
+                title,
+                summary,
+                spoken_brief,
+            }),
+        )
+    } else if dist_m <= approach_lead_m {
+        let rounded_m = round_display_meters(dist_m);
+        let title = format!("Stop {} Ahead: {}", stop.order, stop.name);
+        let summary = format!(
+            "Stop {}/{}: {} ({}) in {} m",
+            stop.order, total_stops, stop.name, stop.category, rounded_m
+        );
+        let spoken_brief = format!(
+            "Approaching stop {}, {}, in {} meters.",
+            stop.order, stop.name, rounded_m
+        );
+        (
+            CueStage::Prepare,
+            Some(StopCueTrigger {
+                stop_order: stop.order,
+                stage: CueStage::Prepare,
+                urgency: AlertUrgency::TimelyWindow,
+                title,
+                summary,
+                spoken_brief,
+            }),
+        )
+    } else {
+        (CueStage::Prepare, None)
+    };
+
+    let upcoming = UpcomingStop {
+        order: stop.order,
+        name: stop.name.clone(),
+        category: stop.category.clone(),
+        distance_m: (dist_m * 10.0).round() / 10.0,
+        eta_s: (eta_s * 10.0).round() / 10.0,
+        lat: stop.lat,
+        lon: stop.lon,
+        stage,
+        total_stops,
+    };
+
+    Some((upcoming, trigger))
 }
 
 /// Pure turn-by-turn evaluator: projects `(fix.lat, fix.lon)` onto the active polyline, advances
@@ -338,8 +470,9 @@ pub fn evaluate_upcoming_turn(
     Some((idx, upcoming, cue_trigger))
 }
 
-/// Evaluate real-time turn-by-turn guidance during `MOVING_GUIDED`, updating `AmbientContext.next_turn`,
-/// withdrawing stale cues from passed turns, and emitting deduplicated UUIDv5 `NAVIGATION_CUE` alerts.
+/// Evaluate real-time turn-by-turn and scheduled-stop arrival guidance during `MOVING_GUIDED`,
+/// updating `AmbientContext.next_turn` and `AmbientContext.next_stop`, withdrawing stale cues
+/// from passed turns/stops, and emitting deduplicated UUIDv5 `NAVIGATION_CUE` alerts.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate_turn_by_turn<S: EventSink>(
     sink: &Arc<S>,
@@ -348,12 +481,83 @@ pub(crate) async fn evaluate_turn_by_turn<S: EventSink>(
     emitted_alert_ids: &mut HashSet<String>,
     active_nav_cues: &mut HashMap<String, usize>,
     current_maneuver_idx: &mut usize,
+    active_stop_cues: &mut HashMap<String, usize>,
+    passed_stop_orders: &mut HashSet<usize>,
     fix: &TelemetryFix,
     guided_route: &ActiveGuidedRoute,
     vehicle: VehicleProfile,
     rain_hazard_active: bool,
     fix_ts_s: i64,
 ) {
+    // 1. Evaluate upcoming scheduled intermediate stops (e.g. Pharmacy, Flower Shop) independently
+    //    so stop arrival cues fire reliably even alongside left/right turn instructions.
+    if !guided_route.stops.is_empty() {
+        let stop_eval = evaluate_upcoming_stop(
+            fix,
+            &guided_route.polyline,
+            &guided_route.stops,
+            passed_stop_orders,
+            vehicle,
+        );
+
+        // Withdraw pending stop cues belonging to already-passed stops.
+        let stale_stop_ids: Vec<String> = active_stop_cues
+            .iter()
+            .filter(|&(_, &stop_order)| passed_stop_orders.contains(&stop_order))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale_stop_ids {
+            active_stop_cues.remove(&id);
+            sink.withdraw_alert(&id, "passed_stop").await;
+            debug!(alert_id = %id, "withdrew passed stop cue");
+        }
+
+        if let Some((upcoming_stop, trigger_opt)) = stop_eval {
+            if let Ok(mut rt) = runtime.write() {
+                rt.ambient.next_stop = Some(upcoming_stop.clone());
+            }
+            if let Some(trigger) = trigger_opt {
+                let alert_id = deterministic_alert_id(
+                    trip_id,
+                    AlertEventType::NavigationCue.as_str(),
+                    &format!("stop_{}", trigger.stop_order),
+                    trigger.stage.as_str(),
+                );
+                if emitted_alert_ids.insert(alert_id.clone()) {
+                    let alert = SpatialAlert {
+                        alert_id: alert_id.clone(),
+                        event: AlertEventType::NavigationCue,
+                        urgency: trigger.urgency,
+                        requires_action: false,
+                        subject_id: format!("stop_{}", trigger.stop_order),
+                        title: trigger.title,
+                        summary: trigger.summary,
+                        spoken_brief: trigger.spoken_brief,
+                        created_at: fix_ts_s,
+                        expires_at: fix_ts_s + NAV_CUE_TTL_S,
+                        payload: json!({
+                            "is_stop": true,
+                            "stop_order": upcoming_stop.order,
+                            "total_stops": upcoming_stop.total_stops,
+                            "stop_name": upcoming_stop.name,
+                            "stop_category": upcoming_stop.category,
+                            "stage": upcoming_stop.stage,
+                            "distance_m": upcoming_stop.distance_m,
+                            "eta_s": upcoming_stop.eta_s,
+                            "lat": upcoming_stop.lat,
+                            "lon": upcoming_stop.lon,
+                        }),
+                    };
+                    active_stop_cues.insert(alert_id, upcoming_stop.order);
+                    sink.emit_alert(alert).await;
+                }
+            }
+        } else if let Ok(mut rt) = runtime.write() {
+            rt.ambient.next_stop = None;
+        }
+    }
+
+    // 2. Evaluate upcoming turn-by-turn maneuver + speed-adaptive braking envelope.
     let Some((next_idx, upcoming, trigger_opt)) = evaluate_upcoming_turn(
         fix,
         &guided_route.polyline,
@@ -504,14 +708,28 @@ fn format_turn_title(dir: TurnDirection, stage: CueStage) -> String {
     }
 }
 
+fn spoken_maneuver_phrase(m: &RouteManeuver) -> String {
+    if m.direction == TurnDirection::Arrive {
+        let trimmed = m.instruction.trim().trim_end_matches('.');
+        if !trimmed.is_empty() {
+            let mut chars = trimmed.chars();
+            if let Some(first) = chars.next() {
+                return first.to_lowercase().collect::<String>() + chars.as_str();
+            }
+        }
+    }
+    m.direction.spoken_label().to_string()
+}
+
 fn format_prepare_spoken(
     m: &RouteManeuver,
     dist_m: i64,
     then_dir: Option<TurnDirection>,
 ) -> String {
-    let base = match &m.street_name {
-        Some(street) => format!("In {dist_m} meters, {} onto {street}", m.direction.spoken_label()),
-        None => format!("In {dist_m} meters, {}", m.direction.spoken_label()),
+    let action = spoken_maneuver_phrase(m);
+    let base = match (&m.street_name, m.direction == TurnDirection::Arrive) {
+        (Some(street), false) => format!("In {dist_m} meters, {action} onto {street}"),
+        _ => format!("In {dist_m} meters, {action}"),
     };
     match then_dir {
         Some(next) => format!("{base}, then {}.", next.spoken_label()),
@@ -530,16 +748,15 @@ fn format_slow_down_spoken(
     } else {
         "Slow down"
     };
-    match &m.street_name {
-        Some(street) => format!(
-            "{prefix} to {:.0} km/h — {} onto {street} in {dist_m} meters.",
-            target_kph.round(),
-            m.direction.spoken_label()
+    let action = spoken_maneuver_phrase(m);
+    match (&m.street_name, m.direction == TurnDirection::Arrive) {
+        (Some(street), false) => format!(
+            "{prefix} to {:.0} km/h — {action} onto {street} in {dist_m} meters.",
+            target_kph.round()
         ),
-        None => format!(
-            "{prefix} to {:.0} km/h — {} in {dist_m} meters.",
-            target_kph.round(),
-            m.direction.spoken_label()
+        _ => format!(
+            "{prefix} to {:.0} km/h — {action} in {dist_m} meters.",
+            target_kph.round()
         ),
     }
 }
@@ -561,9 +778,10 @@ fn format_turn_now_spoken(
     } else {
         String::new()
     };
-    let core = match &m.street_name {
-        Some(street) => format!("{}{} now onto {street}", caution, m.direction.spoken_label()),
-        None => format!("{}{} now", caution, m.direction.spoken_label()),
+    let action = spoken_maneuver_phrase(m);
+    let core = match (&m.street_name, m.direction == TurnDirection::Arrive) {
+        (Some(street), false) => format!("{caution}{action} now onto {street}"),
+        _ => format!("{caution}{action} now"),
     };
     match then_dir {
         Some(next) => format!("{core}, then {}.", next.spoken_label()),

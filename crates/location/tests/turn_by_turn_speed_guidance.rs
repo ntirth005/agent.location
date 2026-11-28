@@ -210,6 +210,10 @@ async fn test_speed_adaptive_left_turn_slow_down_turn_now_and_passed_withdrawal(
             start_guidance: true,
             stops: vec![],
             via_roads: vec![],
+            via_areas: vec![],
+            avoid_places: vec![],
+            route_prefs: vec![],
+            target_distance_km: None,
             category: None,
             query: None,
             radius_m: None,
@@ -400,6 +404,10 @@ async fn test_wet_road_rain_prompts_earlier_deceleration_and_escalates_critical_
             start_guidance: true,
             stops: vec![],
             via_roads: vec![],
+            via_areas: vec![],
+            avoid_places: vec![],
+            route_prefs: vec![],
+            target_distance_km: None,
             category: None,
             query: None,
             radius_m: None,
@@ -455,3 +463,108 @@ async fn test_wet_road_rain_prompts_earlier_deceleration_and_escalates_critical_
         slow_cue.alert.spoken_brief
     );
 }
+
+#[tokio::test]
+async fn test_scheduled_stop_approach_arrival_and_passed_withdrawal() {
+    use location::types::SelectedStop;
+
+    let polyline = vec![
+        (19.0500, 72.8350),
+        (19.0520, 72.8350),
+        (19.0540, 72.8350),
+        (19.0560, 72.8350),
+    ];
+    let stops = vec![
+        SelectedStop {
+            order: 1,
+            osm_id: "node/ph1".to_string(),
+            name: "Apollo Pharmacy".to_string(),
+            category: "pharmacy".to_string(),
+            lat: 19.0525,
+            lon: 72.83505,
+            detour_min: 1.0,
+            open_now: Some(true),
+            personal_note: String::new(),
+        },
+        SelectedStop {
+            order: 2,
+            osm_id: "node/fl1".to_string(),
+            name: "Rose Florist".to_string(),
+            category: "florist".to_string(),
+            lat: 19.0550,
+            lon: 72.83505,
+            detour_min: 1.2,
+            open_now: Some(true),
+            personal_note: String::new(),
+        },
+    ];
+
+    let mut passed = std::collections::HashSet::new();
+
+    // 1. ~200 m before Stop 1 (Apollo Pharmacy) at 45 km/h (12.5 m/s) -> approaching trigger!
+    let fix_approach = TelemetryFix {
+        device_id: "bike-1".to_string(),
+        ts_unix_ms: 1_795_820_000_000,
+        lat: 19.0507,
+        lon: 72.8350,
+        accuracy_m: 5.0,
+        speed_mps: 12.5,
+        heading_deg: 0.0,
+        vehicle_hint: Some(VehicleProfile::TwoWheeler),
+        imu: None,
+    };
+    let (up1, trig1) = location::navigation::evaluate_upcoming_stop(
+        &fix_approach,
+        &polyline,
+        &stops,
+        &mut passed,
+        VehicleProfile::TwoWheeler,
+    )
+    .expect("must detect upcoming Stop 1");
+    assert_eq!(up1.order, 1);
+    assert_eq!(up1.name, "Apollo Pharmacy");
+    assert_eq!(up1.stage, CueStage::Prepare);
+    let trig1 = trig1.expect("expected approaching stop cue within lead distance");
+    assert!(trig1.spoken_brief.contains("Apollo Pharmacy"));
+
+    // 2. Right next to Stop 1 (~25 m) -> Arrived cue!
+    let fix_arrive = TelemetryFix {
+        lat: 19.0523,
+        speed_mps: 4.0,
+        ts_unix_ms: 1_795_820_015_000,
+        ..fix_approach.clone()
+    };
+    let (up2, trig2) = location::navigation::evaluate_upcoming_stop(
+        &fix_arrive,
+        &polyline,
+        &stops,
+        &mut passed,
+        VehicleProfile::TwoWheeler,
+    )
+    .expect("must detect arrival at Stop 1");
+    assert_eq!(up2.order, 1);
+    assert_eq!(up2.stage, CueStage::Arrived);
+    let trig2 = trig2.expect("expected arrived cue at Stop 1");
+    assert!(trig2.title.contains("Arrived at Stop 1: Apollo Pharmacy"));
+
+    // 3. Past Stop 1 by ~120 m -> Stop 1 marked passed and advances cleanly to Stop 2 (Rose Florist)!
+    let fix_after = TelemetryFix {
+        lat: 19.0536,
+        speed_mps: 10.0,
+        ts_unix_ms: 1_795_820_035_000,
+        ..fix_approach
+    };
+    let (up3, trig3) = location::navigation::evaluate_upcoming_stop(
+        &fix_after,
+        &polyline,
+        &stops,
+        &mut passed,
+        VehicleProfile::TwoWheeler,
+    )
+    .expect("must advance to Stop 2");
+    assert!(passed.contains(&1), "Stop 1 must be marked passed");
+    assert_eq!(up3.order, 2);
+    assert_eq!(up3.name, "Rose Florist");
+    assert!(trig3.is_some(), "Stop 2 (~155 m ahead) should already trigger approach cue");
+}
+

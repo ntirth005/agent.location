@@ -3,12 +3,14 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use location::types::OsmPoi;
-use location::{MemoryStore, lat_lon_to_h3_i64};
+use location::executor::normalize::normalize_road_name;
+use location::types::{OsmPoi, OsmRoad, haversine_m};
+use location::{MemoryStore, encode_polyline6, lat_lon_to_h3_i64};
 use osmpbf::{Element, ElementReader};
 use serde_json::{Map, Value};
 
 /// Normalize OSM tag pairs into one of the everyday `location` POI/place categories.
+/// Note: linear `highway=*` ways are intentionally NOT stored as POIs; they are indexed into `osm_roads`.
 pub fn normalize_osm_category<'a, I>(tags: I) -> Option<&'static str>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
@@ -22,6 +24,8 @@ where
     let mut leisure: Option<&str> = None;
     let mut tourism: Option<&str> = None;
     let mut natural: Option<&str> = None;
+    let mut junction: Option<&str> = None;
+    let mut highway: Option<&str> = None;
 
     for (k, v) in tags {
         match k {
@@ -34,6 +38,8 @@ where
             "leisure" => leisure = Some(v),
             "tourism" => tourism = Some(v),
             "natural" => natural = Some(v),
+            "junction" => junction = Some(v),
+            "highway" => highway = Some(v),
             _ => {}
         }
     }
@@ -55,6 +61,8 @@ where
         match v {
             "supermarket" | "convenience" | "grocery" => return Some("supermarket"),
             "bakery" => return Some("bakery"),
+            "florist" => return Some("florist"),
+            "chemist" | "medical_supply" => return Some("pharmacy"),
             "car_repair" | "motorcycle_repair" => return Some("mechanic"),
             "hardware" => return Some("hardware"),
             "mall" | "department_store" => return Some("mall"),
@@ -92,6 +100,14 @@ where
         }
     }
     if natural == Some("beach") {
+        return Some("landmark");
+    }
+    if junction.is_some()
+        || matches!(
+            highway,
+            Some("mini_roundabout" | "turning_circle" | "motorway_junction")
+        )
+    {
         return Some("landmark");
     }
     if let Some(v) = place
@@ -132,6 +148,115 @@ struct PendingWay {
     node_refs: Vec<i64>,
 }
 
+struct PendingRoadWay {
+    way_id: i64,
+    name: String,
+    ref_code: Option<String>,
+    highway_class: String,
+    locality: Option<String>,
+    oneway: i8,
+    bridge: bool,
+    surface: Option<String>,
+    lit: Option<bool>,
+    node_refs: Vec<i64>,
+}
+
+/// Extract metadata for named or `ref`-tagged navigable `highway=*` ways (skipping unnamed
+/// tracks/service/footway ways to keep `location.db` compact).
+pub fn extract_named_road_meta(tags: &[(&str, &str)]) -> Option<RoadMeta> {
+    let mut highway: Option<&str> = None;
+    let mut name: Option<&str> = None;
+    let mut alt_name: Option<&str> = None;
+    let mut ref_code: Option<&str> = None;
+    let mut locality: Option<&str> = None;
+    let mut oneway: i8 = 0;
+    let mut bridge = false;
+    let mut surface: Option<&str> = None;
+    let mut lit: Option<bool> = None;
+
+    for &(k, v) in tags {
+        match k {
+            "highway" => highway = Some(v),
+            "name" => name = Some(v.trim()).filter(|s| !s.is_empty()),
+            "alt_name" | "official_name" | "short_name" => {
+                if alt_name.is_none() {
+                    alt_name = Some(v.trim()).filter(|s| !s.is_empty());
+                }
+            }
+            "ref" => ref_code = Some(v.trim()).filter(|s| !s.is_empty()),
+            "addr:suburb" | "addr:neighbourhood" | "addr:city" => {
+                if locality.is_none() {
+                    locality = Some(v.trim()).filter(|s| !s.is_empty());
+                }
+            }
+            "oneway" => {
+                oneway = match v {
+                    "yes" | "1" | "true" => 1,
+                    "-1" | "reverse" => -1,
+                    _ => 0,
+                };
+            }
+            "bridge" => {
+                bridge = !matches!(v, "no" | "false" | "0" | "");
+            }
+            "surface" => surface = Some(v.trim()).filter(|s| !s.is_empty()),
+            "lit" => {
+                lit = match v {
+                    "yes" | "24/7" | "automatic" => Some(true),
+                    "no" => Some(false),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    let hw = highway?;
+    if !matches!(
+        hw,
+        "motorway"
+            | "motorway_link"
+            | "trunk"
+            | "trunk_link"
+            | "primary"
+            | "primary_link"
+            | "secondary"
+            | "secondary_link"
+            | "tertiary"
+            | "tertiary_link"
+            | "unclassified"
+            | "residential"
+            | "living_street"
+            | "road"
+    ) {
+        return None;
+    }
+
+    let display_name = name.or(alt_name).or(ref_code)?;
+    Some(RoadMeta {
+        name: display_name.to_string(),
+        ref_code: ref_code.map(ToString::to_string),
+        highway_class: hw.to_string(),
+        locality: locality.map(ToString::to_string),
+        oneway,
+        bridge,
+        surface: surface.map(ToString::to_string),
+        lit,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoadMeta {
+    pub name: String,
+    pub ref_code: Option<String>,
+    pub highway_class: String,
+    pub locality: Option<String>,
+    pub oneway: i8,
+    pub bridge: bool,
+    pub surface: Option<String>,
+    pub lit: Option<bool>,
+}
+
 fn parse_cli() -> Result<(PathBuf, PathBuf)> {
     let mut args = std::env::args().skip(1);
     let mut pbf: Option<PathBuf> = None;
@@ -142,7 +267,9 @@ fn parse_cli() -> Result<(PathBuf, PathBuf)> {
             "--pbf" => pbf = args.next().map(PathBuf::from),
             "--db" => db = args.next().map(PathBuf::from),
             "--help" | "-h" => {
-                println!("Usage: osm_ingest --pbf <path/to/region.osm.pbf> --db <path/to/location.db>");
+                println!(
+                    "Usage: osm_ingest --pbf <path/to/region.osm.pbf> --db <path/to/location.db>"
+                );
                 std::process::exit(0);
             }
             other => bail!("unknown argument: {other}"),
@@ -160,9 +287,10 @@ fn main() -> Result<()> {
 
     let mut pois: Vec<OsmPoi> = Vec::new();
     let mut pending_ways: Vec<PendingWay> = Vec::new();
+    let mut pending_roads: Vec<PendingRoadWay> = Vec::new();
     let mut needed_nodes: HashSet<i64> = HashSet::new();
 
-    // Pass 1: Collect matching named nodes/dense-nodes directly and capture matching named ways.
+    // Pass 1: Collect matching named nodes/dense-nodes, matching POI ways, and named highway ways.
     let reader1 = ElementReader::from_path(&pbf_path)
         .with_context(|| format!("failed to open PBF {}", pbf_path.display()))?;
     reader1.for_each(|element| match element {
@@ -202,27 +330,48 @@ fn main() -> Result<()> {
         }
         Element::Way(way) => {
             let tags: Vec<(&str, &str)> = way.tags().collect();
+            let refs: Vec<i64> = way.refs().collect();
+            if refs.is_empty() {
+                return;
+            }
             if let Some((name, category)) = extract_name_and_category(&tags) {
-                let refs: Vec<i64> = way.refs().collect();
-                if !refs.is_empty() {
-                    for &nid in &refs {
-                        needed_nodes.insert(nid);
-                    }
-                    pending_ways.push(PendingWay {
-                        way_id: way.id(),
-                        name,
-                        category,
-                        raw_tags_json: compact_tags_json(tags),
-                        node_refs: refs,
-                    });
+                for &nid in &refs {
+                    needed_nodes.insert(nid);
                 }
+                pending_ways.push(PendingWay {
+                    way_id: way.id(),
+                    name,
+                    category,
+                    raw_tags_json: compact_tags_json(tags.iter().copied()),
+                    node_refs: refs.clone(),
+                });
+            }
+            if let Some(meta) = extract_named_road_meta(&tags)
+                && refs.len() >= 2
+            {
+                for &nid in &refs {
+                    needed_nodes.insert(nid);
+                }
+                pending_roads.push(PendingRoadWay {
+                    way_id: way.id(),
+                    name: meta.name,
+                    ref_code: meta.ref_code,
+                    highway_class: meta.highway_class,
+                    locality: meta.locality,
+                    oneway: meta.oneway,
+                    bridge: meta.bridge,
+                    surface: meta.surface,
+                    lit: meta.lit,
+                    node_refs: refs,
+                });
             }
         }
         Element::Relation(_) => {}
     })?;
 
-    // Pass 2: Resolve coordinates only for nodes referenced by matching ways, then compute centroids.
-    if !pending_ways.is_empty() {
+    // Pass 2: Resolve coordinates for referenced nodes and materialize POI centroids + road polylines.
+    let mut roads: Vec<OsmRoad> = Vec::with_capacity(pending_roads.len());
+    if !pending_ways.is_empty() || !pending_roads.is_empty() {
         let mut node_coords: HashMap<i64, (f64, f64)> = HashMap::with_capacity(needed_nodes.len());
         let reader2 = ElementReader::from_path(&pbf_path)
             .with_context(|| format!("failed to reopen PBF {}", pbf_path.display()))?;
@@ -267,12 +416,67 @@ fn main() -> Result<()> {
                 }
             }
         }
+
+        for rway in pending_roads {
+            let pts: Vec<(f64, f64)> = rway
+                .node_refs
+                .iter()
+                .filter_map(|nid| node_coords.get(nid).copied())
+                .collect();
+            if pts.len() < 2 {
+                continue;
+            }
+            let mut min_lat = f64::INFINITY;
+            let mut max_lat = f64::NEG_INFINITY;
+            let mut min_lon = f64::INFINITY;
+            let mut max_lon = f64::NEG_INFINITY;
+            for &(lat, lon) in &pts {
+                min_lat = min_lat.min(lat);
+                max_lat = max_lat.max(lat);
+                min_lon = min_lon.min(lon);
+                max_lon = max_lon.max(lon);
+            }
+            let length_m: f64 = pts
+                .windows(2)
+                .map(|w| haversine_m(w[0].0, w[0].1, w[1].0, w[1].1))
+                .sum();
+            let mid_pt = pts[pts.len() / 2];
+            let Ok((h3_res9_mid, _)) = lat_lon_to_h3_i64(mid_pt.0, mid_pt.1) else {
+                continue;
+            };
+            let Ok(polyline6) = encode_polyline6(&pts) else {
+                continue;
+            };
+            let name_norm = normalize_road_name(&rway.name);
+            roads.push(OsmRoad {
+                way_id: format!("way:{}", rway.way_id),
+                name: rway.name,
+                name_norm,
+                ref_code: rway.ref_code,
+                highway_class: rway.highway_class,
+                locality: rway.locality,
+                oneway: rway.oneway,
+                bridge: rway.bridge,
+                surface: rway.surface,
+                lit: rway.lit,
+                min_lat,
+                max_lat,
+                min_lon,
+                max_lon,
+                centroid_lat: mid_pt.0,
+                centroid_lon: mid_pt.1,
+                length_m,
+                polyline6,
+                h3_res9_mid,
+            });
+        }
     }
 
     let store = MemoryStore::open(&db_path)?;
-    let inserted = store.bulk_upsert_pois_sync(&pois)?;
+    let inserted_pois = store.bulk_upsert_pois_sync(&pois)?;
+    let inserted_roads = store.bulk_upsert_roads_sync(&roads)?;
     println!(
-        "Ingested {inserted} POIs/places into {} in {:.2}s",
+        "Ingested {inserted_pois} POIs/places and {inserted_roads} named roads into {} in {:.2}s",
         db_path.display(),
         started.elapsed().as_secs_f64()
     );
@@ -300,6 +504,14 @@ mod tests {
             Some("supermarket")
         );
         assert_eq!(normalize_osm_category([("shop", "bakery")]), Some("bakery"));
+        assert_eq!(
+            normalize_osm_category([("shop", "florist")]),
+            Some("florist")
+        );
+        assert_eq!(
+            normalize_osm_category([("shop", "chemist")]),
+            Some("pharmacy")
+        );
         assert_eq!(
             normalize_osm_category([("amenity", "pharmacy")]),
             Some("pharmacy")
@@ -362,7 +574,33 @@ mod tests {
             normalize_osm_category([("natural", "beach")]),
             Some("landmark")
         );
+        assert_eq!(
+            normalize_osm_category([("junction", "roundabout")]),
+            Some("landmark")
+        );
         assert_eq!(normalize_osm_category([("highway", "residential")]), None);
+    }
+
+    #[test]
+    fn test_extract_named_road_meta() {
+        let meta = extract_named_road_meta(&[
+            ("highway", "primary"),
+            ("name", "Ranchi Ring Road"),
+            ("ref", "NH-33"),
+            ("bridge", "yes"),
+            ("lit", "yes"),
+        ])
+        .expect("named primary road should extract");
+        assert_eq!(meta.name, "Ranchi Ring Road");
+        assert_eq!(meta.ref_code.as_deref(), Some("NH-33"));
+        assert!(meta.bridge);
+        assert_eq!(meta.lit, Some(true));
+
+        // Unnamed service/residential ways are skipped to keep location.db compact.
+        assert!(extract_named_road_meta(&[("highway", "residential")]).is_none());
+        assert!(
+            extract_named_road_meta(&[("highway", "service"), ("name", "Driveway")]).is_none()
+        );
     }
 
     #[test]

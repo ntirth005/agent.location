@@ -38,7 +38,7 @@ pub enum OutboundEnvelope {
         ts_unix: i64,
     },
     Ambient {
-        context: AmbientContext,
+        context: Box<AmbientContext>,
     },
 }
 
@@ -200,7 +200,9 @@ impl EventSink for LogWebhookSink {
             rain = ctx.rain_hazard_active,
             "ambient context published"
         );
-        self.post_envelope(&OutboundEnvelope::Ambient { context: ctx })
+        self.post_envelope(&OutboundEnvelope::Ambient {
+            context: Box::new(ctx),
+        })
             .await;
     }
 }

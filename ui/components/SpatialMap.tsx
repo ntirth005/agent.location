@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
+  CheckCircle2,
   Crosshair,
+  Flag,
   MapPin,
   Navigation,
   Pause,
@@ -48,10 +50,16 @@ const QUICK_LOCATIONS = [
 
 const CATEGORY_COLORS: Record<string, string> = {
   supermarket: '#0f766e',
+  grocery: '#0f766e',
   pharmacy: '#dc2626',
+  florist: '#db2777',
+  bakery: '#ea580c',
   fuel: '#d97706',
   hospital: '#b91c1c',
   cafe: '#7c2d12',
+  restaurant: '#c2410c',
+  atm: '#0284c7',
+  bank: '#0369a1',
   station: '#1d4ed8',
   place: '#475569',
   landmark: '#334155',
@@ -66,6 +74,53 @@ function createPinIcon(headingDeg: number, isMoving: boolean) {
     iconSize: [28, 28],
     iconAnchor: [14, 14],
   });
+}
+
+function createStopPinIcon(
+  order: number,
+  name: string,
+  category: string,
+  color: string,
+  isArriving: boolean,
+  labelSide: 'right' | 'left' = 'right',
+) {
+  const shortName = name.length > 22 ? `${name.slice(0, 21)}…` : name;
+  const ring = isArriving
+    ? `box-shadow:0 0 0 5px ${color}40,0 3px 10px rgba(15,23,42,0.35);`
+    : 'box-shadow:0 3px 10px rgba(15,23,42,0.32);';
+  const badgeHtml = `<div style="width:30px;height:30px;border-radius:9999px;background:${color};color:#ffffff;border:2.5px solid #ffffff;${ring}display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;font-family:ui-sans-serif,system-ui,sans-serif;flex-shrink:0;">${order}</div>`;
+  const labelPos =
+    labelSide === 'left'
+      ? 'right:36px;top:50%;transform:translateY(-50%);'
+      : 'left:36px;top:50%;transform:translateY(-50%);';
+  const labelHtml = `<div style="position:absolute;${labelPos}background:#ffffff;color:#0f172a;border:1.5px solid ${color};border-radius:6px;padding:2px 7px;box-shadow:0 2px 8px rgba(15,23,42,0.18);white-space:nowrap;font-family:ui-sans-serif,system-ui,sans-serif;line-height:1.2;">
+        <div style="font-size:11px;font-weight:700;color:#0f172a;">${escapeHtml(shortName)}</div>
+        <div style="font-size:9px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;color:${color};">${escapeHtml(category)}</div>
+      </div>`;
+  return L.divIcon({
+    className: 'custom-stop-pin',
+    html: `<div style="position:relative;width:30px;height:30px;pointer-events:auto;">${badgeHtml}${labelHtml}</div>`,
+    iconSize: [30, 30],
+    iconAnchor: [15, 15],
+  });
+}
+
+function createDestinationPinIcon(label: string) {
+  const shortLabel = label.length > 24 ? `${label.slice(0, 23)}…` : label;
+  return L.divIcon({
+    className: 'custom-dest-pin',
+    html: `<div style="position:relative;display:inline-flex;align-items:center;gap:6px;transform:translate(-14px,-14px);pointer-events:auto;">
+      <div style="width:28px;height:28px;border-radius:9999px;background:#15803d;color:#ffffff;border:2.5px solid #ffffff;box-shadow:0 3px 10px rgba(15,23,42,0.32);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;font-family:ui-sans-serif,system-ui,sans-serif;flex-shrink:0;">B</div>
+      <div style="background:#0f172a;color:#ffffff;border:1.5px solid #15803d;border-radius:6px;padding:2px 7px;box-shadow:0 2px 8px rgba(15,23,42,0.22);white-space:nowrap;font-family:ui-sans-serif,system-ui,sans-serif;font-size:11px;font-weight:600;">${escapeHtml(shortLabel)}</div>
+    </div>`,
+    iconSize: [28, 28],
+    iconAnchor: [0, 0],
+  });
+}
+
+function formatDistanceLabel(meters: number): string {
+  if (meters >= 1000) return `${(meters / 1000).toFixed(2)} km`;
+  return `${Math.round(meters)} m`;
 }
 
 export function SpatialMap({
@@ -110,6 +165,7 @@ export function SpatialMap({
   onDropPinRef.current = onDropPin;
   const lastFittedPolylineRef = useRef<string | null>(null);
   const routeBoundsRef = useRef<L.LatLngBounds | null>(null);
+  const stopMarkersRef = useRef<Map<number, L.Marker>>(new Map());
 
   const decodedRoute = useMemo(
     () => (activeRoute?.encoded_polyline6 ? decodePolyline6(activeRoute.encoded_polyline6) : []),
@@ -123,6 +179,28 @@ export function SpatialMap({
     }
     return total;
   }, [decodedRoute]);
+
+  const stopAlongMeters = useMemo(() => {
+    const out = new Map<number, number>();
+    if (decodedRoute.length < 2 || !activeRoute?.selected_stops?.length) return out;
+    const cum: number[] = [0];
+    for (let i = 1; i < decodedRoute.length; i++) {
+      cum.push(cum[i - 1] + haversineMeters(decodedRoute[i - 1], decodedRoute[i]));
+    }
+    for (const stop of activeRoute.selected_stops) {
+      let bestDist = Infinity;
+      let bestAlong = 0;
+      for (let i = 0; i < decodedRoute.length; i++) {
+        const d = haversineMeters(decodedRoute[i], { lat: stop.lat, lon: stop.lon });
+        if (d < bestDist) {
+          bestDist = d;
+          bestAlong = cum[i];
+        }
+      }
+      out.set(stop.order, bestAlong);
+    }
+    return out;
+  }, [decodedRoute, activeRoute?.selected_stops]);
 
   useEffect(() => {
     setLatInput(currentPin.lat.toFixed(6));
@@ -175,10 +253,19 @@ export function SpatialMap({
     };
   }, []);
 
-  // Recenter map when drop-in pin updates.
+  const prevPinRef = useRef<{ lat: number; lon: number }>({
+    lat: currentPin.lat,
+    lon: currentPin.lon,
+  });
+
+  // Recenter map only when drop-in pin actually moves (never clobbering initial route fitBounds).
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || isPlayingRide) return;
+    const prev = prevPinRef.current;
+    const moved =
+      Math.abs(prev.lat - currentPin.lat) > 1e-6 || Math.abs(prev.lon - currentPin.lon) > 1e-6;
+    prevPinRef.current = { lat: currentPin.lat, lon: currentPin.lon };
+    if (!map || isPlayingRide || !moved) return;
     map.setView([currentPin.lat, currentPin.lon], Math.max(map.getZoom(), 15), {
       animate: true,
     });
@@ -274,7 +361,7 @@ export function SpatialMap({
     }
   }, [memory]);
 
-  // Render active decoded precision-6 route + turn maneuver points.
+  // Render active decoded precision-6 route + turn maneuver points + scheduled stops + destination.
   const routePolyline = activeRoute?.encoded_polyline6 ?? '';
   const maneuversKey = useMemo(
     () =>
@@ -283,12 +370,23 @@ export function SpatialMap({
         .join('|'),
     [activeRoute?.maneuvers],
   );
+  const selectedStopsKey = useMemo(
+    () =>
+      (activeRoute?.selected_stops ?? [])
+        .map((s) => `${s.order}:${s.name}:${s.lat.toFixed(5)},${s.lon.toFixed(5)}`)
+        .join('|'),
+    [activeRoute?.selected_stops],
+  );
+  const activeNextStopOrder = snapshot.next_stop?.order ?? null;
+  const activeNextStopStage = snapshot.next_stop?.stage ?? null;
+  const destinationLabel = snapshot.destination_label ?? 'Destination';
 
   useEffect(() => {
     const layers = layersRef.current;
     const map = mapRef.current;
     if (!layers || !map) return;
     layers.route.clearLayers();
+    stopMarkersRef.current.clear();
 
     if (decodedRoute.length >= 2) {
       const latlngs = decodedRoute.map((p) => [p.lat, p.lon] as [number, number]);
@@ -317,17 +415,78 @@ export function SpatialMap({
       }
 
       const bounds = line.getBounds();
+
+      // Render Destination marker at end of decoded polyline.
+      const endPt = decodedRoute[decodedRoute.length - 1];
+      L.marker([endPt.lat, endPt.lon], {
+        icon: createDestinationPinIcon(destinationLabel),
+        zIndexOffset: 650,
+      })
+        .bindPopup(
+          `<div style="font-size:12px;line-height:1.4"><strong>Destination: ${escapeHtml(destinationLabel)}</strong><br/><span style="font-family:monospace">${endPt.lat.toFixed(5)}, ${endPt.lon.toFixed(5)}</span></div>`,
+        )
+        .addTo(layers.route);
+
+      // Render numbered scheduled stop markers (e.g. Pharmacy, Flower Shop) prominently above route & POIs.
+      const stopsList = activeRoute?.selected_stops ?? [];
+      for (let i = 0; i < stopsList.length; i++) {
+        const stop = stopsList[i];
+        const color = CATEGORY_COLORS[stop.category] ?? '#7c3aed';
+        const isArriving =
+          activeNextStopOrder === stop.order &&
+          (activeNextStopStage === 'arrived' || (snapshot.next_stop?.distance_m ?? 999) <= 250);
+        // If another stop is within 350 m, place odd stops' labels to the left so both cards stay legible.
+        const hasNearbyStop = stopsList.some(
+          (other, j) =>
+            j !== i &&
+            haversineMeters({ lat: stop.lat, lon: stop.lon }, { lat: other.lat, lon: other.lon }) <
+              350,
+        );
+        const labelSide: 'left' | 'right' = hasNearbyStop && i % 2 === 0 ? 'left' : 'right';
+        const detourText =
+          stop.detour_min > 0 ? `<br/>Detour: +${stop.detour_min.toFixed(1)} min` : '';
+        const noteText = stop.personal_note
+          ? `<br/>Note: ${escapeHtml(stop.personal_note)}`
+          : '';
+        const marker = L.marker([stop.lat, stop.lon], {
+          icon: createStopPinIcon(
+            stop.order,
+            stop.name,
+            stop.category,
+            color,
+            isArriving,
+            labelSide,
+          ),
+          zIndexOffset: isArriving ? 800 : 750,
+          title: `Stop ${stop.order}: ${stop.name}`,
+        })
+          .bindPopup(
+            `<div style="font-size:12px;line-height:1.45"><strong>Stop ${stop.order}: ${escapeHtml(stop.name)}</strong><br/>Category: ${escapeHtml(stop.category)}${detourText}${noteText}<br/><span style="font-family:monospace">${stop.lat.toFixed(5)}, ${stop.lon.toFixed(5)}</span></div>`,
+          )
+          .addTo(layers.route);
+        stopMarkersRef.current.set(stop.order, marker);
+        bounds.extend([stop.lat, stop.lon]);
+      }
+
       routeBoundsRef.current = bounds;
       // Only auto-fit bounds once when a brand-new route polyline arrives so user zoom/pan is never reset.
       if (routePolyline && lastFittedPolylineRef.current !== routePolyline) {
         lastFittedPolylineRef.current = routePolyline;
-        map.fitBounds(bounds, { padding: [36, 36], maxZoom: 16 });
+        map.fitBounds(bounds, { padding: [44, 44], maxZoom: 16 });
       }
     } else {
       routeBoundsRef.current = null;
       lastFittedPolylineRef.current = null;
     }
-  }, [decodedRoute, routePolyline, maneuversKey]);
+  }, [
+    decodedRoute,
+    routePolyline,
+    maneuversKey,
+    selectedStopsKey,
+    destinationLabel,
+    activeNextStopOrder,
+    activeNextStopStage,
+  ]);
 
   // Render draggable current drop-in pin / live rider position.
   useEffect(() => {
@@ -397,6 +556,24 @@ export function SpatialMap({
     return () => clearInterval(id);
   }, [isPlayingRide, simDistanceM, simSpeedKph, decodedRoute, routeTotalMeters]);
 
+  const jumpRideToDistance = async (targetDistM: number) => {
+    if (decodedRoute.length < 2) return;
+    const clamped = Math.max(0, Math.min(routeTotalMeters, targetDistM));
+    const sample = sampleAlongPolyline(decodedRoute, clamped);
+    if (!sample) return;
+    setIsPlayingRide(false);
+    setSimDistanceM(clamped);
+    setSimPos({ lat: sample.lat, lon: sample.lon, headingDeg: sample.headingDeg });
+    mapRef.current?.setView([sample.lat, sample.lon], 16, { animate: true });
+    await onSendTelemetry({
+      lat: sample.lat,
+      lon: sample.lon,
+      speed_mps: simSpeedKph / 3.6,
+      heading_deg: sample.headingDeg,
+      vehicle_hint: activeRoute?.vehicle || 'two_wheeler',
+    });
+  };
+
   const handleCoordinateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const lat = Number(latInput);
@@ -406,6 +583,8 @@ export function SpatialMap({
   };
 
   const nextTurn = snapshot.next_turn;
+  const nextStop = snapshot.next_stop;
+  const scheduledStops = activeRoute?.selected_stops ?? [];
 
   return (
     <section
@@ -535,6 +714,46 @@ export function SpatialMap({
         </div>
       )}
 
+      {/* Live Scheduled Stop Arrival Banner (e.g. Pharmacy, Flower Shop) */}
+      {nextStop && (
+        <div
+          data-testid="next-stop-hud"
+          className={`px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-3 ${
+            nextStop.stage === 'arrived' || nextStop.distance_m <= 65
+              ? 'bg-emerald-700 border-emerald-800 text-white'
+              : nextStop.distance_m <= 350
+                ? 'bg-rose-50 border-rose-200 text-rose-950'
+                : 'bg-teal-50/70 border-teal-200 text-teal-950'
+          }`}
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Flag className="w-4 h-4 shrink-0" />
+            <div className="min-w-0">
+              <div className="text-xs font-semibold truncate">
+                {nextStop.stage === 'arrived' || nextStop.distance_m <= 65
+                  ? `Arrived at Stop ${nextStop.order}/${nextStop.total_stops}: ${nextStop.name}`
+                  : nextStop.distance_m <= 350
+                    ? `Approaching Stop ${nextStop.order}/${nextStop.total_stops}: ${nextStop.name}`
+                    : `Next Stop (${nextStop.order}/${nextStop.total_stops}): ${nextStop.name}`}
+                <span className="ml-1.5 opacity-75 font-normal uppercase text-[10px]">
+                  {nextStop.category}
+                </span>
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-3 text-xs font-mono tabular-nums shrink-0">
+            <span className="font-semibold">
+              {nextStop.stage === 'arrived' || nextStop.distance_m <= 65
+                ? `Right here (${Math.round(nextStop.distance_m)} m)`
+                : `${formatDistanceLabel(nextStop.distance_m)} ahead`}
+            </span>
+            {nextStop.distance_m > 65 && (
+              <span className="opacity-75">~{Math.max(1, Math.round(nextStop.eta_s))} s</span>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Leaflet 2D Map Container */}
       <div className="relative h-[440px] w-full">
         <div
@@ -648,6 +867,85 @@ export function SpatialMap({
             </span>
           </div>
         </div>
+        {/* Scheduled Stops Bar: click to locate on map or jump simulator near stop */}
+        {scheduledStops.length > 0 && (
+          <div
+            data-testid="scheduled-stops-bar"
+            className="pt-3 border-t border-slate-200 flex flex-wrap items-center gap-2"
+          >
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mr-1">
+              Route Stops
+            </span>
+            {scheduledStops.map((stop) => {
+              const color = CATEGORY_COLORS[stop.category] ?? '#7c3aed';
+              const isCurrent = nextStop?.order === stop.order;
+              const isArrived =
+                isCurrent && (nextStop.stage === 'arrived' || nextStop.distance_m <= 65);
+              const isApproaching = isCurrent && !isArrived && nextStop.distance_m <= 350;
+              const isPassed =
+                simDistanceM > 0 &&
+                ((nextStop && stop.order < nextStop.order) ||
+                  (!nextStop && simDistanceM > (stopAlongMeters.get(stop.order) ?? 0) + 60));
+              const alongM = stopAlongMeters.get(stop.order);
+
+              return (
+                <div
+                  key={`${stop.order}-${stop.osm_id}`}
+                  className={`inline-flex items-center rounded-md border text-xs overflow-hidden ${
+                    isArrived
+                      ? 'bg-emerald-50 border-emerald-400 text-emerald-950'
+                      : isApproaching
+                        ? 'bg-rose-50 border-rose-300 text-rose-950'
+                        : isPassed
+                          ? 'bg-slate-100 border-slate-200 text-slate-500'
+                          : 'bg-white border-slate-300 text-slate-800'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const map = mapRef.current;
+                      if (!map) return;
+                      map.setView([stop.lat, stop.lon], 17, { animate: true });
+                      stopMarkersRef.current.get(stop.order)?.openPopup();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 hover:bg-slate-50/80 transition-colors"
+                    title={`Focus Stop ${stop.order}: ${stop.name} on map`}
+                  >
+                    <span
+                      className="w-4 h-4 rounded-full text-[10px] font-bold text-white inline-flex items-center justify-center shrink-0"
+                      style={{ backgroundColor: isPassed ? '#64748b' : color }}
+                    >
+                      {isPassed ? <CheckCircle2 className="w-3 h-3" /> : stop.order}
+                    </span>
+                    <span className={`font-medium ${isPassed ? 'line-through' : ''}`}>
+                      {stop.name}
+                    </span>
+                    <span className="text-[10px] text-slate-500">({stop.category})</span>
+                    {isArrived && (
+                      <span className="text-[10px] font-semibold text-emerald-700">· Arrived</span>
+                    )}
+                    {isApproaching && nextStop && (
+                      <span className="text-[10px] font-semibold text-rose-700">
+                        · {Math.round(nextStop.distance_m)} m
+                      </span>
+                    )}
+                  </button>
+                  {typeof alongM === 'number' && !isPassed && (
+                    <button
+                      type="button"
+                      onClick={() => void jumpRideToDistance(Math.max(0, alongM - 180))}
+                      className="px-2 py-1 border-l border-slate-200 text-[11px] font-medium text-teal-700 hover:bg-teal-50 transition-colors whitespace-nowrap"
+                      title={`Move drive simulator 180 m before ${stop.name}`}
+                    >
+                      Test Arrival
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </section>
   );

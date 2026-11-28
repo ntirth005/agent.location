@@ -1,0 +1,1049 @@
+mod avoid;
+mod loops;
+pub mod normalize;
+mod routing;
+mod search;
+mod via;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, RwLock};
+
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDateTime, NaiveTime, Timelike, Utc};
+
+use crate::config::AppConfig;
+use crate::feeds::{
+    CachedGeocoderService, CachedTrafficService, CachedWeatherAqiService, LazyWebEnrichmentService,
+};
+use crate::geofence::execute_approved_geofence_webhook;
+use crate::memory::MemoryStore;
+use crate::ports::{EngineError, EventSink};
+use crate::radar::{RadarContext, RadarHandle, project_dead_reckoning_fix};
+use crate::sinks::CompositeSink;
+use crate::types::{
+    AlertEventType, AlertResolution, AmbientContext, BoundingBox, IntentAction, MemoryMutation,
+    MemoryResult, MotionState, OsmPoi, OverlayEntry, ResolutionAction, ResolutionOutcome,
+    RouteWaypoint, SelectedStop, SpatialAlert, SpatialIntent, SpatialResult, TelemetryFix,
+    VehicleProfile, WatchCommand, WatchResult, haversine_m,
+};
+use crate::valhalla::{RouteRequest, ValhallaClient};
+
+pub(super) const MAX_VALHALLA_EXCLUDE_LOCATIONS: usize = 50;
+pub(super) const EXCLUSION_BBOX_MARGIN_DEG: f64 = 0.05;
+const MAX_TELEMETRY_BREADCRUMBS: usize = 500;
+const MAX_REALISTIC_ROAD_SPEED_MPS: f64 = 60.0;
+const REJECTED_POI_COOLDOWN_S: i64 = 4 * 3600;
+
+#[derive(Debug, Clone)]
+pub struct FilteredExclusions {
+    pub locations: Vec<(f64, f64)>,
+    pub polygons: Vec<Vec<[f64; 2]>>,
+    pub hazards: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedPlace {
+    pub label: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub personal_note: String,
+    pub from_private_overlay: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveGuidedRoute {
+    pub destination_label: String,
+    pub destination: (f64, f64),
+    pub waypoints: Vec<(f64, f64)>,
+    pub polyline: Vec<(f64, f64)>,
+    pub encoded_polyline6: String,
+    pub maneuvers: Vec<crate::types::RouteManeuver>,
+    pub stops: Vec<SelectedStop>,
+    pub vehicle: VehicleProfile,
+    pub duration_min: f64,
+    pub distance_km: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct InferredDestination {
+    pub label: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct EngineRuntimeState {
+    pub latest_gps: Option<TelemetryFix>,
+    pub breadcrumbs: VecDeque<TelemetryFix>,
+    pub active_guided_route: Option<ActiveGuidedRoute>,
+    pub inferred_destination: Option<InferredDestination>,
+    pub pending_alerts: HashMap<String, SpatialAlert>,
+    pub poi_cooldowns: HashMap<(String, String), i64>,
+    pub live_traffic_closures: Vec<(f64, f64, String)>,
+    pub rain_hazard_active: bool,
+    pub rain_hazard_manual_override: Option<bool>,
+    pub distance_since_refuel_km: f64,
+    pub ambient: AmbientContext,
+}
+
+/// Transport-agnostic hexagonal core (`LocationEngine`) decoupled from HTTP / external protocols.
+pub struct LocationEngine<S: EventSink = CompositeSink> {
+    pub(super) config: AppConfig,
+    pub(super) memory: MemoryStore,
+    pub(super) valhalla: ValhallaClient,
+    pub(super) sink: Arc<S>,
+    pub(super) runtime: Arc<RwLock<EngineRuntimeState>>,
+    pub(super) traffic: Arc<CachedTrafficService>,
+    pub(super) weather_aqi: Arc<CachedWeatherAqiService>,
+    pub(super) enrichment: Arc<LazyWebEnrichmentService>,
+    pub(super) geocoder: Arc<CachedGeocoderService>,
+    radar: Option<RadarHandle>,
+}
+
+impl<S: EventSink> LocationEngine<S> {
+    pub fn new(config: AppConfig, memory: MemoryStore, sink: Arc<S>) -> Self {
+        let traffic = Arc::new(CachedTrafficService::from_config(&config.feeds));
+        let weather_aqi = Arc::new(CachedWeatherAqiService::from_config(&config.feeds));
+        let enrichment = Arc::new(LazyWebEnrichmentService::from_config(&config.enrichment));
+        let geocoder = Arc::new(CachedGeocoderService::from_config(&config.geocoding));
+        Self::new_with_feeds(
+            config,
+            memory,
+            sink,
+            traffic,
+            weather_aqi,
+            enrichment,
+            geocoder,
+        )
+    }
+
+    pub fn new_with_feeds(
+        config: AppConfig,
+        memory: MemoryStore,
+        sink: Arc<S>,
+        traffic: Arc<CachedTrafficService>,
+        weather_aqi: Arc<CachedWeatherAqiService>,
+        enrichment: Arc<LazyWebEnrichmentService>,
+        geocoder: Arc<CachedGeocoderService>,
+    ) -> Self {
+        let valhalla = ValhallaClient::new(
+            config.runtime.valhalla_url.clone(),
+            config.runtime.valhalla_timeout_ms,
+        );
+        let default_ambient = AmbientContext {
+            vehicle: config.runtime.default_vehicle,
+            ..AmbientContext::default()
+        };
+        let runtime = Arc::new(RwLock::new(EngineRuntimeState {
+            ambient: default_ambient,
+            ..EngineRuntimeState::default()
+        }));
+
+        let radar = if tokio::runtime::Handle::try_current().is_ok() {
+            Some(RadarHandle::spawn(RadarContext {
+                config: config.clone(),
+                memory: memory.clone(),
+                valhalla: valhalla.clone(),
+                sink: Arc::clone(&sink),
+                runtime: Arc::clone(&runtime),
+                traffic: Arc::clone(&traffic),
+                weather_aqi: Arc::clone(&weather_aqi),
+                enrichment: Arc::clone(&enrichment),
+            }))
+        } else {
+            None
+        };
+
+        Self {
+            config,
+            memory,
+            valhalla,
+            sink,
+            runtime,
+            traffic,
+            weather_aqi,
+            enrichment,
+            geocoder,
+            radar,
+        }
+    }
+
+    /// Wait for all queued telemetry fixes in the async Lookahead Radar actor to finish processing.
+    pub async fn flush_radar(&self) {
+        if let Some(ref radar) = self.radar {
+            radar.flush().await;
+        }
+    }
+
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    pub fn memory(&self) -> &MemoryStore {
+        &self.memory
+    }
+
+    pub fn valhalla(&self) -> &ValhallaClient {
+        &self.valhalla
+    }
+
+    pub fn sink(&self) -> &Arc<S> {
+        &self.sink
+    }
+
+    pub async fn valhalla_healthy(&self) -> bool {
+        self.valhalla.status().await
+    }
+
+    /// Update live GPS coordinates in runtime state (used by telemetry intake and Radar).
+    pub fn update_live_gps(&self, fix: TelemetryFix) {
+        if let Ok(mut rt) = self.runtime.write() {
+            let speed_kph = fix.speed_mps * 3.6;
+            rt.ambient.lat = Some(fix.lat);
+            rt.ambient.lon = Some(fix.lon);
+            rt.ambient.speed_kph = speed_kph;
+            rt.ambient.heading_deg = fix.heading_deg.rem_euclid(360.0);
+            rt.ambient.hands_free_recommended = speed_kph > 15.0;
+            rt.ambient.updated_at = fix.ts_unix_ms / 1000;
+            if let Some(v) = fix.vehicle_hint {
+                rt.ambient.vehicle = v;
+            }
+            rt.latest_gps = Some(fix);
+        }
+    }
+
+    /// Explicitly override whether live precipitation exceeds the rain-flood threshold.
+    pub fn set_rain_hazard(&self, active: bool) {
+        if let Ok(mut rt) = self.runtime.write() {
+            rt.rain_hazard_manual_override = Some(active);
+            rt.rain_hazard_active = active;
+            rt.ambient.rain_hazard_active = active;
+        }
+    }
+
+    pub fn set_inferred_destination(&self, inferred: Option<InferredDestination>) {
+        if let Ok(mut rt) = self.runtime.write() {
+            if let Some(ref dest) = inferred {
+                rt.ambient.destination_label = Some(dest.label.clone());
+                rt.ambient.inferred_destination = true;
+            }
+            rt.inferred_destination = inferred;
+        }
+    }
+
+    pub fn inferred_destination(&self) -> Option<InferredDestination> {
+        self.runtime
+            .read()
+            .ok()
+            .and_then(|rt| rt.inferred_destination.clone())
+    }
+
+    pub fn active_guided_route(&self) -> Option<ActiveGuidedRoute> {
+        self.runtime
+            .read()
+            .ok()
+            .and_then(|rt| rt.active_guided_route.clone())
+    }
+
+    pub fn distance_since_refuel_km(&self) -> f64 {
+        self.runtime
+            .read()
+            .map(|rt| rt.distance_since_refuel_km)
+            .unwrap_or(0.0)
+    }
+
+    pub fn set_distance_since_refuel_km(&self, km: f64) {
+        if let Ok(mut rt) = self.runtime.write() {
+            rt.distance_since_refuel_km = km.max(0.0);
+        }
+    }
+
+    /// Project a GNSS + IMU dead-reckoned fix during a 3–45 s tunnel/flyover GPS dropout.
+    pub fn project_dead_reckoning(&self, now_unix_ms: i64) -> Option<TelemetryFix> {
+        let rt = self.runtime.read().ok()?;
+        let last_fix = rt.latest_gps.as_ref()?;
+        let poly = rt
+            .active_guided_route
+            .as_ref()
+            .map(|r| r.polyline.as_slice());
+        project_dead_reckoning_fix(last_fix, now_unix_ms, poly)
+    }
+
+    /// Returns a compact real-time ambient snapshot (seamlessly applying tunnel dead reckoning
+    /// during 3–45 s GPS dropouts while moving).
+    pub async fn ambient_snapshot(&self) -> AmbientContext {
+        self.ambient_snapshot_at(Utc::now().timestamp_millis()).await
+    }
+
+    /// Deterministic variant of `ambient_snapshot` evaluated at `now_unix_ms`.
+    pub async fn ambient_snapshot_at(&self, now_unix_ms: i64) -> AmbientContext {
+        let mut ctx = self
+            .runtime
+            .read()
+            .map(|rt| rt.ambient.clone())
+            .unwrap_or_default();
+
+        if let Some(dr) = self.project_dead_reckoning(now_unix_ms) {
+            ctx.lat = Some(dr.lat);
+            ctx.lon = Some(dr.lon);
+            ctx.heading_deg = dr.heading_deg;
+            ctx.updated_at = dr.ts_unix_ms / 1000;
+        }
+
+        if let (Some(lat), Some(lon)) = (ctx.lat, ctx.lon)
+            && let Ok((locality, landmark)) =
+                self.memory.nearest_locality_and_landmark(lat, lon).await
+        {
+            ctx.locality = locality;
+            ctx.nearest_landmark = landmark;
+        }
+        ctx
+    }
+
+    /// Reads or mutates Private Overlay notes, road avoid rules, or ETA geofences.
+    /// Enforces `allow_persistent_writes == false` -> `EngineError::Refused`.
+    pub async fn mutate_memory(
+        &self,
+        cmd: MemoryMutation,
+        allow_persistent_writes: bool,
+    ) -> Result<MemoryResult, EngineError> {
+        self.memory
+            .mutate_memory(cmd, allow_persistent_writes)
+            .await
+    }
+
+    /// Validate and ingest a mobile GPS/IMU fix (accuracy, out-of-order, and teleport jump filtering).
+    /// Returns `Ok(true)` if accepted or `Ok(false)` if discarded by quality filters.
+    pub async fn ingest_telemetry(&self, fix: TelemetryFix) -> Result<bool, EngineError> {
+        if !fix.lat.is_finite()
+            || !fix.lon.is_finite()
+            || !(-90.0..=90.0).contains(&fix.lat)
+            || !(-180.0..=180.0).contains(&fix.lon)
+            || !fix.speed_mps.is_finite()
+            || !fix.heading_deg.is_finite()
+        {
+            return Err(EngineError::BadArgs(
+                "telemetry fix has invalid lat/lon, speed, or heading".to_string(),
+            ));
+        }
+
+        if !fix.accuracy_m.is_finite()
+            || fix.accuracy_m < 0.0
+            || fix.accuracy_m > self.config.radar.max_gps_accuracy_m
+        {
+            return Ok(false);
+        }
+
+        let normalized_heading = fix.heading_deg.rem_euclid(360.0);
+
+        let accepted = if let Ok(mut rt) = self.runtime.write() {
+            if let Some(ref prev) = rt.latest_gps {
+                if fix.ts_unix_ms <= prev.ts_unix_ms {
+                    return Ok(false);
+                }
+                let dt_s = (fix.ts_unix_ms - prev.ts_unix_ms) as f64 / 1000.0;
+                let dist_m = haversine_m(prev.lat, prev.lon, fix.lat, fix.lon);
+                if dt_s > 0.0 && (dist_m / dt_s) > MAX_REALISTIC_ROAD_SPEED_MPS {
+                    return Ok(false);
+                }
+            }
+
+            let speed_kph = fix.speed_mps.max(0.0) * 3.6;
+            rt.ambient.lat = Some(fix.lat);
+            rt.ambient.lon = Some(fix.lon);
+            rt.ambient.speed_kph = speed_kph;
+            rt.ambient.heading_deg = normalized_heading;
+            rt.ambient.hands_free_recommended = speed_kph > 15.0;
+            rt.ambient.updated_at = fix.ts_unix_ms / 1000;
+            if let Some(v) = fix.vehicle_hint {
+                rt.ambient.vehicle = v;
+            }
+            if self.radar.is_none() {
+                if rt.active_guided_route.is_some() && fix.speed_mps >= 1.0 {
+                    rt.ambient.motion_state = MotionState::MovingGuided;
+                } else if fix.speed_mps > 2.0 {
+                    rt.ambient.motion_state = MotionState::MovingFreeRoam;
+                }
+            }
+
+            if rt.breadcrumbs.len() >= MAX_TELEMETRY_BREADCRUMBS {
+                rt.breadcrumbs.pop_front();
+            }
+            rt.breadcrumbs.push_back(fix.clone());
+            rt.latest_gps = Some(fix.clone());
+            true
+        } else {
+            false
+        };
+
+        if accepted && let Some(ref radar) = self.radar {
+            radar.send_fix(fix).await;
+        }
+
+        Ok(accepted)
+    }
+
+    pub fn breadcrumb_count(&self) -> usize {
+        self.runtime
+            .read()
+            .map(|rt| rt.breadcrumbs.len())
+            .unwrap_or(0)
+    }
+
+    /// Track a pending proactive alert so `resolve_alert` can act on user decisions.
+    pub async fn register_pending_alert(&self, alert: SpatialAlert) {
+        if let Ok(mut rt) = self.runtime.write() {
+            rt.pending_alerts
+                .insert(alert.alert_id.clone(), alert.clone());
+        }
+        self.sink.emit_alert(alert).await;
+    }
+
+    /// Apply a user decision (`approved` / `rejected` / `ignored` / `expired`) to a pending alert.
+    pub async fn resolve_alert(
+        &self,
+        res: AlertResolution,
+    ) -> Result<ResolutionOutcome, EngineError> {
+        let alert_id = res.alert_id.trim().to_string();
+        if alert_id.is_empty() {
+            return Err(EngineError::BadArgs("alert_id is required".to_string()));
+        }
+
+        let alert = self
+            .runtime
+            .write()
+            .ok()
+            .and_then(|mut rt| rt.pending_alerts.remove(&alert_id))
+            .ok_or_else(|| {
+                EngineError::NotFound(format!("unknown pending alert_id '{alert_id}'"))
+            })?;
+
+        let mut updated_route: Option<SpatialResult> = None;
+
+        let summary = match res.outcome {
+            ResolutionAction::Approved => {
+                if alert.event == AlertEventType::CorridorMatch
+                    && let (Some(poi_lat), Some(poi_lon)) = (
+                        alert.payload.get("lat").and_then(|v| v.as_f64()),
+                        alert.payload.get("lon").and_then(|v| v.as_f64()),
+                    )
+                {
+                    let poi_name = alert
+                        .payload
+                        .get("poi_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Stop")
+                        .to_string();
+                    let poi_id = alert
+                        .payload
+                        .get("poi_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let poi_cat = alert
+                        .payload
+                        .get("category")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("poi")
+                        .to_string();
+
+                    let (origin_opt, active_opt, inferred_opt, vehicle) = self
+                        .runtime
+                        .read()
+                        .map(|rt| {
+                            (
+                                rt.latest_gps.as_ref().map(|g| (g.lat, g.lon)),
+                                rt.active_guided_route.clone(),
+                                rt.inferred_destination.clone(),
+                                rt.ambient.vehicle,
+                            )
+                        })
+                        .unwrap_or((None, None, None, self.config.runtime.default_vehicle));
+
+                    if let Some(origin_pt) = origin_opt
+                        .or_else(|| active_opt.as_ref().and_then(|r| r.waypoints.first().copied()))
+                    {
+                        let (dest_label, dest_pt) = if let Some(ref r) = active_opt {
+                            (r.destination_label.clone(), r.destination)
+                        } else if let Some(ref inf) = inferred_opt {
+                            (inf.label.clone(), (inf.lat, inf.lon))
+                        } else {
+                            (poi_name.clone(), (poi_lat, poi_lon))
+                        };
+
+                        let mut waypoints = vec![origin_pt, (poi_lat, poi_lon)];
+                        if haversine_m(poi_lat, poi_lon, dest_pt.0, dest_pt.1) > 25.0 {
+                            waypoints.push(dest_pt);
+                        }
+
+                        let req_waypoints: Vec<RouteWaypoint> = waypoints
+                            .iter()
+                            .map(|&(la, lo)| RouteWaypoint::break_pt(la, lo))
+                            .collect();
+
+                        if let Ok(mut options) = self
+                            .valhalla
+                            .route(&RouteRequest {
+                                waypoints: req_waypoints,
+                                vehicle,
+                                alternates: 0,
+                                exclude_locations: Vec::new(),
+                                exclude_polygons: Vec::new(),
+                                after_sunset: false,
+                                route_prefs: Vec::new(),
+                            })
+                            .await
+                            && !options.is_empty()
+                        {
+                            let chosen = options.remove(0);
+                            let duration_min = (chosen.duration_s / 60.0 * 10.0).round() / 10.0;
+                            let distance_km = (chosen.distance_km * 10.0).round() / 10.0;
+                            let eta_dt = Local::now()
+                                + ChronoDuration::seconds(chosen.duration_s.round() as i64);
+
+                            let spliced_stop = SelectedStop {
+                                order: 1,
+                                osm_id: poi_id,
+                                name: poi_name.clone(),
+                                category: poi_cat,
+                                lat: poi_lat,
+                                lon: poi_lon,
+                                detour_min: alert
+                                    .payload
+                                    .get("detour_min")
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(0.0),
+                                open_now: alert
+                                    .payload
+                                    .get("open_now")
+                                    .and_then(|v| v.as_bool()),
+                                personal_note: String::new(),
+                            };
+
+                            if let Ok(mut rt) = self.runtime.write() {
+                                rt.active_guided_route = Some(ActiveGuidedRoute {
+                                    destination_label: dest_label.clone(),
+                                    destination: dest_pt,
+                                    waypoints,
+                                    polyline: chosen.points.clone(),
+                                    encoded_polyline6: chosen.encoded_polyline6.clone(),
+                                    maneuvers: chosen.rich_maneuvers.clone(),
+                                    stops: vec![spliced_stop.clone()],
+                                    vehicle,
+                                    duration_min,
+                                    distance_km,
+                                });
+                                rt.ambient.motion_state = MotionState::MovingGuided;
+                                rt.ambient.destination_label = Some(dest_label.clone());
+                                rt.ambient.inferred_destination = false;
+                                rt.ambient.eta_min = Some(duration_min);
+                                rt.ambient.next_turn = None;
+                                rt.ambient.next_stop = None;
+                            }
+
+                            let route_summary = format!(
+                                "Spliced {poi_name} into route to {dest_label}: {duration_min:.1} min ({distance_km:.1} km)."
+                            );
+                            updated_route = Some(SpatialResult {
+                                ok: true,
+                                action: IntentAction::Route,
+                                vehicle,
+                                feasible: true,
+                                summary: route_summary.clone(),
+                                total_duration_min: duration_min,
+                                total_distance_km: distance_km,
+                                eta_local: Some(eta_dt.format("%H:%M").to_string()),
+                                recommended_depart_local: None,
+                                hazards_avoided: Vec::new(),
+                                selected_stops: vec![spliced_stop],
+                                next_maneuvers: chosen.maneuvers.into_iter().take(5).collect(),
+                                maneuvers: chosen.rich_maneuvers,
+                                encoded_polyline6: chosen.encoded_polyline6,
+                                trips: Vec::new(),
+                                range_warning: None,
+                                ambient: None,
+                            });
+                            route_summary
+                        } else {
+                            format!("Approved alert '{}' (route splice unavailable)", alert.title)
+                        }
+                    } else {
+                        format!("Approved alert '{}'", alert.title)
+                    }
+                } else if alert.event == AlertEventType::GeofenceAction {
+                    execute_approved_geofence_webhook(&self.config.events.webhook_url, &alert).await
+                } else {
+                    format!("Approved alert '{}'", alert.title)
+                }
+            }
+            ResolutionAction::Rejected => {
+                if alert.event == AlertEventType::CorridorMatch
+                    && let Some(poi_id) = alert.payload.get("poi_id").and_then(|v| v.as_str())
+                    && let Ok(mut rt) = self.runtime.write()
+                {
+                    let ref_ts_s = rt
+                        .latest_gps
+                        .as_ref()
+                        .map(|g| g.ts_unix_ms / 1000)
+                        .unwrap_or_else(|| Utc::now().timestamp());
+                    rt.poi_cooldowns.insert(
+                        (alert.subject_id.clone(), poi_id.to_string()),
+                        ref_ts_s + REJECTED_POI_COOLDOWN_S,
+                    );
+                }
+                format!("Rejected alert '{}' (suppressed for 4 hours)", alert.title)
+            }
+            ResolutionAction::Ignored => format!("Ignored alert '{}'", alert.title),
+            ResolutionAction::Expired => format!("Expired alert '{}'", alert.title),
+        };
+
+        Ok(ResolutionOutcome {
+            ok: true,
+            alert_id,
+            outcome: res.outcome,
+            summary,
+            updated_route,
+        })
+    }
+
+    /// Registers, removes, or lists decoupled corridor watches.
+    pub async fn sync_watch(&self, cmd: WatchCommand) -> Result<WatchResult, EngineError> {
+        self.memory.sync_watch(cmd).await
+    }
+
+    /// Single-shot declarative spatial intent compiler.
+    pub async fn execute(&self, intent: SpatialIntent) -> Result<SpatialResult, EngineError> {
+        let vehicle = intent.vehicle.unwrap_or(self.config.runtime.default_vehicle);
+
+        match intent.action {
+            IntentAction::Snapshot => self.execute_snapshot(vehicle).await,
+            IntentAction::TripHistory => self.execute_trip_history(&intent, vehicle).await,
+            IntentAction::SearchNearby => self.execute_search_nearby(&intent, vehicle).await,
+            IntentAction::Isochrone => self.execute_isochrone(&intent, vehicle).await,
+            IntentAction::Route | IntentAction::Eta | IntentAction::SearchCorridor => {
+                self.execute_routing_intent(&intent, vehicle).await
+            }
+        }
+    }
+
+    async fn execute_snapshot(&self, vehicle: VehicleProfile) -> Result<SpatialResult, EngineError> {
+        let ambient = self.ambient_snapshot().await;
+        let loc_desc = ambient
+            .locality
+            .as_deref()
+            .or(ambient.current_road.as_deref())
+            .unwrap_or("unknown location");
+        let turn_suffix = if let Some(ref turn) = ambient.next_turn {
+            if let Some(ref adv) = turn.deceleration_advisory {
+                format!(
+                    "; next: {} in {:.0} m ({adv})",
+                    turn.instruction, turn.distance_m
+                )
+            } else {
+                format!("; next: {} in {:.0} m", turn.instruction, turn.distance_m)
+            }
+        } else {
+            String::new()
+        };
+        let stop_suffix = if let Some(ref stop) = ambient.next_stop {
+            format!(
+                "; stop {}/{}: {} in {:.0} m",
+                stop.order, stop.total_stops, stop.name, stop.distance_m
+            )
+        } else {
+            String::new()
+        };
+        let summary = format!(
+            "State {:?} near {loc_desc} at {:.1} km/h{}{turn_suffix}{stop_suffix}",
+            ambient.motion_state,
+            ambient.speed_kph,
+            if ambient.rain_hazard_active {
+                " (rain hazard active)"
+            } else {
+                ""
+            }
+        );
+        Ok(SpatialResult {
+            ok: true,
+            action: IntentAction::Snapshot,
+            vehicle,
+            feasible: true,
+            summary,
+            total_duration_min: ambient.eta_min.unwrap_or(0.0),
+            total_distance_km: 0.0,
+            eta_local: None,
+            recommended_depart_local: None,
+            hazards_avoided: Vec::new(),
+            selected_stops: Vec::new(),
+            next_maneuvers: Vec::new(),
+            maneuvers: Vec::new(),
+            encoded_polyline6: String::new(),
+            trips: Vec::new(),
+            range_warning: None,
+            ambient: Some(ambient),
+        })
+    }
+
+    async fn execute_trip_history(
+        &self,
+        intent: &SpatialIntent,
+        vehicle: VehicleProfile,
+    ) -> Result<SpatialResult, EngineError> {
+        let days = intent.history_days.unwrap_or(7).clamp(1, 365);
+        let since = Utc::now().timestamp() - days * 86_400;
+        let limit = intent.limit.unwrap_or(25).clamp(1, 100);
+        let trips = self.memory.query_trip_history(since, limit).await?;
+        let total_km: f64 = trips.iter().map(|t| t.distance_km).sum();
+        let total_min: f64 = trips.iter().map(|t| t.duration_s / 60.0).sum();
+        let summary = format!(
+            "{} trip(s) in the last {days} day(s) totaling {:.1} km ({:.0} min).",
+            trips.len(),
+            total_km,
+            total_min
+        );
+
+        Ok(SpatialResult {
+            ok: true,
+            action: IntentAction::TripHistory,
+            vehicle,
+            feasible: true,
+            summary,
+            total_duration_min: total_min,
+            total_distance_km: total_km,
+            eta_local: None,
+            recommended_depart_local: None,
+            hazards_avoided: Vec::new(),
+            selected_stops: Vec::new(),
+            next_maneuvers: Vec::new(),
+            maneuvers: Vec::new(),
+            encoded_polyline6: String::new(),
+            trips,
+            range_warning: None,
+            ambient: None,
+        })
+    }
+
+    pub(super) async fn load_overlay_map_for_pois(
+        &self,
+        pois: &[OsmPoi],
+    ) -> Result<HashMap<String, OverlayEntry>, EngineError> {
+        let ids: Vec<String> = pois.iter().map(|p| p.osm_id.clone()).collect();
+        let entries = self.memory.find_overlay_by_osm_ids(ids).await?;
+        let mut map = HashMap::new();
+        for e in entries {
+            if let Some(ref oid) = e.osm_id {
+                map.insert(oid.clone(), e);
+            }
+        }
+        Ok(map)
+    }
+
+    pub(super) async fn resolve_origin(
+        &self,
+        raw: Option<&str>,
+        allow_web_lookup: bool,
+    ) -> Result<ResolvedPlace, EngineError> {
+        let text = raw.map(str::trim).filter(|s| !s.is_empty());
+        if text.is_none() || text.is_some_and(|s| s.eq_ignore_ascii_case("live_gps")) {
+            let gps = self
+                .runtime
+                .read()
+                .ok()
+                .and_then(|rt| rt.latest_gps.clone())
+                .ok_or_else(|| {
+                    EngineError::BadArgs(
+                        "origin is 'live_gps' but no GPS fix has been received yet".to_string(),
+                    )
+                })?;
+            return Ok(ResolvedPlace {
+                label: "Live GPS".to_string(),
+                lat: gps.lat,
+                lon: gps.lon,
+                personal_note: String::new(),
+                from_private_overlay: false,
+            });
+        }
+        self.resolve_place_text(text.unwrap(), None, allow_web_lookup)
+            .await
+    }
+
+    pub(super) async fn resolve_destination(
+        &self,
+        raw: Option<&str>,
+        origin_bias: (f64, f64),
+        allow_web_lookup: bool,
+    ) -> Result<ResolvedPlace, EngineError> {
+        let text = raw.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(t) = text {
+            return self
+                .resolve_place_text(t, Some(origin_bias), allow_web_lookup)
+                .await;
+        }
+        let inferred = self
+            .runtime
+            .read()
+            .ok()
+            .and_then(|rt| rt.inferred_destination.clone())
+            .filter(|d| d.confidence >= self.config.radar.habit_confidence_threshold)
+            .ok_or_else(|| {
+                EngineError::BadArgs(
+                    "destination omitted and no high-confidence inferred destination exists"
+                        .to_string(),
+                )
+            })?;
+        Ok(ResolvedPlace {
+            label: inferred.label,
+            lat: inferred.lat,
+            lon: inferred.lon,
+            personal_note: String::new(),
+            from_private_overlay: false,
+        })
+    }
+
+    pub(super) async fn resolve_place_text(
+        &self,
+        text: &str,
+        bias: Option<(f64, f64)>,
+        allow_web_lookup: bool,
+    ) -> Result<ResolvedPlace, EngineError> {
+        if let Some((lat, lon)) = parse_lat_lon(text) {
+            return Ok(ResolvedPlace {
+                label: format!("{lat:.5},{lon:.5}"),
+                lat,
+                lon,
+                personal_note: String::new(),
+                from_private_overlay: false,
+            });
+        }
+
+        // Priority 1: Private Overlay ALWAYS overrides public OSM!
+        if let Some(overlay) = self.memory.find_overlay_by_label(text).await?
+            && let (Some(lat), Some(lon)) = (overlay.lat, overlay.lon)
+        {
+            return Ok(ResolvedPlace {
+                label: overlay.target_label,
+                lat,
+                lon,
+                personal_note: overlay.note,
+                from_private_overlay: true,
+            });
+        }
+
+        // Priority 2: Local SQLite FTS5 over osm_pois
+        let fts_hits = self.memory.search_pois_fts(text, None, bias, 5).await?;
+        if let Some(best) = fts_hits.into_iter().next() {
+            let note = self
+                .memory
+                .find_overlay_by_osm_ids(vec![best.osm_id.clone()])
+                .await?
+                .into_iter()
+                .next()
+                .map(|o| o.note)
+                .unwrap_or_default();
+            return Ok(ResolvedPlace {
+                label: best.name,
+                lat: best.lat,
+                lon: best.lon,
+                personal_note: note,
+                from_private_overlay: false,
+            });
+        }
+
+        // Priority 3: Local SQLite FTS5 over osm_roads (e.g., if user asks to route to a named road)
+        let norm_road = normalize::normalize_road_name(text);
+        if !norm_road.is_empty() {
+            let road_hits = self.memory.search_roads_fts(&norm_road, None, 5).await?;
+            if let Some(best_road) = road_hits.into_iter().next() {
+                return Ok(ResolvedPlace {
+                    label: best_road.name,
+                    lat: best_road.centroid_lat,
+                    lon: best_road.centroid_lon,
+                    personal_note: String::new(),
+                    from_private_overlay: false,
+                });
+            }
+        }
+
+        // Priority 4: Lazy Geocoder Fallback
+        if let Some(geocoded) = self
+            .geocoder
+            .resolve(&self.memory, text, bias, allow_web_lookup)
+            .await
+        {
+            return Ok(ResolvedPlace {
+                label: geocoded.display_name,
+                lat: geocoded.lat,
+                lon: geocoded.lon,
+                personal_note: String::new(),
+                from_private_overlay: false,
+            });
+        }
+
+        Err(EngineError::NotFound(format!(
+            "could not resolve place '{text}' in private_overlay, local osm_pois, osm_roads, or geocoder"
+        )))
+    }
+
+    pub(super) async fn compute_time_slot_adjustment(
+        &self,
+        intent: &SpatialIntent,
+    ) -> Result<(f64, Option<NaiveDateTime>, bool), EngineError> {
+        let (raw_time, is_arrive_by) = if let Some(ref ab) = intent.arrive_by {
+            (Some(ab.as_str()), true)
+        } else if let Some(ref da) = intent.depart_at {
+            (Some(da.as_str()), false)
+        } else {
+            (None, false)
+        };
+
+        let Some(raw) = raw_time else {
+            return Ok((1.0, None, false));
+        };
+
+        let target_dt = parse_local_time_or_datetime(raw).ok_or_else(|| {
+            EngineError::BadArgs(format!(
+                "invalid time '{raw}'; expected HH:MM or ISO-8601 YYYY-MM-DDTHH:MM"
+            ))
+        })?;
+
+        let day_of_week = target_dt.weekday().num_days_from_monday() as i64;
+        let slot_5min = ((target_dt.hour() * 60 + target_dt.minute()) / 5) as i64;
+        let multiplier = self
+            .memory
+            .get_slot_duration_multiplier(day_of_week, slot_5min)
+            .await?;
+
+        Ok((multiplier, Some(target_dt), is_arrive_by))
+    }
+}
+
+/// Spatially pre-filter candidate exclusion points/polygons to the origin–destination bounding box
+/// (+0.05 deg margin), prioritize severe/flood rules, and cap `exclude_locations` at 50 entries.
+pub fn filter_and_cap_exclusions(
+    entries: &[OverlayEntry],
+    origin: (f64, f64),
+    dest: (f64, f64),
+) -> FilteredExclusions {
+    let bbox = BoundingBox::from_points(&[origin, dest], EXCLUSION_BBOX_MARGIN_DEG)
+        .expect("two points always yield a bbox");
+
+    let mut point_candidates: Vec<(i32, f64, (f64, f64), String)> = Vec::new();
+    let mut polygons: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut hazards: Vec<String> = Vec::new();
+
+    for entry in entries {
+        match entry.rule_type.as_str() {
+            "avoid_polygon" => {
+                if let Some(ref raw) = entry.polygon_json
+                    && let Ok(ring) = serde_json::from_str::<Vec<[f64; 2]>>(raw)
+                    && ring.len() >= 3
+                    && ring.iter().any(|&[lon, lat]| bbox.contains(lat, lon))
+                {
+                    polygons.push(ring);
+                    hazards.push(format_hazard_label(entry));
+                }
+            }
+            "avoid_point" | "rough_surface" => {
+                if let (Some(lat), Some(lon)) = (entry.lat, entry.lon)
+                    && bbox.contains(lat, lon)
+                {
+                    let severity_rank = if entry.tags.iter().any(|t| {
+                        t.eq_ignore_ascii_case("waterlogged_rain")
+                            || t.eq_ignore_ascii_case("closure")
+                    }) {
+                        0
+                    } else if entry.rule_type == "avoid_point" {
+                        1
+                    } else {
+                        2
+                    };
+                    point_candidates.push((
+                        severity_rank,
+                        entry.weight_delta,
+                        (lat, lon),
+                        format_hazard_label(entry),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    point_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    let mut locations =
+        Vec::with_capacity(point_candidates.len().min(MAX_VALHALLA_EXCLUDE_LOCATIONS));
+    for (_, _, coord, label) in point_candidates
+        .into_iter()
+        .take(MAX_VALHALLA_EXCLUDE_LOCATIONS)
+    {
+        locations.push(coord);
+        hazards.push(label);
+    }
+
+    FilteredExclusions {
+        locations,
+        polygons,
+        hazards,
+    }
+}
+
+fn format_hazard_label(entry: &OverlayEntry) -> String {
+    if entry.tags.is_empty() {
+        entry.target_label.clone()
+    } else {
+        format!("{} ({})", entry.target_label, entry.tags.join(", "))
+    }
+}
+
+fn parse_lat_lon(s: &str) -> Option<(f64, f64)> {
+    let (a, b) = s.split_once(',')?;
+    let lat: f64 = a.trim().parse().ok()?;
+    let lon: f64 = b.trim().parse().ok()?;
+    if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+        Some((lat, lon))
+    } else {
+        None
+    }
+}
+
+pub(super) fn parse_local_time_or_datetime(raw: &str) -> Option<NaiveDateTime> {
+    let trimmed = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Local).naive_local());
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
+        return Some(dt);
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M") {
+        return Some(dt);
+    }
+    if let Ok(t) = NaiveTime::parse_from_str(trimmed, "%H:%M") {
+        let today = Local::now().date_naive();
+        return Some(today.and_time(t));
+    }
+    if let Ok(t) = NaiveTime::parse_from_str(trimmed, "%H:%M:%S") {
+        let today = Local::now().date_naive();
+        return Some(today.and_time(t));
+    }
+    None
+}
+
+pub(super) fn sample_route_points(points: &[(f64, f64)], max_samples: usize) -> Vec<(f64, f64)> {
+    if points.is_empty() || max_samples == 0 {
+        return Vec::new();
+    }
+    if points.len() <= max_samples {
+        return points.to_vec();
+    }
+    if max_samples == 1 {
+        return vec![points[points.len() / 2]];
+    }
+    let last_idx = points.len() - 1;
+    let mut out = Vec::with_capacity(max_samples);
+    for i in 0..max_samples {
+        let idx = (i * last_idx) / (max_samples - 1);
+        out.push(points[idx]);
+    }
+    out
+}

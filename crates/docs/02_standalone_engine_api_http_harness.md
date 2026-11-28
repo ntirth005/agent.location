@@ -39,13 +39,21 @@ All endpoints (except `GET /health`) **MUST** require `Authorization: Bearer <co
       "category": "pharmacy",
       "query": "Apollo",
       "order": "any",
-      "before_hhmm": "20:00"
+      "before_hhmm": "20:00",
+      "before_via": null,
+      "after_via": null,
+      "near": null
     },
     {
       "category": "supermarket",
       "order": "last"
     }
   ],
+  "via_roads": [],
+  "via_areas": [],
+  "avoid_places": [],
+  "route_prefs": [],
+  "target_distance_km": null,
   "category": null,
   "query": null,
   "radius_m": null,
@@ -64,12 +72,17 @@ All endpoints (except `GET /health`) **MUST** require `Authorization: Bearer <co
 * **`action` (required):** `"route" | "eta" | "search_corridor" | "search_nearby" | "snapshot" | "isochrone" | "trip_history"`
 * **`vehicle` (optional, default from config):** `"two_wheeler" | "car" | "walk" | "run"`
 * **`origin` (optional, default `"live_gps"`):** `"live_gps"`, `"last_parked"`, a Private Overlay alias (`"office"`), `"lat,lon"`, or place/POI name (resolved via FTS5 + optional cached geocoder).
-* **`destination` (optional):** Alias (`"home"`, `"last_parked"`), `"lat,lon"`, place/POI name, or omitted to use the Radar's active inferred destination.
+* **`destination` (optional):** Alias (`"home"`, `"last_parked"`), `"lat,lon"`, place/POI name, or omitted to use the Radar's active inferred destination (or `origin` when `route_prefs` includes `"round_trip"` / `"loop"`).
 * **`start_guidance` (optional, default `false`):** Only when `action == "route"` **and** `start_guidance == true` does `LocationEngine` update the Radar's active guided route. Casual ETA checks (`action == "eta"` or `start_guidance == false`) **never** hijack an active guided trip.
-* **`category` / `query` / `radius_m` / `limit` (optional, for `search_nearby`):** Radial H3 `grid_disk` discovery around `origin` (default `radius_m: 2000`, `limit: 5`) ranked by real Valhalla travel time, `open_now`, and Private Overlay preference.
+* **`via_roads` (optional):** Ordered array of named roads, highways/ring roads, chowks/junctions, or landmark-anchored road phrases (`"Ashok Nagar, Road Number 1"`, `"Argora Chowk"`, `"Ring Road"`, `"road beside Ashok Nagar Park"`) to traverse continuously as `through` shaping points without dwelling or splitting legs.
+* **`via_areas` (optional):** Ordered array of neighborhoods/localities/suburbs (`"Doranda"`, `"Hinoo"`) to pass through softly via wide-radius (`~350 m`) arterial shaping points without forcing dead-end residential detours.
+* **`avoid_places` (optional):** Ephemeral per-trip exclusions for named roads, flyovers, chowks, or areas (`"Kadru Road"`, `"Kanta Toli flyover"`) resolved into corridor-bounded exclusion polygons/points without mutating `private_overlay`.
+* **`route_prefs` (optional):** Normalized road-class, comfort, safety, and topology tokens (`"main_roads"`, `"wide_roads"`, `"no_alleys"`, `"no_highways"`, `"no_tolls"`, `"no_ferries"`, `"no_unpaved"`, `"no_flyovers"`, `"well_lit"`, `"night_safe"`, `"fewer_turns"`, `"shortest"`, `"scenic"`, `"round_trip"`, `"loop"`).
+* **`target_distance_km` (optional):** Target distance in kilometers for generated round-trip/loop routes (e.g., `5.0` for a 5 km morning run loop).
+* **`category` / `query` / `radius_m` / `limit` (optional, for `search_nearby`):** Radial H3 `grid_disk` / progressive bbox discovery around `origin` ranked by real Valhalla travel time, `open_now`, and Private Overlay preference.
 * **`depart_at` / `arrive_by` (optional, `"HH:MM"` local or ISO-8601):** Adjusts ETA using Tier 2 `edge_speed_history` multipliers for that weekday/5-min slot; when `arrive_by` is set, returns `recommended_depart_local`.
 * **`history_days` (optional, for `trip_history`, default `7`):** Queries compact `trip_log` history (distance totals + recent trips).
-* **`stops` (optional):** Array of `{ category, query?, order?: "any"|"first"|"last", before_hhmm? }`.
+* **`stops` (optional):** Array of `{ category, query?, order?: "any"|"first"|"last", before_hhmm?, before_via?, after_via?, near? }`. Relative `before_via` / `after_via` constraints bind stops to prefix/suffix segments around named `via_roads` / `via_areas` anchors inside the Held-Karp partial-order VRP solver.
 
 **Compact `SpatialResult` Response (Never dump raw multi-megabyte GeoJSON):**
 ```json

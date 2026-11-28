@@ -755,6 +755,7 @@ async fn test_board_sock_typed_hygiene_and_no_free_strings() {
             deceleration_advisory: Some("Slow down for left turn".to_string()),
             then_direction: None,
         }),
+        next_stop: None,
         updated_at: 1_795_678_950,
     };
 

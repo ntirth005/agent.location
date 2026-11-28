@@ -108,6 +108,18 @@ const LOCATION_TOOLS: FunctionDeclaration[] = [
               },
               order: { type: Type.STRING, enum: ['any', 'first', 'last'] },
               before_hhmm: { type: Type.STRING },
+              before_via: {
+                type: Type.STRING,
+                description: 'Optional road/junction/area name that this stop must happen BEFORE reaching (e.g. "Argora Chowk").',
+              },
+              after_via: {
+                type: Type.STRING,
+                description: 'Optional road/junction/area name that this stop must happen AFTER passing (e.g. "Harmu").',
+              },
+              near: {
+                type: Type.STRING,
+                description: 'Optional landmark/locality anchor to bias stop selection near (e.g. "Firayalal", "Ashok Nagar").',
+              },
             },
             required: ['category'],
           },
@@ -116,7 +128,42 @@ const LOCATION_TOOLS: FunctionDeclaration[] = [
           type: Type.ARRAY,
           items: { type: Type.STRING },
           description:
-            'Roads, streets, lanes, highways, or paths to drive THROUGH continuously (e.g. ["Ashok Nagar, Road Number 1"], ["Ring Road"]). Always use via_roads (never stops) when the user asks to go via a road or street.',
+            'Specific roads, streets, lanes, highways, junctions/chowks, or landmark-anchored roads to drive THROUGH continuously (e.g. ["Ashok Nagar, Road Number 1"], ["Argora Chowk", "Ranchi Ring Road"], ["road beside Ashok Nagar Park"]). Always use via_roads (never stops) for roads/junctions.',
+        },
+        via_areas: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description:
+            'Broad neighborhoods, localities, or zones to pass through (e.g. ["Doranda"], ["Kanke"]). Use via_areas instead of via_roads when the user names an area/locality rather than a specific street.',
+        },
+        avoid_places: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description:
+            'Ephemeral one-trip roads, junctions, or areas to AVOID on this route only (e.g. ["Kadru Road"], ["Kantatoli Chowk"]). Never mutates personal memory unless the user explicitly says "always avoid".',
+        },
+        route_prefs: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.STRING,
+            enum: [
+              'main_roads',
+              'no_flyovers',
+              'fewer_turns',
+              'shortest',
+              'avoid_highways',
+              'avoid_tolls',
+              'scenic',
+              'lit_only',
+            ],
+          },
+          description:
+            'Route style preferences: main_roads (stay on wide arterials / skip narrow lanes), no_flyovers (stay on ground roads), fewer_turns (simplest route), shortest, avoid_highways, avoid_tolls, scenic, lit_only.',
+        },
+        target_distance_km: {
+          type: Type.NUMBER,
+          description:
+            'Target round-trip loop distance in km (e.g. 5.0 for "5 km morning run loop" when origin == destination or destination is "round trip").',
         },
         category: {
           type: Type.STRING,
@@ -256,12 +303,18 @@ export class GeminiConversationAgent {
       'Never invent distances, ETAs, coordinates, or turn directions — ALWAYS call the provided location_* tools to compute routes, nearby POIs, personal memory, watches, isochrones, or live snapshots.',
       `Live ambient context from locationd: pin=(${host.currentPin.lat.toFixed(5)}, ${host.currentPin.lon.toFixed(5)}), locality=${String(snapshot.locality ?? host.currentPin.label)}, motion=${String(snapshot.motion_state ?? 'STATIONARY')}, speed_kph=${String(snapshot.speed_kph ?? 0)}, rain_hazard=${String(snapshot.rain_hazard_active ?? false)}, hands_free=${String(snapshot.hands_free_recommended ?? false)}.`,
       'When the user asks to go somewhere or navigate, call location_execute with start_guidance=true unless they only asked for a quick ETA check.',
-      'CRITICAL DISTINCTION — Paths vs Landmarks: When the user asks to go via a road, street, lane, highway, or path (e.g. "via Ashok Nagar, Road Number 1", "via Kadru Road"), ALWAYS pass it in via_roads (NOT stops) so the engine resolves the road geometry and routes continuously THROUGH that exact road. Use stops ONLY for discrete places/shops/landmarks where the user actually stops (e.g. flowers, medicines, ATM).',
+      'CRITICAL DISTINCTION — Paths vs Areas vs Landmarks vs Avoids:',
+      '- Use via_roads (NEVER stops) for specific roads, streets, lanes, highways, chowks/junctions, or landmark-anchored roads (e.g. ["Ashok Nagar, Road Number 1"], ["Argora Chowk", "Ranchi Ring Road"], ["road beside Ashok Nagar Park"]).',
+      '- Use via_areas for broad neighborhoods/localities to pass through (e.g. ["Doranda"], ["Kanke"]).',
+      '- Use avoid_places for one-shot per-trip avoidances ("avoid Kadru Road", "skip Kantatoli Chowk"). ONLY call location_memory(op="add_avoid_rule") when the user explicitly asks to ALWAYS/permanently avoid a place.',
+      '- Use route_prefs for qualitative style requests ("stick to main roads" -> ["main_roads"], "no flyovers" -> ["no_flyovers"], "simplest / fewest turns" -> ["fewer_turns"], "avoid highways" -> ["avoid_highways"], "scenic" -> ["scenic"], "well-lit" -> ["lit_only"]).',
+      '- For round-trip running/riding loops (e.g. "5 km loop and back here", "20 minute ride loop"), set action="route", destination="round trip", and pass target_distance_km (or time_budget_min).',
+      '- Use stops ONLY for discrete places/shops/landmarks where the user stops (e.g. flowers, medicines, ATM, fuel). Use stops[].before_via, stops[].after_via, or stops[].near when the user specifies ordering or proximity relative to a junction/area.',
       'When routing with intermediate errand stops (e.g. flowers, medicines, groceries), pass BOTH category AND query in each stop entry. If specific shop names were already found earlier in the conversation (e.g. "Flower Shop", "Appolo pharmcy"), pass those exact names in stops[].query so locationd routes directly through them.',
       'When the user says they have extra time or want to include further stops (e.g. "I have time", "get through those also", "detour is fine"), pass a generous max_detour_min such as 30 (or 45 if shops are farther away) instead of leaving the 10-minute default.',
       'When the user asks to find specific places, dishes, shops, or restaurants (e.g. "biryani houses", "petrol pump", "hospital"), call location_execute ONCE with action="search_nearby", query="<the specific thing>", radius_m=60000 (omit category when using a dish/brand/name query so matches are not filtered out; locationd automatically expands beyond 60 km up to 250 km if nothing is closer).',
-      'Make at most 1-2 tool calls per turn. Report exact place names, distances in km, and estimated travel time from the tool result clearly.',
-      'When the user asks to remember a place or add an avoid rule, call location_memory (passing the current pin lat/lon if they say "here" or "my current spot"). If locationd returns error_code="forbidden", explain clearly that persistent writes require preapproved owner authorization.',
+      'Make at most 1-2 tool calls per turn. Report exact place names, distances in km, estimated travel time, and any engine notes/warnings from the tool result clearly.',
+      'When the user asks to permanently remember a place or ALWAYS avoid a road/area, call location_memory (passing the current pin lat/lon if they say "here" or "my current spot"). If locationd returns error_code="forbidden", explain clearly that persistent writes require preapproved owner authorization.',
       'Keep final replies crisp, practical, and grounded strictly in the tool outputs.',
     ].join('\n');
 

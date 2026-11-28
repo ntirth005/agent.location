@@ -65,7 +65,7 @@ pub enum StopOrder {
     Last,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StopConstraint {
     pub category: String,
     #[serde(default)]
@@ -74,6 +74,122 @@ pub struct StopConstraint {
     pub order: StopOrder,
     #[serde(default)]
     pub before_hhmm: Option<String>,
+    #[serde(default)]
+    pub before_via: Option<String>,
+    #[serde(default)]
+    pub after_via: Option<String>,
+    #[serde(default)]
+    pub near: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutePreference {
+    MainRoads,
+    NoAlleys,
+    NoHighways,
+    NoTolls,
+    NoFerries,
+    NoUnpaved,
+    NoFlyovers,
+    WellLit,
+    FewerTurns,
+    Shortest,
+    Scenic,
+    RoundTrip,
+}
+
+impl RoutePreference {
+    pub fn parse_token(raw: &str) -> Option<Self> {
+        let norm = raw
+            .trim()
+            .to_lowercase()
+            .replace(['-', ' '], "_");
+        match norm.as_str() {
+            "main_roads" | "wide_roads" | "wide_main_roads" | "arterial" | "arterials" => {
+                Some(Self::MainRoads)
+            }
+            "no_alleys" | "avoid_alleys" | "no_narrow_roads" | "no_galis" | "no_shortcuts" => {
+                Some(Self::NoAlleys)
+            }
+            "no_highways" | "avoid_highways" | "no_freeways" => Some(Self::NoHighways),
+            "no_tolls" | "avoid_tolls" => Some(Self::NoTolls),
+            "no_ferries" | "avoid_ferries" => Some(Self::NoFerries),
+            "no_unpaved" | "avoid_unpaved" | "paved_only" => Some(Self::NoUnpaved),
+            "no_flyovers" | "avoid_flyovers" | "no_bridges" | "avoid_bridges" => {
+                Some(Self::NoFlyovers)
+            }
+            "well_lit" | "night_safe" | "lit_roads" | "safe_night" => Some(Self::WellLit),
+            "fewer_turns" | "fewest_turns" | "simple" | "simple_route" | "minimal_turns" => {
+                Some(Self::FewerTurns)
+            }
+            "shortest" | "short" => Some(Self::Shortest),
+            "scenic" | "quiet" | "park_route" => Some(Self::Scenic),
+            "round_trip" | "roundtrip" | "loop" | "return_to_origin" => Some(Self::RoundTrip),
+            _ => None,
+        }
+    }
+
+    pub fn parse_list(raw: &[String]) -> Vec<Self> {
+        let mut out = Vec::new();
+        for item in raw {
+            if let Some(pref) = Self::parse_token(item)
+                && !out.contains(&pref)
+            {
+                out.push(pref);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WaypointKind {
+    #[default]
+    Break,
+    Through,
+    Via,
+}
+
+impl WaypointKind {
+    pub fn as_valhalla_str(&self) -> &'static str {
+        match self {
+            WaypointKind::Break => "break",
+            WaypointKind::Through => "through",
+            WaypointKind::Via => "via",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RouteWaypoint {
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default)]
+    pub kind: WaypointKind,
+    #[serde(default)]
+    pub radius_m: Option<u32>,
+}
+
+impl RouteWaypoint {
+    pub fn break_pt(lat: f64, lon: f64) -> Self {
+        Self {
+            lat,
+            lon,
+            kind: WaypointKind::Break,
+            radius_m: None,
+        }
+    }
+
+    pub fn through(lat: f64, lon: f64, radius_m: Option<u32>) -> Self {
+        Self {
+            lat,
+            lon,
+            kind: WaypointKind::Through,
+            radius_m,
+        }
+    }
 }
 
 /// Flat single-shot declarative spatial query contract (depth <= 3, schema <= 4 KiB).
@@ -92,6 +208,14 @@ pub struct SpatialIntent {
     pub stops: Vec<StopConstraint>,
     #[serde(default)]
     pub via_roads: Vec<String>,
+    #[serde(default)]
+    pub via_areas: Vec<String>,
+    #[serde(default)]
+    pub avoid_places: Vec<String>,
+    #[serde(default)]
+    pub route_prefs: Vec<String>,
+    #[serde(default)]
+    pub target_distance_km: Option<f64>,
     #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
@@ -335,6 +459,20 @@ pub struct UpcomingTurn {
     pub then_direction: Option<TurnDirection>,
 }
 
+/// Real-time upcoming scheduled stop state (e.g. Pharmacy, Flower Shop) along an active guided route.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpcomingStop {
+    pub order: usize,
+    pub name: String,
+    pub category: String,
+    pub distance_m: f64,
+    pub eta_s: f64,
+    pub lat: f64,
+    pub lon: f64,
+    pub stage: CueStage,
+    pub total_stops: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpatialResult {
     pub ok: bool,
@@ -533,6 +671,8 @@ pub struct AmbientContext {
     pub hands_free_recommended: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_turn: Option<UpcomingTurn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_stop: Option<UpcomingStop>,
     pub updated_at: i64,
 }
 
@@ -554,6 +694,7 @@ impl Default for AmbientContext {
             rain_hazard_active: false,
             hands_free_recommended: false,
             next_turn: None,
+            next_stop: None,
             updated_at: 0,
         }
     }
@@ -643,6 +784,30 @@ pub struct OsmPoi {
     pub lon: f64,
     pub h3_res9: i64,
     pub h3_res10: i64,
+}
+
+/// Named or ref-tagged linear OSM highway segment stored in `osm_roads`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OsmRoad {
+    pub way_id: String,
+    pub name: String,
+    pub name_norm: String,
+    pub ref_code: Option<String>,
+    pub highway_class: String,
+    pub locality: Option<String>,
+    pub oneway: i8,
+    pub bridge: bool,
+    pub surface: Option<String>,
+    pub lit: Option<bool>,
+    pub min_lat: f64,
+    pub max_lat: f64,
+    pub min_lon: f64,
+    pub max_lon: f64,
+    pub centroid_lat: f64,
+    pub centroid_lon: f64,
+    pub length_m: f64,
+    pub polyline6: String,
+    pub h3_res9_mid: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

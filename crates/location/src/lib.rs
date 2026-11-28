@@ -43,7 +43,9 @@ pub use saiy_sink::{
 pub use sinks::{
     AlertStatus, BufferedAlert, CompositeSink, EventBufferSink, LogWebhookSink, OutboundEnvelope,
 };
+pub use types::{OsmRoad, RoutePreference, RouteWaypoint, WaypointKind};
 pub use valhalla::{ValhallaClient, decode_polyline6, encode_polyline6, sample_polyline_h3_res9};
 pub use vrp::{
     DEFAULT_STOP_SERVICE_MIN, VrpSolution, VrpStop, geojson_isochrone_to_h3_res9, solve_vrp,
+    solve_vrp_with_prereqs,
 };

@@ -153,6 +153,10 @@ fn base_intent(action: IntentAction) -> SpatialIntent {
         start_guidance: false,
         stops: vec![],
         via_roads: vec![],
+        via_areas: vec![],
+        avoid_places: vec![],
+        route_prefs: vec![],
+        target_distance_km: None,
         category: None,
         query: None,
         radius_m: None,
@@ -277,21 +281,19 @@ async fn test_vrp_precedence_and_deadline() {
     intent.stops = vec![
         StopConstraint {
             category: "supermarket".to_string(),
-            query: None,
             order: StopOrder::Last,
-            before_hhmm: None,
+            ..Default::default()
         },
         StopConstraint {
             category: "pharmacy".to_string(),
-            query: None,
             order: StopOrder::Any,
             before_hhmm: Some("17:30".to_string()),
+            ..Default::default()
         },
         StopConstraint {
             category: "fuel".to_string(),
-            query: None,
             order: StopOrder::First,
-            before_hhmm: None,
+            ..Default::default()
         },
     ];
 

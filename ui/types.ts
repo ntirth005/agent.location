@@ -30,6 +30,18 @@ export interface UpcomingTurn {
   then_direction?: string;
 }
 
+export interface UpcomingStop {
+  order: number;
+  name: string;
+  category: string;
+  distance_m: number;
+  eta_s: number;
+  lat: number;
+  lon: number;
+  stage: 'prepare' | 'slow_down' | 'turn_now' | 'arrived';
+  total_stops: number;
+}
+
 export interface AmbientContext {
   motion_state: 'STATIONARY' | 'MOVING_GUIDED' | 'MOVING_FREE_ROAM';
   vehicle: 'two_wheeler' | 'car' | 'walk' | 'run';
@@ -46,6 +58,7 @@ export interface AmbientContext {
   rain_hazard_active: boolean;
   hands_free_recommended: boolean;
   next_turn?: UpcomingTurn;
+  next_stop?: UpcomingStop;
   updated_at: number;
 }
 

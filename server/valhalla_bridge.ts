@@ -11,6 +11,7 @@ interface ValhallaLocation {
   lat: number;
   lon: number;
   type?: 'break' | 'through' | 'via' | 'break_through';
+  radius?: number;
 }
 
 interface ValhallaRouteRequest {
@@ -18,6 +19,39 @@ interface ValhallaRouteRequest {
   costing?: string;
   alternates?: number;
   exclude_locations?: ValhallaLocation[];
+  exclude_polygons?: number[][][];
+  costing_options?: Record<string, Record<string, unknown>>;
+}
+
+function pointInLonLatRing(pt: LatLon, ring: number[][]): boolean {
+  if (ring.length < 3) return false;
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0];
+    const yi = ring[i][1];
+    const xj = ring[j][0];
+    const yj = ring[j][1];
+    const intersect =
+      yi > pt.lat !== yj > pt.lat &&
+      pt.lon < ((xj - xi) * (pt.lat - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function ringCentroid(ring: number[][]): LatLon | null {
+  if (ring.length === 0) return null;
+  let sumLat = 0;
+  let sumLon = 0;
+  let n = 0;
+  for (const c of ring) {
+    if (c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])) {
+      sumLon += c[0];
+      sumLat += c[1];
+      n++;
+    }
+  }
+  return n > 0 ? { lat: sumLat / n, lon: sumLon / n } : null;
 }
 
 function osrmModifierToValhallaType(type?: string, modifier?: string): number {
@@ -177,14 +211,26 @@ function buildFallbackTrip(
   };
 }
 
-async function fetchOsrmRouteAsValhalla(
+interface OsrmRouteRaw {
+  geometry: string;
+  distance: number;
+  duration: number;
+  legs: Array<{
+    steps: Array<{
+      name?: string;
+      distance: number;
+      duration: number;
+      maneuver?: { type?: string; modifier?: string; location?: [number, number] };
+    }>;
+  }>;
+}
+
+async function queryOsrmRaw(
   locations: ValhallaLocation[],
-  costing: string,
-  excludeLocations: ValhallaLocation[],
-  alternates: number,
-): Promise<Record<string, unknown> | null> {
-  if (locations.length < 2) return null;
-  const profile = costing === 'pedestrian' ? 'foot' : 'driving';
+  profile: string,
+  wantAlternatives: boolean,
+): Promise<OsrmRouteRaw[]> {
+  if (locations.length < 2) return [];
   const coords = locations.map((l) => `${l.lon.toFixed(6)},${l.lat.toFixed(6)}`).join(';');
   const hasThrough = locations.some((l) => l.type === 'through' || l.type === 'via');
   let waypointsParam = '';
@@ -199,7 +245,7 @@ async function fetchOsrmRouteAsValhalla(
     }
     waypointsParam = `&waypoints=${breakIndices.join(';')}`;
   }
-  const url = `https://router.project-osrm.org/route/v1/${profile}/${coords}?overview=full&geometries=polyline6&steps=true&alternatives=${alternates > 0 && !hasThrough ? 'true' : 'false'}${waypointsParam}`;
+  const url = `https://router.project-osrm.org/route/v1/${profile}/${coords}?overview=full&geometries=polyline6&steps=true&alternatives=${wantAlternatives && !hasThrough ? 'true' : 'false'}${waypointsParam}`;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3500);
@@ -208,109 +254,175 @@ async function fetchOsrmRouteAsValhalla(
       signal: controller.signal,
       headers: { 'User-Agent': 'saiy-location-workbench/0.1' },
     });
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      code?: string;
-      routes?: Array<{
-        geometry: string;
-        distance: number;
-        duration: number;
-        legs: Array<{
-          steps: Array<{
-            name?: string;
-            distance: number;
-            duration: number;
-            maneuver?: { type?: string; modifier?: string; location?: [number, number] };
-          }>;
-        }>;
-      }>;
-    };
-    if (data.code !== 'Ok' || !data.routes || data.routes.length === 0) return null;
-
-    // Pick route that stays farthest from exclude_locations when exclusions exist.
-    const scoreExclusionPenalty = (shape: LatLon[]): number => {
-      if (excludeLocations.length === 0) return 0;
-      let penalty = 0;
-      for (const ex of excludeLocations) {
-        let minD = Infinity;
-        for (const pt of shape) {
-          const d = haversineMeters(pt, ex);
-          if (d < minD) minD = d;
-        }
-        if (minD < 300) penalty += 300 - minD;
-      }
-      return penalty;
-    };
-
-    const convertRoute = (route: (typeof data.routes)[number]) => {
-      const shapePts = decodePolyline6(route.geometry);
-      const maneuvers: Record<string, unknown>[] = [];
-      let cursor = 0;
-
-      const allSteps = route.legs.flatMap((leg) => leg.steps ?? []);
-      for (let i = 0; i < allSteps.length; i++) {
-        const step = allSteps[i];
-        const mLoc = step.maneuver?.location;
-        const beginIdx =
-          mLoc && shapePts.length > 0
-            ? nearestShapeIndex(shapePts, { lat: mLoc[1], lon: mLoc[0] }, cursor)
-            : cursor;
-        cursor = beginIdx;
-        const nextStep = allSteps[i + 1];
-        const nextLoc = nextStep?.maneuver?.location;
-        const endIdx =
-          nextLoc && shapePts.length > 0
-            ? Math.max(beginIdx, nearestShapeIndex(shapePts, { lat: nextLoc[1], lon: nextLoc[0] }, beginIdx))
-            : Math.max(beginIdx, shapePts.length - 1);
-
-        const vType = osrmModifierToValhallaType(step.maneuver?.type, step.maneuver?.modifier);
-        const instruction = buildInstruction(
-          step.maneuver?.type,
-          step.maneuver?.modifier,
-          step.name,
-        );
-        const streetNames = step.name && step.name.trim().length > 0 ? [step.name.trim()] : [];
-        // Two-wheelers filter traffic slightly faster than cars in urban Mumbai.
-        const durationFactor = costing === 'motorcycle' ? 0.85 : 1.0;
-
-        maneuvers.push({
-          type: vType,
-          instruction,
-          street_names: streetNames,
-          length: Number((step.distance / 1000).toFixed(3)),
-          time: Number((step.duration * durationFactor).toFixed(1)),
-          begin_shape_index: beginIdx,
-          end_shape_index: endIdx,
-        });
-      }
-
-      const durationFactor = costing === 'motorcycle' ? 0.85 : 1.0;
-      return {
-        penalty: scoreExclusionPenalty(shapePts),
-        trip: {
-          summary: {
-            time: Number((route.duration * durationFactor).toFixed(1)),
-            length: Number((route.distance / 1000).toFixed(3)),
-          },
-          legs: [
-            {
-              shape: route.geometry,
-              maneuvers,
-            },
-          ],
-        },
-      };
-    };
-
-    const converted = data.routes.map(convertRoute).sort((a, b) => a.penalty - b.penalty);
-    const primary = converted[0].trip;
-    const altTrips = converted.slice(1).map((c) => ({ trip: c.trip }));
-    return altTrips.length > 0 ? { trip: primary, alternates: altTrips } : { trip: primary };
+    if (!res.ok) return [];
+    const data = (await res.json()) as { code?: string; routes?: OsrmRouteRaw[] };
+    if (data.code !== 'Ok' || !Array.isArray(data.routes)) return [];
+    return data.routes;
   } catch {
-    return null;
+    return [];
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchOsrmRouteAsValhalla(
+  locations: ValhallaLocation[],
+  costing: string,
+  excludeLocations: ValhallaLocation[],
+  excludePolygons: number[][][],
+  alternates: number,
+  costingOptions?: Record<string, Record<string, unknown>>,
+): Promise<Record<string, unknown> | null> {
+  if (locations.length < 2) return null;
+  const profile = costing === 'pedestrian' ? 'foot' : 'driving';
+  const opts = costingOptions?.[costing] ?? {};
+  const preferFewerTurns = typeof opts.maneuver_penalty === 'number' && opts.maneuver_penalty >= 15;
+  const preferShortest = opts.shortest === true;
+  const hasExclusions = excludeLocations.length > 0 || excludePolygons.length > 0;
+  const wantAlternatives =
+    alternates > 0 || hasExclusions || preferFewerTurns || preferShortest;
+
+  const baseRoutes = await queryOsrmRaw(locations, profile, wantAlternatives);
+  if (baseRoutes.length === 0) return null;
+
+  // Score exclusion penalty across both `exclude_locations` and `exclude_polygons`.
+  const scoreExclusionPenalty = (shape: LatLon[]): number => {
+    if (!hasExclusions) return 0;
+    let penalty = 0;
+    for (const ex of excludeLocations) {
+      let minD = Infinity;
+      for (const pt of shape) {
+        const d = haversineMeters(pt, ex);
+        if (d < minD) minD = d;
+      }
+      if (minD < 120) penalty += (120 - minD) * 2;
+    }
+    for (const ring of excludePolygons) {
+      let hits = 0;
+      for (const pt of shape) {
+        if (pointInLonLatRing(pt, ring)) hits++;
+      }
+      if (hits > 0) penalty += 300 + hits * 40;
+    }
+    return penalty;
+  };
+
+  const convertRoute = (route: OsrmRouteRaw) => {
+    const shapePts = decodePolyline6(route.geometry);
+    const maneuvers: Record<string, unknown>[] = [];
+    let cursor = 0;
+
+    const allSteps = route.legs.flatMap((leg) => leg.steps ?? []);
+    for (let i = 0; i < allSteps.length; i++) {
+      const step = allSteps[i];
+      const mLoc = step.maneuver?.location;
+      const beginIdx =
+        mLoc && shapePts.length > 0
+          ? nearestShapeIndex(shapePts, { lat: mLoc[1], lon: mLoc[0] }, cursor)
+          : cursor;
+      cursor = beginIdx;
+      const nextStep = allSteps[i + 1];
+      const nextLoc = nextStep?.maneuver?.location;
+      const endIdx =
+        nextLoc && shapePts.length > 0
+          ? Math.max(beginIdx, nearestShapeIndex(shapePts, { lat: nextLoc[1], lon: nextLoc[0] }, beginIdx))
+          : Math.max(beginIdx, shapePts.length - 1);
+
+      const vType = osrmModifierToValhallaType(step.maneuver?.type, step.maneuver?.modifier);
+      const instruction = buildInstruction(
+        step.maneuver?.type,
+        step.maneuver?.modifier,
+        step.name,
+      );
+      const streetNames = step.name && step.name.trim().length > 0 ? [step.name.trim()] : [];
+      const durationFactor = costing === 'motorcycle' ? 0.85 : 1.0;
+
+      maneuvers.push({
+        type: vType,
+        instruction,
+        street_names: streetNames,
+        length: Number((step.distance / 1000).toFixed(3)),
+        time: Number((step.duration * durationFactor).toFixed(1)),
+        begin_shape_index: beginIdx,
+        end_shape_index: endIdx,
+      });
+    }
+
+    const durationFactor = costing === 'motorcycle' ? 0.85 : 1.0;
+    return {
+      penalty: scoreExclusionPenalty(shapePts),
+      maneuverCount: maneuvers.length,
+      distanceM: route.distance,
+      durationS: route.duration * durationFactor,
+      trip: {
+        summary: {
+          time: Number((route.duration * durationFactor).toFixed(1)),
+          length: Number((route.distance / 1000).toFixed(3)),
+        },
+        legs: [
+          {
+            shape: route.geometry,
+            maneuvers,
+          },
+        ],
+      },
+    };
+  };
+
+  let converted = baseRoutes.map(convertRoute);
+
+  // If every base route violates an avoid polygon/location on a simple A->B trip,
+  // probe perpendicular bypass waypoints (~800m left/right of the avoided target) via OSRM!
+  if (hasExclusions && converted.every((c) => c.penalty > 0) && locations.length === 2) {
+    const start = locations[0];
+    const end = locations[1];
+    const avoidCenter =
+      (excludePolygons.length > 0 ? ringCentroid(excludePolygons[0]) : null) ??
+      excludeLocations[0];
+    if (avoidCenter) {
+      const cosLat = Math.max(0.25, Math.cos((avoidCenter.lat * Math.PI) / 180));
+      const dx = (end.lon - start.lon) * cosLat;
+      const dy = end.lat - start.lat;
+      const mag = Math.hypot(dx, dy);
+      if (mag > 1e-6) {
+        const perpLat = dx / mag;
+        const perpLon = -dy / mag / cosLat;
+        const offsetDeg = 0.0075; // ~830 m lateral bypass
+        const leftWp: ValhallaLocation = {
+          lat: avoidCenter.lat + perpLat * offsetDeg,
+          lon: avoidCenter.lon + perpLon * offsetDeg,
+          type: 'via',
+        };
+        const rightWp: ValhallaLocation = {
+          lat: avoidCenter.lat - perpLat * offsetDeg,
+          lon: avoidCenter.lon - perpLon * offsetDeg,
+          type: 'via',
+        };
+        const [leftRoutes, rightRoutes] = await Promise.all([
+          queryOsrmRaw([start, leftWp, end], profile, false),
+          queryOsrmRaw([start, rightWp, end], profile, false),
+        ]);
+        for (const r of [...leftRoutes, ...rightRoutes]) {
+          converted.push(convertRoute(r));
+        }
+      }
+    }
+  }
+
+  converted.sort((a, b) => {
+    if (a.penalty !== b.penalty) return a.penalty - b.penalty;
+    if (preferFewerTurns && a.maneuverCount !== b.maneuverCount) {
+      return a.maneuverCount - b.maneuverCount;
+    }
+    if (preferShortest && Math.abs(a.distanceM - b.distanceM) > 10) {
+      return a.distanceM - b.distanceM;
+    }
+    return a.durationS - b.durationS;
+  });
+
+  const primary = converted[0].trip;
+  const altTrips = converted.slice(1, 4).map((c) => ({ trip: c.trip }));
+  return altTrips.length > 0 ? { trip: primary, alternates: altTrips } : { trip: primary };
 }
 
 function buildIsochroneGeoJson(center: ValhallaLocation, minutes: number, costing: string) {
@@ -377,9 +489,17 @@ export async function startValhallaBridge(): Promise<ValhallaBridgeHandle> {
       const locations = r.locations ?? [];
       const costing = r.costing ?? 'motorcycle';
       const excludes = r.exclude_locations ?? [];
+      const excludePolygons = Array.isArray(r.exclude_polygons) ? r.exclude_polygons : [];
       const alternates = r.alternates ?? 0;
 
-      const osrmResp = await fetchOsrmRouteAsValhalla(locations, costing, excludes, alternates);
+      const osrmResp = await fetchOsrmRouteAsValhalla(
+        locations,
+        costing,
+        excludes,
+        excludePolygons,
+        alternates,
+        r.costing_options,
+      );
       if (osrmResp) {
         res.writeHead(200);
         res.end(JSON.stringify(osrmResp));
