@@ -520,6 +520,7 @@ impl<S: EventSink> AgentLinkServer<S> {
                 "destination",
                 "start_guidance",
                 "stops",
+                "via_roads",
                 "category",
                 "query",
                 "radius_m",
