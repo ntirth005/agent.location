@@ -100,7 +100,7 @@ const CAPABILITIES: Array<{
     id: 'modes',
     icon: Cpu,
     title: 'Private, laptop-friendly',
-    shortLine: 'Runs locally with zero cloud tracking.',
+    shortLine: 'One small server, no ad tracking.',
     benefit:
       'Use the built-in Rust router with no extra setup, or attach a full city map container when you need region-wide routing.',
     ctaLabel: 'Browse test prompts',
@@ -308,14 +308,14 @@ const RUN_MODES = [
     description: 'Runs straight on your laptop using local SQLite roads.',
     commands: `cargo test --test embedded_router
 cargo build --bin locationd
-LOCATION_ROUTING_BACKEND=embedded npm run dev`,
+LOCATION_ROUTING_BACKEND=embedded cargo run --bin locationd`,
   },
   {
     id: 'valhalla',
     title: 'Full city map with Valhalla',
     description: 'Swap in Docker Valhalla for city-scale .osm.pbf routing.',
     commands: `docker compose up -d valhalla
-cargo run --bin osm_ingest -- --input city.osm.pbf --db ./data/location.db
+cargo run --bin osm_ingest -- --pbf city.osm.pbf --db ./data/location.db
 cargo run --bin locationd -- --config config.toml`,
   },
   {
@@ -747,8 +747,8 @@ export function ArchitecturePanel({ onNavigateTab, onTryPrompt }: ArchitecturePa
           </h1>
           <p className="text-base leading-relaxed text-[var(--text-muted)] max-w-[52ch]">
             <span className="font-mono text-[var(--text-primary)]">agent.location</span> handles
-            routes, stops, rain detours, and live turn warnings right on your device—fast, quiet,
-            and never sending your location history to ad networks.
+            routes, stops, rain detours, and live turn warnings in its own Rust engine—fast, quiet,
+            and with no ad networks. Only the chat model and map lookups go online.
           </p>
           <div className="flex flex-wrap items-center gap-4 pt-1">
             <button
@@ -854,7 +854,7 @@ export function ArchitecturePanel({ onNavigateTab, onTryPrompt }: ArchitecturePa
               Routes · Rules · Radar
             </text>
             <text x="271" y="148" textAnchor="middle" fill="var(--accent)" fontSize="10" fontWeight="600">
-              100% on-device
+              Pure Rust
             </text>
 
             {/* Node 3: Live Map & Alerts */}
@@ -895,7 +895,7 @@ export function ArchitecturePanel({ onNavigateTab, onTryPrompt }: ArchitecturePa
 
             {/* Subtle legend row */}
             <text x="270" y="206" textAnchor="middle" fill="var(--text-muted)" fontSize="11">
-              Fast local responses · Zero cloud ad tracking · Works offline for saved areas
+              Routing runs in the engine · No ad tracking · Chat uses the Gemini API
             </text>
           </svg>
         </div>

@@ -36,6 +36,9 @@ refused-road fixes. The browser token prompt has never been tried in a real brow
 
 ## Known limits
 
+- Response times in Docker (no Gemini): city route ~0.1 s; several others ~1.1 s; the first nearby
+  or stop search takes 2.5-5 s on public OpenStreetMap lookups (repeats are reused for 1 h).
+- Weather, air-quality and traffic feeds are off in production, so rain and AQI features do nothing.
 - "Kantatoli Chowk" is not in the map data (user is told). "Kanta Toli" matches a health centre
   there, so only a small box around it is avoided.
 - City download is slow and flaky (public Overpass 502s; >10 min seen) and is lost on restart.
@@ -48,6 +51,9 @@ refused-road fixes. The browser token prompt has never been tried in a real brow
 - A reroute reply has an empty `hazards_avoided`, though the exclusions are applied.
 - On Render without a persistent disk at `/data`, saved data is lost on redeploy.
 - `config.backend.toml` is unused.
+
+Memory, Protocols and Prompts tabs share `ui/components/page.tsx` with a look matching
+Architecture; checked in Chromium at 1440 px and 390 px, light and dark (Protocols).
 
 ## Next (proposed, not yet approved)
 
