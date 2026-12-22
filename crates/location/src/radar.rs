@@ -195,6 +195,16 @@ async fn process_fix<S: EventSink>(
         .unwrap_or(0.0);
     state.dist_since_map_match_m += step_m;
 
+    // Another engine on the same database may have changed watches or geofences.
+    let rules_version = ctx.memory.rules_version();
+    if let Ok(mut rt) = ctx.runtime.write()
+        && rt.rules_seen != rules_version
+    {
+        rt.cached_watches = None;
+        rt.cached_geofences = None;
+        rt.rules_seen = rules_version;
+    }
+
     let (prev_motion, vehicle, guided_route) = ctx
         .runtime
         .read()

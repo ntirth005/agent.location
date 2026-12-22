@@ -1,6 +1,7 @@
 //! Gemini conversation agent: calls the Gemini REST API with `location_*` function tools and
 //! routes every tool call to the in-process `agent_link` engine. Pure Rust (no Node, no SDK).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -39,7 +40,7 @@ pub struct GeminiSettings {
 
 pub struct GeminiAgent {
     http: reqwest::Client,
-    settings: GeminiSettings,
+    settings: Arc<GeminiSettings>,
     /// Compact user/assistant history (raw Gemini `Content` objects).
     history: Mutex<Vec<Value>>,
 }
@@ -85,7 +86,8 @@ pub fn location_tools() -> Value {
                     }, "required": ["category"] } },
                 "via_roads": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Specific roads, streets, lanes, highways, junctions/chowks, or landmark-anchored roads to drive THROUGH continuously (e.g. [\"Ashok Nagar, Road Number 1\"], [\"Argora Chowk\", \"Ranchi Ring Road\"], [\"road beside Ashok Nagar Park\"]). Always use via_roads (never stops) for roads/junctions." },
                 "via_areas": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Broad neighborhoods, localities, or zones to pass through (e.g. [\"Doranda\"], [\"Kanke\"]). Use via_areas instead of via_roads when the user names an area/locality rather than a specific street." },
-                "avoid_places": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Ephemeral one-trip roads, junctions, or areas to AVOID on this route only (e.g. [\"Kadru Road\"], [\"Kantatoli Chowk\"]). Never mutates personal memory unless the user explicitly says \"always avoid\"." },
+                "avoid_places": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Ephemeral one-trip roads, junctions, or areas to AVOID on this route only (e.g. [\"Kadru Road\"], [\"Kantatoli Chowk\"]). Never mutates personal memory unless the user explicitly says \"always avoid\". The server keeps applying these to later routes until lifted with allow_places." },
+                "allow_places": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Previously refused roads or places the user now accepts again, by the names used in avoid_places." },
                 "route_prefs": { "type": "ARRAY", "items": { "type": "STRING", "enum": ["main_roads","no_flyovers","fewer_turns","shortest","avoid_highways","avoid_tolls","scenic","lit_only"] }, "description": "Route style preferences: main_roads (stay on wide arterials / skip narrow lanes), no_flyovers (stay on ground roads), fewer_turns (simplest route), shortest, avoid_highways, avoid_tolls, scenic, lit_only." },
                 "target_distance_km": { "type": "NUMBER", "description": "Target round-trip loop distance in km (e.g. 5.0 for \"5 km morning run loop\" when origin == destination or destination is \"round trip\")." },
                 "category": { "type": "STRING", "description": "POI category for search_nearby/search_corridor/isochrone (e.g. pharmacy, supermarket, cafe, fuel, hospital)." },
@@ -169,12 +171,13 @@ pub fn system_instruction(pin: (f64, f64, &str), snapshot: &Value) -> String {
         ),
         "When the user wants to explore, visit or navigate within a city other than the one around the current pin, call location_explore_area first. While its map is still downloading, report the progress and ask them to try the route again in a few minutes. Never call it for places in the current city.".into(),
         format!("Map download in progress: {}", s("map_download", "none")),
+        format!("Roads refused earlier and still being avoided: {}", s("refused_roads", "none")),
         "When the user asks to go somewhere or navigate, call location_execute with start_guidance=true unless they only asked for a quick ETA check.".into(),
         "CRITICAL DISTINCTION — Paths vs Areas vs Landmarks vs Avoids:".into(),
         "- Use via_roads (NEVER stops) for specific roads, streets, lanes, highways, chowks/junctions, or landmark-anchored roads (e.g. [\"Ashok Nagar, Road Number 1\"], [\"Argora Chowk\", \"Ranchi Ring Road\"], [\"road beside Ashok Nagar Park\"]).".into(),
         "- Use via_areas for broad neighborhoods/localities to pass through (e.g. [\"Doranda\"], [\"Kanke\"]).".into(),
         "- Use avoid_places for one-shot per-trip avoidances (\"avoid Kadru Road\", \"skip Kantatoli Chowk\"). ONLY call location_memory(op=\"add_avoid_rule\") when the user explicitly asks to ALWAYS/permanently avoid a place.".into(),
-        "- If the user rejects a proposed route or road (\"don't take that path\"), call location_execute again with avoid_places set to the road names meant (from the last reply's key roads), and keep every road refused earlier in this conversation in that list.".into(),
+        "- If the user rejects a proposed route or road (\"don't take that path\"), call location_execute again with avoid_places set to the road names meant (from the last reply's key roads). The server remembers refused roads for this user; if they accept one again, pass it in allow_places.".into(),
         "- For a permanent rule about a road, call location_memory add_avoid_rule with target=the road name and NO lat/lon (pass lat/lon only for an unnamed spot such as \"here\"). If the tool warns a place could not be located, tell the user; never claim it was avoided.".into(),
         "- Use route_prefs for qualitative style requests (\"stick to main roads\" -> [\"main_roads\"], \"no flyovers\" -> [\"no_flyovers\"], \"simplest / fewest turns\" -> [\"fewer_turns\"], \"avoid highways\" -> [\"avoid_highways\"], \"scenic\" -> [\"scenic\"], \"well-lit\" -> [\"lit_only\"]).".into(),
         "- For round-trip running/riding loops (e.g. \"5 km loop and back here\", \"20 minute ride loop\"), set action=\"route\", destination=\"round trip\", and pass target_distance_km (or time_budget_min).".into(),
@@ -203,7 +206,16 @@ impl GeminiAgent {
     pub fn new(settings: GeminiSettings) -> Self {
         Self {
             http: reqwest::Client::new(),
-            settings,
+            settings: Arc::new(settings),
+            history: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The same model settings with an empty history, for another session.
+    pub fn fresh(&self) -> Self {
+        Self {
+            http: self.http.clone(),
+            settings: Arc::clone(&self.settings),
             history: Mutex::new(Vec::new()),
         }
     }

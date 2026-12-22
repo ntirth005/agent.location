@@ -8,12 +8,13 @@ mod auth;
 mod explore;
 pub mod gemini;
 pub mod osm;
+mod refused;
+mod session;
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -33,6 +34,8 @@ use crate::types::{AmbientContext, SpatialAlert, haversine_m};
 
 use gemini::{GeminiAgent, GeminiSettings, ToolExecutor};
 use osm::{BuildingFootprint, MapPoi, OsmHydrator, OsmSyncResult};
+use refused::RefusedRoads;
+use session::{Session, Sessions};
 
 const MAX_WIRE_LOG: usize = 80;
 const MAX_INTERACTIONS: usize = 60;
@@ -262,8 +265,12 @@ pub struct Workbench {
     agent: GeminiAgent,
     roads: Arc<RoadSource>,
     cfg: WorkbenchConfig,
-    pin_path: PathBuf,
     telemetry_lock: tokio::sync::Mutex<()>,
+    refused: RefusedRoads,
+    /// Shared by all sessions: one city download at a time.
+    download_gate: Arc<tokio::sync::Semaphore>,
+    /// Buildings and map note from the start-up sync, copied into new sessions.
+    boot_map: Arc<Mutex<Option<(Vec<BuildingFootprint>, String)>>>,
 }
 
 impl Workbench {
@@ -273,12 +280,6 @@ impl Workbench {
         state: Arc<WorkbenchState>,
         cfg: WorkbenchConfig,
     ) -> Arc<Self> {
-        let db_path = engine.config().runtime.db_path.clone();
-        let pin_path = std::path::Path::new(&db_path)
-            .parent()
-            .map(|p| p.join("last_pin.json"))
-            .unwrap_or_else(|| PathBuf::from("last_pin.json"));
-
         let osm = Arc::new(OsmHydrator::new(
             engine.memory().clone(),
             &cfg.nominatim_url,
@@ -303,7 +304,7 @@ impl Workbench {
             .with_osm_api_url(&cfg.osm_api_url),
         );
 
-        let wb = Arc::new(Self {
+        Arc::new(Self {
             engine,
             link,
             state,
@@ -311,11 +312,55 @@ impl Workbench {
             agent,
             roads,
             cfg,
-            pin_path,
             telemetry_lock: tokio::sync::Mutex::new(()),
+            refused: RefusedRoads::default(),
+            download_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            boot_map: Arc::default(),
+        })
+    }
+
+    /// A new session: its own engine, chat history and view, starting at the default pin.
+    async fn fork(&self) -> anyhow::Result<Arc<Self>> {
+        let state = Self::state_handle(&self.cfg);
+        let sink = Arc::new(self.engine.sink().for_session(state.clone()));
+        let engine = Arc::new(self.engine.fork(sink));
+        let wb = Arc::new(Self {
+            link: Arc::new(AgentLinkServer::new(Arc::clone(&engine))),
+            engine,
+            state,
+            osm: Arc::clone(&self.osm),
+            agent: self.agent.fresh(),
+            roads: Arc::clone(&self.roads),
+            cfg: self.cfg.clone(),
+            telemetry_lock: tokio::sync::Mutex::new(()),
+            refused: RefusedRoads::default(),
+            download_gate: Arc::clone(&self.download_gate),
+            boot_map: Arc::clone(&self.boot_map),
         });
-        wb.load_persisted_pin();
-        wb
+        if let Some((buildings, note)) = wb.boot_map.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            let mut g = wb.state.lock();
+            g.map_buildings = buildings;
+            g.last_osm_note = note;
+        }
+        wb.join().await?;
+        Ok(wb)
+    }
+
+    /// Agent handshake, nearby POIs and a first position fix at the pin.
+    async fn join(&self) -> anyhow::Result<()> {
+        let describe = json!({ "op": "agent.describe", "v": 1 });
+        let reply = self.send_location(describe).await;
+        if reply.get("ok").and_then(Value::as_bool) == Some(true)
+            && let Some(card) = reply.get("card").cloned()
+        {
+            let mut g = self.state.lock();
+            g.agent_card = Some(card);
+            g.agent_offer_received = true;
+        }
+        let pin = self.pin();
+        self.refresh_map_pois((pin.lat, pin.lon)).await;
+        self.send_telemetry(pin.lat, pin.lon, 0.0, 0.0, Some(6.0), "two_wheeler").await?;
+        Ok(())
     }
 
     pub fn state_handle(cfg: &WorkbenchConfig) -> Arc<WorkbenchState> {
@@ -326,53 +371,23 @@ impl Workbench {
         }))
     }
 
-    fn load_persisted_pin(&self) {
-        let Ok(raw) = std::fs::read_to_string(&self.pin_path) else { return };
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else { return };
-        if let (Some(lat), Some(lon)) = (
-            v.get("lat").and_then(Value::as_f64),
-            v.get("lon").and_then(Value::as_f64),
-        ) && lat.abs() <= 90.0
-            && lon.abs() <= 180.0
-        {
-            let label = v
-                .get("label")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map_or_else(|| format!("{lat:.5}, {lon:.5}"), ToString::to_string);
-            self.state.lock().pin = Pin { lat, lon, label };
-        }
-    }
-
     fn pin(&self) -> Pin {
         self.state.lock().pin.clone()
     }
 
     /// Handshake, seed data, initial fix. Called once before serving requests.
     pub async fn start(self: &Arc<Self>) -> anyhow::Result<()> {
-        let describe = json!({ "op": "agent.describe", "v": 1 });
-        let reply = self.send_location(describe).await;
-        if reply.get("ok").and_then(Value::as_bool) == Some(true)
-            && let Some(card) = reply.get("card").cloned()
-        {
-            let mut g = self.state.lock();
-            g.agent_card = Some(card);
-            g.agent_offer_received = true;
-        }
-
         let seeded = self.osm.seed().await.unwrap_or(0);
+        self.join().await?;
         let pin = self.pin();
-        let pois = self.osm.list_pois(160, Some((pin.lat, pin.lon))).await;
-        self.state.lock().map_pois = pois;
-
-        self.send_telemetry(pin.lat, pin.lon, 0.0, 0.0, Some(6.0), "two_wheeler").await?;
 
         // Non-blocking live OSM sync around the initial pin.
         let wb = Arc::clone(self);
         tokio::spawn(async move {
             let res = wb.osm.sync_live_osm_around_point(pin.lat, pin.lon).await;
             wb.apply_sync(&res);
+            *wb.boot_map.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((res.buildings, res.note));
         });
 
         info!(seeded_pois = seeded, gemini = self.agent.configured(), "workbench ready");
@@ -428,7 +443,7 @@ impl Workbench {
     }
 
     /// Calls one `agent_link` tool (`execute|memory|watch|snapshot|resolve_alert`) in-process.
-    pub async fn call_tool(&self, tool: &str, args: Value, ctx: Option<&Value>) -> Value {
+    pub async fn call_tool(&self, tool: &str, mut args: Value, ctx: Option<&Value>) -> Value {
         if tool == "explore_area" {
             return self.explore_area(&args).await;
         }
@@ -436,6 +451,7 @@ impl Workbench {
         let pin_pt = (pin.lat, pin.lon);
 
         if tool == "execute" {
+            self.refused.apply(&mut args, pin_pt);
             self.hydrate_for_execute(&args, pin_pt).await;
         }
 
@@ -641,8 +657,7 @@ impl Workbench {
                 .filter(|l| !l.is_empty())
                 .unwrap_or_else(|| format!("{lat:.5}, {lon:.5}")),
         };
-        self.state.lock().pin = pin.clone();
-        let _ = std::fs::write(&self.pin_path, serde_json::to_string(&pin)?);
+        self.state.lock().pin = pin;
 
         self.send_telemetry(lat, lon, 0.0, 0.0, Some(5.0), "two_wheeler").await?;
         if !sync_osm {
@@ -675,13 +690,11 @@ impl ToolExecutor for Workbench {
 
 // ----- HTTP layer ---------------------------------------------------------------------------
 
-type Wb = State<Arc<Workbench>>;
-
 fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "ok": false, "error": msg.into() }))).into_response()
 }
 
-async fn api_state(State(wb): Wb) -> Response {
+async fn api_state(Session(wb): Session) -> Response {
     let review_ctx = json!({ "authorization": "review" });
     let ((snapshot, mem), watch) = tokio::join!(
         async {
@@ -718,6 +731,7 @@ async fn api_state(State(wb): Wb) -> Response {
         "boardState": g.board_state,
         "interactions": g.interactions,
         "activeRoute": g.active_route,
+        "refusedRoads": wb.refused.list(),
         "memory": arr(&mem, "/result/entries"),
         "geofences": arr(&mem, "/result/geofences"),
         "watches": arr(&watch, "/result/watches"),
@@ -732,7 +746,7 @@ async fn api_state(State(wb): Wb) -> Response {
     .into_response()
 }
 
-async fn api_chat(State(wb): Wb, Json(body): Json<Value>) -> Response {
+async fn api_chat(Session(wb): Session, Json(body): Json<Value>) -> Response {
     let message = body.get("message").and_then(Value::as_str).map(str::trim).unwrap_or("");
     if message.is_empty() {
         return fail(StatusCode::BAD_REQUEST, "Message is required.");
@@ -743,6 +757,10 @@ async fn api_chat(State(wb): Wb, Json(body): Json<Value>) -> Response {
     let mut snapshot = wb.snapshot().await;
     if let Some(download) = wb.active_download() {
         snapshot["map_download"] = download;
+    }
+    let refused = wb.refused.list();
+    if !refused.is_empty() {
+        snapshot["refused_roads"] = json!(refused);
     }
     match wb
         .agent
@@ -758,7 +776,7 @@ async fn api_chat(State(wb): Wb, Json(body): Json<Value>) -> Response {
     }
 }
 
-async fn api_drop_pin(State(wb): Wb, Json(body): Json<Value>) -> Response {
+async fn api_drop_pin(Session(wb): Session, Json(body): Json<Value>) -> Response {
     let lat = body.get("lat").and_then(Value::as_f64);
     let lon = body.get("lon").and_then(Value::as_f64);
     let (Some(lat), Some(lon)) = (lat, lon) else {
@@ -778,7 +796,7 @@ async fn api_drop_pin(State(wb): Wb, Json(body): Json<Value>) -> Response {
     }
 }
 
-async fn api_telemetry(State(wb): Wb, Json(body): Json<Value>) -> Response {
+async fn api_telemetry(Session(wb): Session, Json(body): Json<Value>) -> Response {
     let f = |k: &str, d: f64| body.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(d);
     let (Some(lat), Some(lon)) = (
         body.get("lat").and_then(Value::as_f64).filter(|v| v.is_finite()),
@@ -806,7 +824,7 @@ async fn api_telemetry(State(wb): Wb, Json(body): Json<Value>) -> Response {
     }
 }
 
-async fn api_tool(State(wb): Wb, Json(body): Json<Value>) -> Response {
+async fn api_tool(Session(wb): Session, Json(body): Json<Value>) -> Response {
     let tool = body.get("tool").and_then(Value::as_str).unwrap_or("");
     if !["execute", "memory", "watch", "snapshot", "resolve_alert"].contains(&tool) {
         return fail(StatusCode::BAD_REQUEST, "Invalid tool name.");
@@ -816,7 +834,7 @@ async fn api_tool(State(wb): Wb, Json(body): Json<Value>) -> Response {
     Json(wb.call_tool(tool, args, ctx).await).into_response()
 }
 
-async fn api_resolve_alert(State(wb): Wb, Path(alert_id): Path<String>, Json(body): Json<Value>) -> Response {
+async fn api_resolve_alert(Session(wb): Session, Path(alert_id): Path<String>, Json(body): Json<Value>) -> Response {
     let outcome = body.get("outcome").and_then(Value::as_str).unwrap_or("");
     if !["approved", "rejected", "ignored", "expired"].contains(&outcome) {
         return fail(StatusCode::BAD_REQUEST, "Invalid outcome.");
@@ -830,8 +848,10 @@ async fn api_resolve_alert(State(wb): Wb, Path(alert_id): Path<String>, Json(bod
     Json(wb.call_tool("resolve_alert", Value::Object(args), None).await).into_response()
 }
 
-async fn api_reset(State(wb): Wb) -> Response {
+async fn api_reset(Session(wb): Session) -> Response {
     wb.agent.reset().await;
+    wb.refused.clear();
+    wb.engine.clear_trip();
     {
         let mut g = wb.state.lock();
         g.active_route = None;
@@ -848,6 +868,7 @@ pub fn build_workbench_router(wb: Arc<Workbench>) -> Router {
         token: wb.engine.config().server.bearer_token.clone(),
         chat: auth::RateLimiter::new(wb.cfg.chat_rate_per_min),
     });
+    let sessions = Arc::new(Sessions::new(wb));
     let mut router = Router::new()
         .route("/api/state", get(api_state))
         .route("/api/chat", post(api_chat))
@@ -859,7 +880,7 @@ pub fn build_workbench_router(wb: Arc<Workbench>) -> Router {
         .layer(tower_http::limit::RequestBodyLimitLayer::new(1024 * 1024))
         // `route_layer` guards the API routes only; the static frontend stays public.
         .route_layer(axum::middleware::from_fn_with_state(guard, auth::require_token))
-        .with_state(wb);
+        .with_state(sessions);
 
     if !static_dir.is_empty() {
         let index = std::path::Path::new(&static_dir).join("index.html");
