@@ -16,7 +16,8 @@ use crate::ports::{EngineError, EventSink};
 use crate::sinks::{BufferedAlert, EventBufferSink};
 use crate::telemetry::{post_telemetry, ws_telemetry};
 use crate::types::{
-    AlertResolution, AmbientContext, MemoryMutation, MemoryResult, ResolutionOutcome,
+    AlertResolution, AmbientContext, MemoryMutation, MemoryResult, PlanCompareRequest,
+    PlanCompareResult, PlanSelectRequest, ResolutionOutcome, ResolveDisambiguationRequest,
     SpatialIntent, SpatialResult, WatchCommand, WatchResult,
 };
 
@@ -62,6 +63,9 @@ pub fn build_router<S: EventSink>(
 
     let protected = Router::new()
         .route("/v1/execute", post(post_execute::<S>))
+        .route("/v1/plan/compare", post(post_plan_compare::<S>))
+        .route("/v1/plan/select", post(post_plan_select::<S>))
+        .route("/v1/plan/disambiguate", post(post_plan_disambiguate::<S>))
         .route("/v1/memory", post(post_memory::<S>))
         .route("/v1/watches", post(post_watches::<S>))
         .route("/v1/snapshot", get(get_snapshot::<S>))
@@ -131,6 +135,30 @@ async fn post_execute<S: EventSink>(
     Json(intent): Json<SpatialIntent>,
 ) -> Result<Json<SpatialResult>, ApiError> {
     let res = state.engine.execute(intent).await?;
+    Ok(Json(res))
+}
+
+async fn post_plan_compare<S: EventSink>(
+    State(state): State<Arc<HttpState<S>>>,
+    Json(req): Json<PlanCompareRequest>,
+) -> Result<Json<PlanCompareResult>, ApiError> {
+    let res = state.engine.compare_candidates(req)?;
+    Ok(Json(res))
+}
+
+async fn post_plan_select<S: EventSink>(
+    State(state): State<Arc<HttpState<S>>>,
+    Json(req): Json<PlanSelectRequest>,
+) -> Result<Json<SpatialResult>, ApiError> {
+    let res = state.engine.select_candidate(req)?;
+    Ok(Json(res))
+}
+
+async fn post_plan_disambiguate<S: EventSink>(
+    State(state): State<Arc<HttpState<S>>>,
+    Json(req): Json<ResolveDisambiguationRequest>,
+) -> Result<Json<SpatialResult>, ApiError> {
+    let res = state.engine.resolve_disambiguation(req).await?;
     Ok(Json(res))
 }
 

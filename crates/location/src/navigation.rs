@@ -156,7 +156,30 @@ pub fn evaluate_upcoming_stop(
     }
 
     let cum_dist = cumulative_polyline_distances(polyline);
-    let (rider_along_m, _) = project_along_polyline(fix.lat, fix.lon, polyline, &cum_dist);
+    let (rider_along_m, _, _) = project_along_polyline_windowed(fix.lat, fix.lon, polyline, &cum_dist, None);
+    evaluate_upcoming_stop_with_projection(
+        fix,
+        polyline,
+        &cum_dist,
+        rider_along_m,
+        stops,
+        passed_stop_orders,
+        vehicle,
+    )
+}
+
+fn evaluate_upcoming_stop_with_projection(
+    fix: &TelemetryFix,
+    polyline: &[(f64, f64)],
+    cum_dist: &[f64],
+    rider_along_m: f64,
+    stops: &[SelectedStop],
+    passed_stop_orders: &mut HashSet<usize>,
+    vehicle: VehicleProfile,
+) -> Option<(UpcomingStop, Option<StopCueTrigger>)> {
+    if polyline.len() < 2 || stops.is_empty() {
+        return None;
+    }
 
     let mut ordered: Vec<&SelectedStop> = stops.iter().collect();
     ordered.sort_by_key(|s| s.order);
@@ -174,7 +197,8 @@ pub fn evaluate_upcoming_stop(
         if passed_stop_orders.contains(&stop.order) {
             continue;
         }
-        let (stop_along_m, _) = project_along_polyline(stop.lat, stop.lon, polyline, &cum_dist);
+        let (stop_along_m, _, _) =
+            project_along_polyline_windowed(stop.lat, stop.lon, polyline, cum_dist, None);
         let direct_m = haversine_m(fix.lat, fix.lon, stop.lat, stop.lon);
         if rider_along_m > stop_along_m + STOP_PASSED_CLEARANCE_M
             && direct_m > STOP_ARRIVAL_RADIUS_M
@@ -275,7 +299,31 @@ pub fn evaluate_upcoming_turn(
     }
 
     let cum_dist = cumulative_polyline_distances(polyline);
-    let (rider_along_m, _cross_track_m) = project_along_polyline(fix.lat, fix.lon, polyline, &cum_dist);
+    let (rider_along_m, _cross_track_m, _) =
+        project_along_polyline_windowed(fix.lat, fix.lon, polyline, &cum_dist, None);
+    evaluate_upcoming_turn_with_projection(
+        fix,
+        &cum_dist,
+        rider_along_m,
+        maneuvers,
+        current_maneuver_idx,
+        vehicle,
+        rain_hazard_active,
+    )
+}
+
+fn evaluate_upcoming_turn_with_projection(
+    fix: &TelemetryFix,
+    cum_dist: &[f64],
+    rider_along_m: f64,
+    maneuvers: &[RouteManeuver],
+    current_maneuver_idx: usize,
+    vehicle: VehicleProfile,
+    rain_hazard_active: bool,
+) -> Option<(usize, UpcomingTurn, Option<NavigationCueTrigger>)> {
+    if cum_dist.len() < 2 || maneuvers.is_empty() {
+        return None;
+    }
 
     let mut idx = current_maneuver_idx.min(maneuvers.len() - 1);
 
@@ -470,9 +518,9 @@ pub fn evaluate_upcoming_turn(
     Some((idx, upcoming, cue_trigger))
 }
 
-/// Evaluate real-time turn-by-turn and scheduled-stop arrival guidance during `MOVING_GUIDED`,
-/// updating `AmbientContext.next_turn` and `AmbientContext.next_stop`, withdrawing stale cues
-/// from passed turns/stops, and emitting deduplicated UUIDv5 `NAVIGATION_CUE` alerts.
+/// Evaluate real-time turn-by-turn, scheduled-stop arrival guidance, live remaining ETA, and
+/// off-route detection during `MOVING_GUIDED`, using precomputed cumulative distances and
+/// windowed polyline projection.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate_turn_by_turn<S: EventSink>(
     sink: &Arc<S>,
@@ -483,18 +531,120 @@ pub(crate) async fn evaluate_turn_by_turn<S: EventSink>(
     current_maneuver_idx: &mut usize,
     active_stop_cues: &mut HashMap<String, usize>,
     passed_stop_orders: &mut HashSet<usize>,
+    last_projected_idx: &mut Option<usize>,
+    off_route_streak: &mut u8,
+    off_route_alert_active: &mut Option<String>,
+    off_route_threshold_m: f64,
+    off_route_consecutive_ticks: u8,
     fix: &TelemetryFix,
     guided_route: &ActiveGuidedRoute,
     vehicle: VehicleProfile,
     rain_hazard_active: bool,
     fix_ts_s: i64,
 ) {
+    if guided_route.polyline.len() < 2 {
+        return;
+    }
+
+    let fallback_cum: Vec<f64>;
+    let cum_dist: &[f64] = if guided_route.cum_dist_m.len() == guided_route.polyline.len() {
+        &guided_route.cum_dist_m
+    } else {
+        fallback_cum = cumulative_polyline_distances(&guided_route.polyline);
+        &fallback_cum
+    };
+
+    let (rider_along_m, cross_track_m, seg_idx) = project_along_polyline_windowed(
+        fix.lat,
+        fix.lon,
+        &guided_route.polyline,
+        cum_dist,
+        *last_projected_idx,
+    );
+    *last_projected_idx = Some(seg_idx);
+
+    // 0. Update live remaining ETA continuously as the rider advances along the route.
+    let total_route_m = cum_dist.last().copied().unwrap_or(0.0);
+    let remaining_m = (total_route_m - rider_along_m).max(0.0);
+    if total_route_m > 1.0 {
+        let planned_mps =
+            (total_route_m / (guided_route.duration_min.max(0.1) * 60.0)).clamp(1.0, 40.0);
+        let est_mps = if fix.speed_mps >= 2.0 {
+            (0.4 * fix.speed_mps + 0.6 * planned_mps).clamp(1.0, 45.0)
+        } else {
+            planned_mps
+        };
+        let live_eta_min = ((remaining_m / est_mps) / 60.0 * 10.0).round() / 10.0;
+        if let Ok(mut rt) = runtime.write() {
+            rt.ambient.eta_min = Some(live_eta_min);
+        }
+    }
+
+    // 0b. Off-route detection: sustained cross-track error above threshold while moving.
+    let threshold = off_route_threshold_m.max(20.0);
+    let required_ticks = off_route_consecutive_ticks.max(1);
+    if fix.speed_mps >= 2.0 && cross_track_m > threshold {
+        *off_route_streak = off_route_streak.saturating_add(1);
+        if *off_route_streak >= required_ticks && off_route_alert_active.is_none() {
+            let alert_id = deterministic_alert_id(
+                trip_id,
+                AlertEventType::OffRoute.as_str(),
+                "route_deviation",
+                &format!("seg_{}", seg_idx / 5),
+            );
+            if emitted_alert_ids.insert(alert_id.clone()) {
+                let alert = SpatialAlert {
+                    alert_id: alert_id.clone(),
+                    event: AlertEventType::OffRoute,
+                    urgency: AlertUrgency::TimelyWindow,
+                    requires_action: true,
+                    subject_id: "route_deviation".to_string(),
+                    title: "Off Route".to_string(),
+                    summary: format!(
+                        "You are {:.0} m off the planned route to {}. Reroute from here?",
+                        cross_track_m.round(),
+                        guided_route.destination_label
+                    ),
+                    spoken_brief: format!(
+                        "You appear off route to {}. Want me to reroute from here?",
+                        guided_route.destination_label
+                    ),
+                    created_at: fix_ts_s,
+                    expires_at: fix_ts_s + 120,
+                    payload: json!({
+                        "cross_track_m": cross_track_m.round(),
+                        "lat": fix.lat,
+                        "lon": fix.lon,
+                        "destination_label": guided_route.destination_label,
+                        "remaining_km": (remaining_m / 1000.0 * 10.0).round() / 10.0,
+                    }),
+                };
+                if let Ok(mut rt) = runtime.write() {
+                    rt.pending_alerts.insert(alert_id.clone(), alert.clone());
+                }
+                *off_route_alert_active = Some(alert_id);
+                sink.emit_alert(alert).await;
+            }
+        }
+    } else if cross_track_m <= threshold * 0.6 {
+        *off_route_streak = 0;
+        if let Some(active_id) = off_route_alert_active.take() {
+            if let Ok(mut rt) = runtime.write() {
+                rt.pending_alerts.remove(&active_id);
+            }
+            sink.withdraw_alert(&active_id, "back_on_route").await;
+            debug!(alert_id = %active_id, "withdrew OFF_ROUTE alert after returning to corridor");
+        }
+    }
+
     // 1. Evaluate upcoming scheduled intermediate stops (e.g. Pharmacy, Flower Shop) independently
     //    so stop arrival cues fire reliably even alongside left/right turn instructions.
     if !guided_route.stops.is_empty() {
-        let stop_eval = evaluate_upcoming_stop(
+        let stop_eval = evaluate_upcoming_stop_with_projection(
             fix,
             &guided_route.polyline,
+            cum_dist,
+            rider_along_m,
             &guided_route.stops,
             passed_stop_orders,
             vehicle,
@@ -558,9 +708,10 @@ pub(crate) async fn evaluate_turn_by_turn<S: EventSink>(
     }
 
     // 2. Evaluate upcoming turn-by-turn maneuver + speed-adaptive braking envelope.
-    let Some((next_idx, upcoming, trigger_opt)) = evaluate_upcoming_turn(
+    let Some((next_idx, upcoming, trigger_opt)) = evaluate_upcoming_turn_with_projection(
         fix,
-        &guided_route.polyline,
+        cum_dist,
+        rider_along_m,
         &guided_route.maneuvers,
         *current_maneuver_idx,
         vehicle,
@@ -632,7 +783,8 @@ pub(crate) async fn evaluate_turn_by_turn<S: EventSink>(
     }
 }
 
-fn cumulative_polyline_distances(poly: &[(f64, f64)]) -> Vec<f64> {
+/// Precompute cumulative haversine distances (in meters) at every vertex of `poly`.
+pub fn cumulative_polyline_distances(poly: &[(f64, f64)]) -> Vec<f64> {
     let mut cum = Vec::with_capacity(poly.len());
     let mut total = 0.0;
     for (i, &(lat, lon)) in poly.iter().enumerate() {
@@ -645,19 +797,50 @@ fn cumulative_polyline_distances(poly: &[(f64, f64)]) -> Vec<f64> {
     cum
 }
 
-/// Project `(lat, lon)` orthogonally onto the closest segment of `poly`, returning
-/// `(along_route_distance_m, cross_track_error_m)`.
-fn project_along_polyline(
+/// Project `(lat, lon)` orthogonally onto the closest segment of `poly` using an O(1) local
+/// window `[hint - 8 ..= hint + 40]` around `hint_idx` (with global fallback only when
+/// `cross_track_m > 120.0`), preventing self-intersecting loop/round-trip jumps.
+/// Returns `(along_route_distance_m, cross_track_error_m, matched_segment_idx)`.
+pub fn project_along_polyline_windowed(
     lat: f64,
     lon: f64,
     poly: &[(f64, f64)],
     cum_dist: &[f64],
-) -> (f64, f64) {
+    hint_idx: Option<usize>,
+) -> (f64, f64, usize) {
+    let seg_count = poly.len().saturating_sub(1);
+    if seg_count == 0 || cum_dist.len() < poly.len() {
+        return (0.0, f64::INFINITY, 0);
+    }
+
+    if let Some(hint) = hint_idx {
+        let start = hint.saturating_sub(8).min(seg_count - 1);
+        let end = (hint + 40).min(seg_count - 1);
+        let (along, cross, idx) =
+            project_segment_range(lat, lon, poly, cum_dist, start, end, Some(hint));
+        if cross <= 120.0 {
+            return (along, cross, idx);
+        }
+    }
+
+    project_segment_range(lat, lon, poly, cum_dist, 0, seg_count - 1, hint_idx)
+}
+
+fn project_segment_range(
+    lat: f64,
+    lon: f64,
+    poly: &[(f64, f64)],
+    cum_dist: &[f64],
+    start_seg: usize,
+    end_seg_inclusive: usize,
+    hint_idx: Option<usize>,
+) -> (f64, f64, usize) {
     let mut best_along = 0.0;
     let mut best_dist = f64::INFINITY;
+    let mut best_idx = start_seg;
     let cos_lat = lat.to_radians().cos().max(1e-6);
 
-    for i in 0..poly.len().saturating_sub(1) {
+    for i in start_seg..=end_seg_inclusive {
         let (lat1, lon1) = poly[i];
         let (lat2, lon2) = poly[i + 1];
 
@@ -679,14 +862,28 @@ fn project_along_polyline(
         let px = x1 + t * dx;
         let py = y1 + t * dy;
         let cross_m = (px * px + py * py).sqrt();
-        if cross_m < best_dist {
+        let is_better = if let Some(hint) = hint_idx {
+            if cross_m + 5.0 < best_dist {
+                true
+            } else if (cross_m - best_dist).abs() <= 5.0 {
+                let d_new = i.abs_diff(hint);
+                let d_cur = best_idx.abs_diff(hint);
+                d_new < d_cur || (d_new == d_cur && cross_m < best_dist)
+            } else {
+                false
+            }
+        } else {
+            cross_m < best_dist
+        };
+        if is_better {
             best_dist = cross_m;
             let seg_len = (cum_dist[i + 1] - cum_dist[i]).max(0.0);
             best_along = cum_dist[i] + t * seg_len;
+            best_idx = i;
         }
     }
 
-    (best_along, best_dist)
+    (best_along, best_dist, best_idx)
 }
 
 fn round_display_meters(m: f64) -> i64 {

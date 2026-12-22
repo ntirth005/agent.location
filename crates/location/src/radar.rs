@@ -119,6 +119,12 @@ struct RadarState {
     active_stop_cues: HashMap<String, usize>,
     passed_stop_orders: HashSet<usize>,
     last_guided_polyline: String,
+    /// Windowed projection hint & off-route detection state for active guided route.
+    last_projected_idx: Option<usize>,
+    off_route_streak: u8,
+    off_route_alert_active: Option<String>,
+    /// Last TomTom traffic report timestamp that already triggered baseline+detour Valhalla checks.
+    last_traffic_detour_report_ts: i64,
 }
 
 impl RadarState {
@@ -150,6 +156,10 @@ impl RadarState {
             active_stop_cues: HashMap::new(),
             passed_stop_orders: HashSet::new(),
             last_guided_polyline: String::new(),
+            last_projected_idx: None,
+            off_route_streak: 0,
+            off_route_alert_active: None,
+            last_traffic_detour_report_ts: 0,
         }
     }
 }
@@ -371,8 +381,17 @@ async fn process_fix<S: EventSink>(
             for (old_id, _) in state.active_stop_cues.drain() {
                 ctx.sink.withdraw_alert(&old_id, "route_updated").await;
             }
+            if let Some(old_off_route) = state.off_route_alert_active.take() {
+                if let Ok(mut rt) = ctx.runtime.write() {
+                    rt.pending_alerts.remove(&old_off_route);
+                }
+                ctx.sink.withdraw_alert(&old_off_route, "route_updated").await;
+            }
             state.current_maneuver_idx = 0;
             state.passed_stop_orders.clear();
+            state.last_projected_idx = None;
+            state.off_route_streak = 0;
+            state.last_traffic_detour_report_ts = 0;
             state.last_guided_polyline = route.encoded_polyline6.clone();
         }
         evaluate_turn_by_turn(
@@ -384,6 +403,11 @@ async fn process_fix<S: EventSink>(
             &mut state.current_maneuver_idx,
             &mut state.active_stop_cues,
             &mut state.passed_stop_orders,
+            &mut state.last_projected_idx,
+            &mut state.off_route_streak,
+            &mut state.off_route_alert_active,
+            ctx.config.radar.off_route_threshold_m,
+            ctx.config.radar.off_route_consecutive_ticks,
             &fix,
             route,
             vehicle,
@@ -401,11 +425,31 @@ async fn process_fix<S: EventSink>(
                 || (fix.ts_unix_ms - state.last_ambient_publish_ms) >= AMBIENT_PUBLISH_INTERVAL_MS));
 
     if should_publish_ambient {
-        let (locality, landmark) = ctx
-            .memory
-            .nearest_locality_and_landmark(fix.lat, fix.lon)
-            .await
-            .unwrap_or((None, None));
+        let cell_key = lat_lon_to_h3_i64(fix.lat, fix.lon).ok().map(|(_, r10)| r10);
+        let cached_loc = cell_key.and_then(|key| {
+            ctx.runtime
+                .read()
+                .ok()
+                .and_then(|rt| rt.locality_cache.get(&key).cloned())
+        });
+        let (locality, landmark) = if let Some(pair) = cached_loc {
+            pair
+        } else {
+            let pair = ctx
+                .memory
+                .nearest_locality_and_landmark(fix.lat, fix.lon)
+                .await
+                .unwrap_or((None, None));
+            if let Some(key) = cell_key
+                && let Ok(mut rt) = ctx.runtime.write()
+            {
+                if rt.locality_cache.len() >= 128 {
+                    rt.locality_cache.clear();
+                }
+                rt.locality_cache.insert(key, pair.clone());
+            }
+            pair
+        };
         let snapshot = {
             if let Ok(mut rt) = ctx.runtime.write() {
                 rt.ambient.locality = locality;
@@ -458,11 +502,17 @@ async fn process_fix<S: EventSink>(
         }
 
         // Lookahead watch intersection & CORRIDOR_MATCH emission.
+        let projected_hint = if guided_route.is_some() {
+            state.last_projected_idx
+        } else {
+            None
+        };
         evaluate_corridor_watches(
             ctx,
             state,
             &fix,
             active_polyline.as_deref(),
+            projected_hint,
             local_dt,
             fix_ts_s,
         )
@@ -719,6 +769,15 @@ async fn close_active_trip<S: EventSink>(
     state.passed_stop_orders.clear();
     state.current_maneuver_idx = 0;
     state.last_guided_polyline.clear();
+    state.last_projected_idx = None;
+    state.off_route_streak = 0;
+    if let Some(old_off_route) = state.off_route_alert_active.take() {
+        if let Ok(mut rt) = ctx.runtime.write() {
+            rt.pending_alerts.remove(&old_off_route);
+        }
+        ctx.sink.withdraw_alert(&old_off_route, "trip_closed").await;
+    }
+    state.last_traffic_detour_report_ts = 0;
     state.trip_id = Uuid::new_v4().to_string();
     info!(dest = %dest_label, "closed trip on transition to STATIONARY");
 }
@@ -946,20 +1005,49 @@ async fn evaluate_corridor_watches<S: EventSink>(
     state: &mut RadarState,
     fix: &TelemetryFix,
     active_polyline: Option<&[(f64, f64)]>,
+    projected_hint: Option<usize>,
     local_dt: chrono::NaiveDateTime,
     fix_ts_s: i64,
 ) {
-    // Load non-expired active watches; skip POI lookups completely if none exist.
-    let Ok(watches) = ctx.memory.list_active_watches(Utc::now().timestamp()).await else {
-        return;
+    // Load non-expired active watches from in-memory cache (invalidated by sync_watch);
+    // skip POI lookups completely if none exist.
+    let now_s = Utc::now().timestamp();
+    let cached = ctx
+        .runtime
+        .read()
+        .ok()
+        .and_then(|rt| rt.cached_watches.clone());
+    let all_watches = if let Some(list) = cached {
+        list
+    } else {
+        let Ok(loaded) = ctx.memory.list_active_watches(now_s).await else {
+            return;
+        };
+        if let Ok(mut rt) = ctx.runtime.write() {
+            rt.cached_watches = Some(loaded.clone());
+        }
+        loaded
     };
+    let watches: Vec<_> = all_watches
+        .into_iter()
+        .filter(|w| w.expires_at.is_none_or(|exp| exp == 0 || exp > now_s))
+        .collect();
     if watches.is_empty() {
         return;
     }
 
     let heading = fix.heading_deg.rem_euclid(360.0);
     let (lookahead_cells, remaining_poly, max_lookahead_m) = if let Some(poly) = active_polyline {
-        let rem = remaining_polyline_from(poly, fix.lat, fix.lon);
+        let rem = if let Some(idx) = projected_hint
+            && idx < poly.len()
+        {
+            let mut sliced = Vec::with_capacity(poly.len() - idx + 1);
+            sliced.push((fix.lat, fix.lon));
+            sliced.extend_from_slice(&poly[idx..]);
+            sliced
+        } else {
+            remaining_polyline_from(poly, fix.lat, fix.lon)
+        };
         let cells =
             sample_polyline_h3_res9(&rem, Some(ctx.config.radar.corridor_lookahead_m), 100.0, 1);
         (cells, Some(rem), ctx.config.radar.corridor_lookahead_m)
@@ -1145,46 +1233,49 @@ async fn poll_corridor_traffic<S: EventSink>(
         return;
     }
 
+    // Avoid firing duplicate Valhalla baseline + detour evaluations when the cached
+    // traffic report has not refreshed since the last tick.
+    if report.fetched_at > 0 && report.fetched_at == state.last_traffic_detour_report_ts {
+        return;
+    }
+    state.last_traffic_detour_report_ts = report.fetched_at;
+
     let Some(&(dest_lat, dest_lon)) = rem.last() else {
         return;
     };
 
     let exclude_pts: Vec<(f64, f64)> = hazards.iter().map(|&(lat, lon, _)| (lat, lon)).collect();
-    let baseline = ctx
-        .valhalla
-        .route(&RouteRequest {
-            waypoints: vec![
-                RouteWaypoint::break_pt(fix.lat, fix.lon),
-                RouteWaypoint::break_pt(dest_lat, dest_lon),
-            ],
-            vehicle,
-            alternates: 0,
-            exclude_locations: Vec::new(),
-            exclude_polygons: Vec::new(),
-            after_sunset: false,
-            route_prefs: Vec::new(),
-        })
-        .await
-        .ok()
-        .and_then(|v| v.into_iter().next());
+    let baseline_req = RouteRequest {
+        waypoints: vec![
+            RouteWaypoint::break_pt(fix.lat, fix.lon),
+            RouteWaypoint::break_pt(dest_lat, dest_lon),
+        ],
+        vehicle,
+        alternates: 0,
+        exclude_locations: Vec::new(),
+        exclude_polygons: Vec::new(),
+        after_sunset: false,
+        route_prefs: Vec::new(),
+    };
+    let detour_req = RouteRequest {
+        waypoints: vec![
+            RouteWaypoint::break_pt(fix.lat, fix.lon),
+            RouteWaypoint::break_pt(dest_lat, dest_lon),
+        ],
+        vehicle,
+        alternates: 0,
+        exclude_locations: exclude_pts,
+        exclude_polygons: Vec::new(),
+        after_sunset: false,
+        route_prefs: Vec::new(),
+    };
 
-    let detour = ctx
-        .valhalla
-        .route(&RouteRequest {
-            waypoints: vec![
-                RouteWaypoint::break_pt(fix.lat, fix.lon),
-                RouteWaypoint::break_pt(dest_lat, dest_lon),
-            ],
-            vehicle,
-            alternates: 0,
-            exclude_locations: exclude_pts,
-            exclude_polygons: Vec::new(),
-            after_sunset: false,
-            route_prefs: Vec::new(),
-        })
-        .await
-        .ok()
-        .and_then(|v| v.into_iter().next());
+    let (baseline_res, detour_res) = tokio::join!(
+        ctx.valhalla.route(&baseline_req),
+        ctx.valhalla.route(&detour_req),
+    );
+    let baseline = baseline_res.ok().and_then(|v| v.into_iter().next());
+    let detour = detour_res.ok().and_then(|v| v.into_iter().next());
 
     if let (Some(base), Some(alt)) = (baseline, detour) {
         // Estimate jammed baseline time vs alternate; emit HAZARD_ALERT if alternate saves > 5 min.

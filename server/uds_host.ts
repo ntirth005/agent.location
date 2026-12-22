@@ -5,6 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { startValhallaBridge, type ValhallaBridgeHandle } from './valhalla_bridge';
+import { EmbeddedLocationDaemon } from './ts_locationd';
 import {
   DEFAULT_INDIA_POIS,
   ensureIndiaPlaceInLocationDb,
@@ -70,6 +71,7 @@ export class SaiyUdsHost {
 
   private valhalla: ValhallaBridgeHandle | null = null;
   private locationdProc: ChildProcess | null = null;
+  private embeddedDaemon: EmbeddedLocationDaemon | null = null;
   private agentServer: net.Server | null = null;
   private boardServer: net.Server | null = null;
 
@@ -205,30 +207,41 @@ queue_capacity = 1000
 `;
     fs.writeFileSync(configPath, configToml, 'utf8');
 
-    // 4. Spawn the REAL compiled Rust locationd binary.
+    // 4. Spawn the compiled Rust locationd binary when available; otherwise boot the
+    //    embedded TypeScript locationd daemon over the same real Unix domain sockets.
     const binPath = path.resolve(process.cwd(), 'target/debug/locationd');
-    if (!fs.existsSync(binPath)) {
-      throw new Error(
-        `Compiled Rust binary not found at ${binPath}. Run 'cargo build --bin locationd' first.`,
+    if (fs.existsSync(binPath)) {
+      this.locationdProc = spawn(binPath, ['--config', configPath], {
+        env: { ...process.env, RUST_LOG: 'info' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      this.locationdProc.stderr?.on('data', (chunk: Buffer) => {
+        const msg = chunk.toString('utf8').trim();
+        if (msg) console.error(`[locationd] ${msg}`);
+      });
+      this.locationdProc.stdout?.on('data', (chunk: Buffer) => {
+        const msg = chunk.toString('utf8').trim();
+        if (msg) console.log(`[locationd] ${msg}`);
+      });
+
+      // 5. Wait until location.sock is bound and healthy.
+      await this.waitForSocket(this.locationSockPath, 10_000);
+    } else {
+      console.log(
+        `[SaiyUdsHost] Rust binary not found at ${binPath}; starting embedded TypeScript locationd over UDS`,
       );
+      this.embeddedDaemon = new EmbeddedLocationDaemon({
+        dbPath: this.dbPath,
+        locationSockPath: this.locationSockPath,
+        agentSockPath: this.agentSockPath,
+        boardSockPath: this.boardSockPath,
+        httpPort: this.httpPort,
+        bearerToken: this.bearerToken,
+        valhallaUrl: this.valhalla.url,
+      });
+      await this.embeddedDaemon.start();
     }
-
-    this.locationdProc = spawn(binPath, ['--config', configPath], {
-      env: { ...process.env, RUST_LOG: 'info' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    this.locationdProc.stderr?.on('data', (chunk: Buffer) => {
-      const msg = chunk.toString('utf8').trim();
-      if (msg) console.error(`[locationd] ${msg}`);
-    });
-    this.locationdProc.stdout?.on('data', (chunk: Buffer) => {
-      const msg = chunk.toString('utf8').trim();
-      if (msg) console.log(`[locationd] ${msg}`);
-    });
-
-    // 5. Wait until location.sock is bound and healthy.
-    await this.waitForSocket(this.locationSockPath, 10_000);
 
     // 6. Perform real Saiy agent.describe handshake over location.sock.
     const describeReply = await this.sendLocationSock({ op: 'agent.describe', v: 1 });
@@ -707,6 +720,10 @@ queue_capacity = 1000
   }
 
   async stop(): Promise<void> {
+    if (this.embeddedDaemon) {
+      await this.embeddedDaemon.stop();
+      this.embeddedDaemon = null;
+    }
     if (this.locationdProc && !this.locationdProc.killed) {
       this.locationdProc.kill('SIGTERM');
       this.locationdProc = null;

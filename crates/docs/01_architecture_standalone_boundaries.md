@@ -61,13 +61,13 @@ impl LocationEngine {
     /// Deterministic <1ms Venn set-diff + H3 overlap + peak-divergence comparison between two cached candidates.
     pub async fn compare_candidates(
         &self,
-        req: CompareCandidatesRequest,
-    ) -> Result<CandidateComparison, EngineError>;
+        req: PlanCompareRequest,
+    ) -> Result<PlanCompareResult, EngineError>;
 
     /// Activates/returns a cached route candidate (r1/r2/r3) by plan_id without re-routing.
     pub async fn select_candidate(
         &self,
-        req: SelectCandidateRequest,
+        req: PlanSelectRequest,
     ) -> Result<SpatialResult, EngineError>;
 
     /// Resumes an ambiguous planning request using a server-cached disambiguation_token and user choice.
@@ -104,7 +104,7 @@ Use `trait-variant` (`#[trait_variant::make(EventSink: Send)]`) so background ta
 ```rust
 #[trait_variant::make(EventSink: Send)]
 pub trait LocalEventSink: Sync + 'static {
-    /// Proactive alert (CORRIDOR_MATCH, HAZARD_ALERT, TRIP_INFERRED, GEOFENCE_ACTION, NAVIGATION_CUE).
+    /// Proactive alert (CORRIDOR_MATCH, HAZARD_ALERT, TRIP_INFERRED, GEOFENCE_ACTION, NAVIGATION_CUE, OFF_ROUTE).
     async fn emit_alert(&self, alert: SpatialAlert);
 
     /// Retracts a previously emitted pending alert (e.g., user drove past the shop or turn).
@@ -116,14 +116,15 @@ pub trait LocalEventSink: Sync + 'static {
 ```
 In standalone mode, wire a `CompositeSink` that writes every alert to:
 1. Structured `tracing` logs (human-readable terminal output),
-2. An in-memory bounded ring buffer (`VecDeque<SpatialAlert>`, capacity 100) queryable via `GET /v1/events`, and
-3. An optional HTTP webhook URL (`config.events.webhook_url`) if configured.
+2. An in-memory bounded ring buffer (`VecDeque<SpatialAlert>`, capacity 100) queryable via `GET /v1/events`,
+3. An optional HTTP webhook URL (`config.events.webhook_url`) if configured, and
+4. When `[saiy].enabled = true`, `SaiyEventSink` (`announce`/`ask`/`withdraw_interaction` on `agent.sock` + typed ambient updates on `board.sock`).
 
 ### 2.3 Optional UI / HUD Wrapper Boundary
 The `location` crate and `locationd` daemon are strictly **headless by design** (zero bundled UI framework, map renderer, or browser runtime). Instead, the engine exposes structured navigation state so any optional external UI/HUD wrapper (mobile screen, web HUD, handlebar display, or voice assistant) can render live guidance without modifying the Rust core:
-* **Route Geometry & Maneuvers:** `SpatialResult` returns `encoded_polyline6` plus structured `maneuvers` (`direction`, `instruction`, `street_name`, `lat`/`lon`, `length_m`, `recommended_turn_speed_kph`).
-* **Live Turn-Ahead State:** `GET /v1/snapshot` (and `EventSink::publish_ambient`) includes `next_turn` (`UpcomingTurn`) with live distance, ETA, braking distance, deceleration advisory, wet-road margin flag, and back-to-back `then_direction`.
-* **Event Stream:** `GET /v1/events` (and optional webhook) delivers timed `NAVIGATION_CUE`, `CORRIDOR_MATCH`, `HAZARD_ALERT`, and `GEOFENCE_ACTION` events with concise `spoken_brief` strings.
+* **Route Geometry & Maneuvers:** `SpatialResult` returns `encoded_polyline6`, structured `maneuvers` (`direction`, `instruction`, `street_name`, `lat`/`lon`, `length_m`, `recommended_turn_speed_kph`), optional `plan_id` + `candidates` (`RouteCandidateSummary`), and optional stationary `disambiguation` prompts.
+* **Live Turn-Ahead & Stop State:** `GET /v1/snapshot` (and `EventSink::publish_ambient`) includes `next_turn` (`UpcomingTurn`) and `next_stop` (`UpcomingStop`) with live distance, dynamic remaining `eta_min`, braking distance, deceleration advisory, wet-road margin flag, and back-to-back `then_direction`.
+* **Event Stream:** `GET /v1/events` (and optional webhook / Saiy `agent.sock`) delivers timed `NAVIGATION_CUE`, `OFF_ROUTE`, `CORRIDOR_MATCH`, `HAZARD_ALERT`, and `GEOFENCE_ACTION` events with concise `spoken_brief` strings.
 
 ---
 
@@ -138,76 +139,75 @@ All architectural choices **MUST** stay within these bounds on a 16 GB RAM, 4–
 | **SQLite + H3 DB** | 16 MB cache cap | 32 MB cap | < 5 ms | Negligible | **None (0)** |
 
 ### Mandatory Memory Hygiene Rules
-* SQLite `PRAGMA cache_size = -16384;` (16 MiB cap) and `PRAGMA journal_mode = WAL;`.
+* SQLite `PRAGMA cache_size = -16384;` (16 MiB cap), `PRAGMA journal_mode = WAL;`, `PRAGMA temp_store = MEMORY;`, and `prepare_cached` on hot-path SQL queries.
 * Cap Tokio worker threads via explicit `tokio::runtime::Builder::new_multi_thread().worker_threads(config.runtime.worker_threads)` (default `2`).
-* Never load full `osm_pois` into RAM; query strictly by indexed `h3_res9` / `h3_res10` integer keys.
-* Bound the live telemetry breadcrumb ring buffer to **500 GPS fixes** and the in-memory event ring buffer to **100 alerts**.
+* Never load full `osm_pois` or `osm_roads` into RAM; query strictly via indexed `h3_res9` / `h3_res10`, SQLite 2D R-Tree (`osm_roads_rtree`), and FTS5 / trigram FTS5 virtual tables.
+* Bound runtime memory caches: live telemetry breadcrumb ring buffer (**500 fixes**), event ring buffer (**100 alerts**), `PlanCache` (**32 plans**, 15 min TTL), `DisambiguationCache` (5 min TTL), and write-invalidated in-memory snapshots of active watches, geofence rules, and H3 Res 10 locality lookups.
 
 ---
 
 ## 4. Single-Crate Directory Layout
 
 ```text
-location/
-├── Cargo.toml
-├── docker-compose.yml            # Local Valhalla (no elevation, 2 threads)
+├── Cargo.toml                        # Single crate `location` (lib + locationd + osm_ingest + 10 integration tests)
+├── docker-compose.yml                # Local Valhalla (no elevation, 2 threads)
 ├── config.example.toml
-├── docs/                         # These 6 specification documents
-├── src/
-│   ├── lib.rs                    # Public re-exports (LocationEngine, ports, types)
-│   ├── main.rs                   # Loads config, builds LocationEngine + CompositeSink, serves Axum
-│   ├── config.rs                 # TOML + env-var configuration loader
-│   ├── ports.rs                  # EventSink trait + EngineError
-│   ├── types.rs                  # SpatialIntent, SpatialResult, MemoryMutation, SpatialAlert, TelemetryFix
-│   ├── sinks.rs                  # Standalone sinks: tracing logger, ring buffer, optional webhook POST
-│   ├── agent_link.rs             # Saiy UDS agent_link server (location.sock, SO_PEERCRED, AgentCard, idempotency)
-│   ├── saiy_sink.rs              # Saiy EventSink adapter (announce/ask/withdraw_interaction to agent.sock)
-│   ├── board.rs                  # Thin Saiy board.sock client (typed [namespaces.location] keys only)
-│   ├── http_api.rs               # Axum 0.8 local control API (/v1/execute, /v1/memory, /v1/watches, /v1/events)
-│   ├── telemetry.rs              # Axum 0.8 mobile GPS/IMU intake (POST /v1/telemetry + WebSocket)
-│   ├── memory/                   # Modular SQLite WAL store (H3 + R-Tree + FTS5 trigram)
-│   │   ├── mod.rs                # WAL pool, capability probe, H3 helpers
-│   │   ├── schema.rs             # DDL for osm_pois, osm_roads, osm_areas, osm_junctions, private_overlay, history
-│   │   ├── pois.rs               # POI H3/bbox/FTS5 queries
-│   │   ├── roads.rs              # Linear road polyline6 + R-Tree corridor/proximity queries
-│   │   ├── areas.rs              # Neighborhood polygons + chowk/junction lookups
-│   │   ├── overlay.rs            # Private overlay aliases, notes, exclusions, geofences, watches
-│   │   └── history.rs            # habit_trips, trip_log, edge_speed_history, regret_log, caches
-│   ├── routing_backend/          # Pluggable offline routing backend trait (config [routing].engine)
-│   │   ├── mod.rs                # RoutingBackend trait, RouteWaypoint (kind + radius_m), RoutePreference
-│   │   ├── valhalla.rs           # Default offline Valhalla HTTP client + precision-6 polyline codec
-│   │   ├── graphhopper.rs        # Optional offline GraphHopper adapter
-│   │   └── ors.rs                # Optional offline OpenRouteService adapter
-│   ├── executor/                 # Modular 7-stage Unified Spatial Planning Pipeline
-│   │   ├── mod.rs                # LocationEngine struct, runtime state, execute/compare/select/disambiguate dispatch
-│   │   ├── normalize.rs          # Indian road/place abbreviation expansion, phonetic/fuzzy match, strict number lock
-│   │   ├── grounding.rs          # Multi-index entity grounding + ambiguity confidence check
-│   │   ├── context.rs            # Unified ConstraintContext (overlay + rain + traffic + night + fuel + avoid_places)
-│   │   ├── via.rs                # Typed ViaKind (Road, Junction, Area, LandmarkRoad) + Ring Road segment stitching
-│   │   ├── avoid.rs              # Corridor-clipped avoid polygons/points + iterative bypass retry
-│   │   ├── search.rs             # Radial search_nearby, isochrone prism, prefix/suffix corridor stop selection
-│   │   ├── routing.rs            # Parallel multi-profile synthesis, post-route compliance verifier, ETA/fuel
-│   │   ├── loops.rs              # Round-trip & calibrated target_distance_km loop generator
-│   │   ├── scoring.rs            # Multi-objective scorer + Venn set-diff / H3 overlap / directed Hausdorff diffing
-│   │   └── plan_cache.rs         # Bounded TTL LRU PlanCache (plan_id) & DisambiguationCache (disambiguation_token)
-│   ├── vrp.rs                    # Exact Held-Karp DP with general partial-order prereq_mask + deadlines
-│   ├── navigation.rs             # Speed-adaptive turn-by-turn & deceleration guidance engine
-│   ├── radar.rs                  # Lookahead Radar actor: map-match, H3 corridor, habit inference, watch match, TBT cues
-│   ├── geofence.rs               # Dynamic ETA threshold automations
-│   ├── feeds/
-│   │   ├── mod.rs                # Traits: TrafficProvider, WeatherAqiProvider, WebEnricher, GeocoderProvider
-│   │   ├── traffic.rs            # TomTom/HERE/Mappls corridor poller + SQLite predicted speeds
-│   │   ├── weather_aqi.rs        # Open-Meteo rain hazard + BreathBudget AQI scorer
-│   │   ├── enricher.rs           # Lazy web enricher (SearXNG / Brave / Gemini Search) + 30-day TTL cache
-│   │   └── geocoder.rs           # Optional lazy address geocoder (Noop / Photon / Nominatim) + 30-day SQLite cache
-│   └── bin/
-│       └── osm_ingest.rs         # Pure-Rust .osm.pbf -> SQLite H3 + R-Tree + FTS5 (POIs, roads, areas, junctions)
-└── tests/
-    ├── routing_and_intent_compiler.rs # Vague human path suite, compliance, Venn diff, PlanCache, Disambiguation
-    ├── turn_by_turn_speed_guidance.rs # Braking envelope, speed/rain deceleration cues & passed-turn withdrawal
-    ├── saiy_agent_link_integration.rs # Saiy location.sock <-> agent.sock + board.sock UDS contract tests
-    └── fixtures/
-        └── sample_trace.json     # Synthetic GPS trace for deterministic radar testing
+└── crates/
+    ├── docs/                         # These 7 specification documents (00..06)
+    └── location/
+        ├── src/
+        │   ├── lib.rs                # Public re-exports (LocationEngine, ports, types, RoutingBackend, plan_cache)
+        │   ├── main.rs               # Loads config, builds LocationEngine + CompositeSink (+ optional Saiy UDS), serves Axum
+        │   ├── config.rs             # TOML + env-var configuration loader
+        │   ├── ports.rs              # EventSink trait + EngineError + deterministic UUIDv5
+        │   ├── types.rs              # SpatialIntent, SpatialResult, PlanCompare/Select, Disambiguation, Alerts, TelemetryFix
+        │   ├── sinks.rs              # Standalone sinks: tracing logger, ring buffer, optional webhook POST
+        │   ├── agent_link.rs         # Saiy UDS agent_link server (location.sock, SO_PEERCRED, AgentCard, idempotency, compact output)
+        │   ├── saiy_sink.rs          # Saiy EventSink adapter (announce/ask/withdraw_interaction to agent.sock)
+        │   ├── board.rs              # Thin Saiy board.sock client (typed [namespaces.location] keys only)
+        │   ├── http_api.rs           # Axum 0.8 local control API (/v1/execute, /v1/plan/*, /v1/memory, /v1/watches, /v1/events)
+        │   ├── telemetry.rs          # Axum 0.8 mobile GPS/IMU intake (POST /v1/telemetry + WebSocket)
+        │   ├── valhalla.rs           # RoutingBackend trait + Valhalla HTTP client + precision-6 polyline codec
+        │   ├── memory/               # Modular SQLite WAL store (H3 + R-Tree + FTS5 + trigram FTS5)
+        │   │   ├── mod.rs            # WAL pool, DDL + idempotent index/R-Tree/trigram migration & backfill, H3 helpers
+        │   │   ├── pois.rs           # POI H3/bbox/FTS5/trigram + locality/landmark queries
+        │   │   ├── roads.rs          # Linear road polyline6 + R-Tree bbox/bridge + FTS5/trigram queries
+        │   │   ├── overlay.rs        # Private overlay aliases, notes, exclusions, geofences, watches
+        │   │   └── history.rs        # habit_trips, trip_log, edge_speed_history, regret_log, web/geocode caches
+        │   ├── executor/             # Modular Spatial Planning Pipeline
+        │   │   ├── mod.rs            # LocationEngine struct, runtime caches, total_plan_budget_ms, execute/compare/select/disambiguate/resolve_alert
+        │   │   ├── normalize.rs      # Indian road/place abbreviation expansion, fuzzy match, strict number lock
+        │   │   ├── via.rs            # Typed ViaKind (Road, Junction, Area, LandmarkRoad) + corridor segment stitching
+        │   │   ├── avoid.rs          # Corridor-clipped avoid polygons/points + iterative bypass retry
+        │   │   ├── search.rs         # Radial search_nearby, concurrent isochrone prism, concurrent corridor stop selection & enrichment
+        │   │   ├── routing.rs        # Concurrent multi-profile synthesis, stationary disambiguation, post-route compliance, ETA/fuel
+        │   │   ├── loops.rs          # Round-trip & calibrated target_distance_km loop generator
+        │   │   └── plan_cache.rs     # Bounded TTL LRU PlanCache, DisambiguationCache & <1ms Venn/H3/divergence comparison
+        │   ├── vrp.rs                # Exact Held-Karp DP with general partial-order prereq_mask + deadlines
+        │   ├── navigation.rs         # Windowed O(1) polyline projection, dynamic ETA, speed-adaptive turn guidance & 2-tick off-route detection
+        │   ├── radar.rs              # Lookahead Radar actor: map-match, cached watches/locality, habit inference, watch match, TBT/off-route cues
+        │   ├── geofence.rs           # Cached rules + batched 1:N Valhalla matrix ETA threshold automations
+        │   ├── feeds/
+        │   │   ├── mod.rs            # Traits: TrafficProvider, WeatherAqiProvider, WebEnricher, GeocoderProvider
+        │   │   ├── traffic.rs        # Parallel TomTom/HERE/Mappls corridor poller + SQLite predicted speeds + cache eviction
+        │   │   ├── weather_aqi.rs    # Open-Meteo rain hazard + H3 Res 7 deduplicated concurrent AQI batching + negative backoff
+        │   │   ├── enricher.rs       # Lazy web enricher (Offline / SearXNG / Brave / Gemini Search) + 30-day TTL cache
+        │   │   └── geocoder.rs       # Optional lazy address geocoder (Noop / Photon / Nominatim) + 30-day SQLite cache
+        │   └── bin/
+        │       └── osm_ingest.rs     # Pure-Rust .osm.pbf -> SQLite H3 + R-Tree + FTS5/trigram (POIs & named roads)
+        └── tests/
+            ├── memory_and_ports.rs
+            ├── routing_and_intent_compiler.rs
+            ├── path_robustness_suite.rs
+            ├── http_api_and_telemetry.rs
+            ├── radar_and_external_feeds.rs
+            ├── vrp_and_isochrone_prism.rs
+            ├── sensors_aqi_and_geofences.rs
+            ├── turn_by_turn_speed_guidance.rs
+            ├── saiy_agent_link_integration.rs
+            ├── performance_and_plan_upgrades.rs
+            └── fixtures/
+                └── sample_trace.json # Synthetic GPS trace for deterministic radar testing
 ```
 
 ---
@@ -236,6 +236,8 @@ habit_confidence_threshold = 0.75
 poi_cooldown_min = 45
 fuel_range_km = 250.0
 fuel_reserve_km = 40.0
+off_route_threshold_m = 75.0
+off_route_consecutive_ticks = 2
 
 [events]
 ring_buffer_capacity = 100
@@ -263,47 +265,33 @@ user_agent = "locationd/0.1 (local-personal-assistant)"
 cache_ttl_days = 30
 request_timeout_ms = 2000
 
-[routing]
-engine = "valhalla"                        # "valhalla" | "graphhopper" | "ors"
-endpoint_url = "http://127.0.0.1:8002"
-timeout_ms = 1500
-parallel_profiles_max = 3                  # Concurrent candidate route calls
-max_avoid_retries = 2                      # Iterative re-route passes when an avoided road is touched
-max_exclude_locations = 50                 # Router hard cap
-avoid_buffer_m = 25.0                      # Half-width of road exclusion polygon strip
-area_via_radius_m = 350                    # Snap radius for neighborhood pass-throughs
-junction_via_radius_m = 45                 # Snap radius for chowk/junction pass-throughs
-loop_calibration_retries = 2               # Scaling passes for target_distance_km loops
-loop_distance_tolerance_pct = 20.0
-total_plan_budget_ms = 3500                # End-to-end Tokio deadline per planning call
-plan_cache_capacity = 64
-plan_cache_ttl_s = 900                     # 15 min TTL for plan_id / r1..r3
-disambiguation_ttl_s = 600                 # 10 min TTL for disambiguation_token
+[saiy]
+enabled = false                            # Enable Saiy agent_link (location.sock <-> agent.sock) + board.sock
+runtime_dir = ""                           # Override runtime dir; default: $SAIY_RUNTIME_DIR -> $XDG_RUNTIME_DIR/saiy -> /tmp/saiy_uid_<uid>
+socket_name = "location.sock"
+pid_file = "location.pid"
+agent_socket = "agent.sock"
+board_socket = "board.sock"
+queue_capacity = 1000
 
-[spatial_index]
-enable_rtree = true                        # SQLite R-Tree for osm_roads & osm_areas (auto-fallback if unavailable)
-enable_trigram_fts = true                  # Substring/typo-tolerant FTS5
-max_fuzzy_edit_distance = 1                # Bounded edit distance on non-numeric tokens >= 4 chars
-ingest_road_classes = ["motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential", "living_street"]
-overpass_fallback_enabled = false          # Optional live Overpass road/area hydration on offline DB miss
-overpass_url = "https://overpass-api.de/api/interpreter"
-overpass_timeout_ms = 3500
+[routing]
+total_plan_budget_ms = 3500                # End-to-end latency budget for planning intents
+parallel_profiles_max = 3                  # Max route profiles synthesized concurrently
+plan_cache_capacity = 32                   # Bounded in-memory PlanCache slots
+plan_cache_ttl_s = 900                     # PlanCache TTL in seconds (15 min)
+disambiguation_ttl_s = 300                 # Stationary disambiguation token TTL (5 min)
+clarification_confidence_gap = 0.15        # Score gap below which stationary requests ask for disambiguation
 
 [scoring]
-weight_duration = 1.0
-weight_distance = 0.15
-weight_turn_count = 0.25                   # Boosted when route_prefs includes "fewer_turns"
-weight_road_class = 0.40                   # Boosted when route_prefs includes "main_roads" / "wide_roads"
-weight_lighting = 0.35                     # Boosted after sunset or "well_lit"
-weight_aqi = 0.05
-weight_overlay = 0.05
-clarification_confidence_gap = 0.15        # Pause to clarify only when top-2 candidates are tied & stationary
+max_candidates = 3                         # Max route candidates returned and cached per plan
+
+[spatial_index]
+enable_rtree = true                        # Use SQLite R-Tree 2D spatial index for road bbox queries
+enable_trigram_fts = true                  # Use trigram FTS5 fallback for typo/substring search
 
 [agent_output]
-max_candidates = 3
-include_candidate_polylines = false        # Omit alternate polylines on agent_link to prevent LLM context bloat
-max_roads_in_summary = 8
-max_maneuvers_in_agent_brief = 8
+max_maneuvers_in_agent_brief = 8           # Cap maneuvers returned over Saiy UDS agent link
+include_candidate_polylines = false        # Omit raw candidate polylines on UDS agent link
 ```
 
 ---

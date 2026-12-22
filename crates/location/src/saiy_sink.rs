@@ -347,6 +347,7 @@ pub fn build_agent_interaction_envelope(alert: &SpatialAlert) -> (String, Value)
         let default_options: Vec<Value> = match alert.event {
             AlertEventType::CorridorMatch => vec![json!("Yes, add stop"), json!("No, skip")],
             AlertEventType::HazardAlert => vec![json!("Yes, reroute"), json!("Keep current")],
+            AlertEventType::OffRoute => vec![json!("Yes, reroute"), json!("Keep going")],
             AlertEventType::GeofenceAction => vec![json!("Approve"), json!("Dismiss")],
             _ => vec![json!("Yes"), json!("No")],
         };

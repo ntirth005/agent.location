@@ -13,23 +13,22 @@ impl MemoryStore {
     ) -> Result<Option<WebCacheEntry>, EngineError> {
         let id = osm_id.to_string();
         self.read_async(move |conn| {
-            conn.query_row(
+            let mut stmt = conn.prepare_cached(
                 "SELECT osm_id, open_hours, rating, phone, summary_json, source_url, fetched_at, expires_at
                  FROM web_cache WHERE osm_id = ?1 AND expires_at > ?2",
-                params![id, now_unix],
-                |r| {
-                    Ok(WebCacheEntry {
-                        osm_id: r.get(0)?,
-                        open_hours: r.get(1)?,
-                        rating: r.get(2)?,
-                        phone: r.get(3)?,
-                        summary_json: r.get(4)?,
-                        source_url: r.get(5)?,
-                        fetched_at: r.get(6)?,
-                        expires_at: r.get(7)?,
-                    })
-                },
-            )
+            )?;
+            stmt.query_row(params![id, now_unix], |r| {
+                Ok(WebCacheEntry {
+                    osm_id: r.get(0)?,
+                    open_hours: r.get(1)?,
+                    rating: r.get(2)?,
+                    phone: r.get(3)?,
+                    summary_json: r.get(4)?,
+                    source_url: r.get(5)?,
+                    fetched_at: r.get(6)?,
+                    expires_at: r.get(7)?,
+                })
+            })
             .optional()
             .map_err(Into::into)
         })
@@ -65,22 +64,21 @@ impl MemoryStore {
     ) -> Result<Option<GeocodeCacheEntry>, EngineError> {
         let q = query.trim().to_lowercase();
         self.read_async(move |conn| {
-            conn.query_row(
+            let mut stmt = conn.prepare_cached(
                 "SELECT query_norm, display_name, locality, lat, lon, fetched_at, expires_at
                  FROM geocode_cache WHERE query_norm = ?1 AND expires_at > ?2",
-                params![q, now_unix],
-                |r| {
-                    Ok(GeocodeCacheEntry {
-                        query_norm: r.get(0)?,
-                        display_name: r.get(1)?,
-                        locality: r.get(2)?,
-                        lat: r.get(3)?,
-                        lon: r.get(4)?,
-                        fetched_at: r.get(5)?,
-                        expires_at: r.get(6)?,
-                    })
-                },
-            )
+            )?;
+            stmt.query_row(params![q, now_unix], |r| {
+                Ok(GeocodeCacheEntry {
+                    query_norm: r.get(0)?,
+                    display_name: r.get(1)?,
+                    locality: r.get(2)?,
+                    lat: r.get(3)?,
+                    lon: r.get(4)?,
+                    fetched_at: r.get(5)?,
+                    expires_at: r.get(6)?,
+                })
+            })
             .optional()
             .map_err(Into::into)
         })
@@ -169,29 +167,32 @@ impl MemoryStore {
         weekday_bit: i64,
     ) -> Result<Vec<HabitTrip>, EngineError> {
         self.read_async(move |conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT trip_id, origin_h3_8, dest_h3_8, dest_label, weekday_mask, time_bucket,
                         h3_res9_path, trip_count, last_seen_at
                  FROM habit_trips
                  WHERE origin_h3_8 = ?1
-                   AND ABS(time_bucket - ?2) <= 2
-                   AND (weekday_mask & ?3) != 0",
+                   AND time_bucket BETWEEN ?2 AND ?3
+                   AND (weekday_mask & ?4) != 0",
             )?;
-            let rows = stmt.query_map(params![origin_h3_8, time_bucket, weekday_bit], |r| {
-                let raw_path: String = r.get(6)?;
-                let path: Vec<String> = serde_json::from_str(&raw_path).unwrap_or_default();
-                Ok(HabitTrip {
-                    trip_id: r.get(0)?,
-                    origin_h3_8: r.get(1)?,
-                    dest_h3_8: r.get(2)?,
-                    dest_label: r.get(3)?,
-                    weekday_mask: r.get(4)?,
-                    time_bucket: r.get(5)?,
-                    h3_res9_path: path,
-                    trip_count: r.get(7)?,
-                    last_seen_at: r.get(8)?,
-                })
-            })?;
+            let rows = stmt.query_map(
+                params![origin_h3_8, time_bucket - 2, time_bucket + 2, weekday_bit],
+                |r| {
+                    let raw_path: String = r.get(6)?;
+                    let path: Vec<String> = serde_json::from_str(&raw_path).unwrap_or_default();
+                    Ok(HabitTrip {
+                        trip_id: r.get(0)?,
+                        origin_h3_8: r.get(1)?,
+                        dest_h3_8: r.get(2)?,
+                        dest_label: r.get(3)?,
+                        weekday_mask: r.get(4)?,
+                        time_bucket: r.get(5)?,
+                        h3_res9_path: path,
+                        trip_count: r.get(7)?,
+                        last_seen_at: r.get(8)?,
+                    })
+                },
+            )?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row?);
@@ -210,30 +211,33 @@ impl MemoryStore {
         observed_kph: f64,
     ) -> Result<f64, EngineError> {
         let clamped_kph = observed_kph.clamp(1.0, 160.0);
-        self.write_async(move |conn| {
-            let prev: Option<(f64, i64)> = conn
-                .query_row(
-                    "SELECT ewma_kph, sample_count FROM edge_speed_history
-                     WHERE way_id = ?1 AND day_of_week = ?2 AND slot_5min = ?3",
-                    params![way_id, day_of_week, slot_5min],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
+        let new_ewma = self
+            .write_async(move |conn| {
+                let prev: Option<(f64, i64)> = conn
+                    .query_row(
+                        "SELECT ewma_kph, sample_count FROM edge_speed_history
+                         WHERE way_id = ?1 AND day_of_week = ?2 AND slot_5min = ?3",
+                        params![way_id, day_of_week, slot_5min],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
 
-            let (new_ewma, new_count) = match prev {
-                Some((prev_kph, cnt)) => (0.25 * clamped_kph + 0.75 * prev_kph, cnt + 1),
-                None => (clamped_kph, 1),
-            };
+                let (new_ewma, new_count) = match prev {
+                    Some((prev_kph, cnt)) => (0.25 * clamped_kph + 0.75 * prev_kph, cnt + 1),
+                    None => (clamped_kph, 1),
+                };
 
-            conn.execute(
-                "INSERT OR REPLACE INTO edge_speed_history
-                 (way_id, day_of_week, slot_5min, ewma_kph, sample_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![way_id, day_of_week, slot_5min, new_ewma, new_count],
-            )?;
-            Ok(new_ewma)
-        })
-        .await
+                conn.execute(
+                    "INSERT OR REPLACE INTO edge_speed_history
+                     (way_id, day_of_week, slot_5min, ewma_kph, sample_count)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![way_id, day_of_week, slot_5min, new_ewma, new_count],
+                )?;
+                Ok(new_ewma)
+            })
+            .await?;
+        self.invalidate_global_speed_cache();
+        Ok(new_ewma)
     }
 
     /// Estimate a congestion duration multiplier for a given `(day_of_week, slot_5min)` compared
@@ -243,23 +247,32 @@ impl MemoryStore {
         day_of_week: i64,
         slot_5min: i64,
     ) -> Result<f64, EngineError> {
+        let cached_global = self.cached_global_speed_avg();
+        let store = self.clone();
         self.read_async(move |conn| {
-            let slot_avg: Option<f64> = conn
+            let mut slot_stmt = conn.prepare_cached(
+                "SELECT AVG(ewma_kph) FROM edge_speed_history
+                 WHERE day_of_week = ?1 AND slot_5min BETWEEN ?2 AND ?3",
+            )?;
+            let slot_avg: Option<f64> = slot_stmt
                 .query_row(
-                    "SELECT AVG(ewma_kph) FROM edge_speed_history
-                     WHERE day_of_week = ?1 AND ABS(slot_5min - ?2) <= 2",
-                    params![day_of_week, slot_5min],
+                    params![day_of_week, slot_5min - 2, slot_5min + 2],
                     |r| r.get(0),
                 )
                 .optional()?
                 .flatten();
 
-            let global_avg: Option<f64> = conn
-                .query_row("SELECT AVG(ewma_kph) FROM edge_speed_history", [], |r| {
-                    r.get(0)
-                })
-                .optional()?
-                .flatten();
+            let global_avg = match cached_global {
+                Some(cached) => cached,
+                None => {
+                    let mut global_stmt =
+                        conn.prepare_cached("SELECT AVG(ewma_kph) FROM edge_speed_history")?;
+                    let fresh: Option<f64> =
+                        global_stmt.query_row([], |r| r.get(0)).optional()?.flatten();
+                    store.set_cached_global_speed_avg(fresh);
+                    fresh
+                }
+            };
 
             match (slot_avg, global_avg) {
                 (Some(slot), Some(global)) if slot > 1.0 && global > 1.0 => {
@@ -334,16 +347,15 @@ impl MemoryStore {
         let veh = vehicle.to_string();
         let chash = corridor_hash.to_string();
         self.read_async(move |conn| {
-            let avg: Option<f64> = conn
-                .query_row(
-                    "SELECT AVG(ratio) FROM (
-                        SELECT ratio FROM regret_log
-                        WHERE vehicle = ?1 AND corridor_hash = ?2
-                        ORDER BY recorded_at DESC LIMIT 20
-                     )",
-                    params![veh, chash],
-                    |r| r.get(0),
-                )
+            let mut stmt = conn.prepare_cached(
+                "SELECT AVG(ratio) FROM (
+                    SELECT ratio FROM regret_log
+                    WHERE vehicle = ?1 AND corridor_hash = ?2
+                    ORDER BY recorded_at DESC LIMIT 20
+                 )",
+            )?;
+            let avg: Option<f64> = stmt
+                .query_row(params![veh, chash], |r| r.get(0))
                 .optional()?
                 .flatten();
             Ok(avg.unwrap_or(1.0).clamp(0.7, 2.0))
@@ -385,7 +397,7 @@ impl MemoryStore {
     ) -> Result<Vec<TripLogEntry>, EngineError> {
         let lim = limit.clamp(1, 200) as i64;
         self.read_async(move |conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT trip_id, vehicle, origin_label, dest_label, origin_lat, origin_lon,
                         dest_lat, dest_lon, started_at, ended_at, duration_s, distance_km
                  FROM trip_log

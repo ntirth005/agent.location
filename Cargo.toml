@@ -52,6 +52,10 @@ path = "crates/location/tests/vrp_and_isochrone_prism.rs"
 name = "path_robustness_suite"
 path = "crates/location/tests/path_robustness_suite.rs"
 
+[[test]]
+name = "performance_and_plan_upgrades"
+path = "crates/location/tests/performance_and_plan_upgrades.rs"
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }

@@ -221,12 +221,31 @@ impl WeatherAqiProvider for AnyWeatherAqiProvider {
     }
 }
 
+const NEGATIVE_BACKOFF_S: i64 = 60;
+
+#[derive(Debug, Clone, Copy)]
+struct TimedCacheEntry<T> {
+    value: Option<T>,
+    fetched_at: i64,
+}
+
+impl<T: Copy> TimedCacheEntry<T> {
+    fn is_fresh(&self, now: i64, positive_ttl_s: i64) -> bool {
+        let ttl = if self.value.is_some() {
+            positive_ttl_s
+        } else {
+            NEGATIVE_BACKOFF_S
+        };
+        (now - self.fetched_at) < ttl
+    }
+}
+
 /// Cached Open-Meteo Weather (15-min H3 Res 6) and Air Quality (30-min H3 Res 7) service.
 pub struct CachedWeatherAqiService {
     provider: AnyWeatherAqiProvider,
     rain_flood_threshold_mm_hr: f64,
-    weather_cache: RwLock<HashMap<i64, WeatherSnapshot>>,
-    aqi_cache: RwLock<HashMap<i64, AqiSnapshot>>,
+    weather_cache: RwLock<HashMap<i64, TimedCacheEntry<WeatherSnapshot>>>,
+    aqi_cache: RwLock<HashMap<i64, TimedCacheEntry<AqiSnapshot>>>,
 }
 
 impl CachedWeatherAqiService {
@@ -262,27 +281,59 @@ impl CachedWeatherAqiService {
         let now = Utc::now().timestamp();
 
         if let Ok(guard) = self.weather_cache.read()
-            && let Some(snap) = guard.get(&key)
-            && (now - snap.fetched_at) < WEATHER_CACHE_TTL_S
+            && let Some(entry) = guard.get(&key)
+            && entry.is_fresh(now, WEATHER_CACHE_TTL_S)
         {
-            return Some(*snap);
+            return entry.value;
         }
 
         let center = LatLng::from(cell);
         match self.provider.fetch_weather(center.lat(), center.lng()).await {
             Ok(snap) => {
-                if let Ok(mut guard) = self.weather_cache.write() {
-                    if guard.len() > 128 {
-                        guard.clear();
-                    }
-                    guard.insert(key, snap);
-                }
+                self.insert_weather_entry(
+                    key,
+                    TimedCacheEntry {
+                        value: Some(snap),
+                        fetched_at: now,
+                    },
+                    now,
+                );
                 Some(snap)
             }
             Err(err) => {
-                warn!(error = %err, "weather fetch failed; degrading gracefully");
+                warn!(error = %err, "weather fetch failed; applying short negative backoff");
+                self.insert_weather_entry(
+                    key,
+                    TimedCacheEntry {
+                        value: None,
+                        fetched_at: now,
+                    },
+                    now,
+                );
                 None
             }
+        }
+    }
+
+    fn insert_weather_entry(
+        &self,
+        key: i64,
+        entry: TimedCacheEntry<WeatherSnapshot>,
+        now: i64,
+    ) {
+        if let Ok(mut guard) = self.weather_cache.write() {
+            if guard.len() >= 128 {
+                guard.retain(|_, v| v.is_fresh(now, WEATHER_CACHE_TTL_S));
+                if guard.len() >= 128 {
+                    let mut by_age: Vec<(i64, i64)> =
+                        guard.iter().map(|(&k, v)| (k, v.fetched_at)).collect();
+                    by_age.sort_by_key(|&(_, ts)| ts);
+                    for (old_k, _) in by_age.into_iter().take(32) {
+                        guard.remove(&old_k);
+                    }
+                }
+            }
+            guard.insert(key, entry);
         }
     }
 
@@ -302,27 +353,142 @@ impl CachedWeatherAqiService {
         let now = Utc::now().timestamp();
 
         if let Ok(guard) = self.aqi_cache.read()
-            && let Some(snap) = guard.get(&key)
-            && (now - snap.fetched_at) < AQI_CACHE_TTL_S
+            && let Some(entry) = guard.get(&key)
+            && entry.is_fresh(now, AQI_CACHE_TTL_S)
         {
-            return Some(*snap);
+            return entry.value;
         }
 
         let center = LatLng::from(cell);
         match self.provider.fetch_aqi(center.lat(), center.lng()).await {
             Ok(snap) => {
-                if let Ok(mut guard) = self.aqi_cache.write() {
-                    if guard.len() > 256 {
-                        guard.clear();
-                    }
-                    guard.insert(key, snap);
-                }
+                self.insert_aqi_entry(
+                    key,
+                    TimedCacheEntry {
+                        value: Some(snap),
+                        fetched_at: now,
+                    },
+                    now,
+                );
                 Some(snap)
             }
             Err(err) => {
-                warn!(error = %err, "AQI fetch failed; degrading gracefully");
+                warn!(error = %err, "AQI fetch failed; applying short negative backoff");
+                self.insert_aqi_entry(
+                    key,
+                    TimedCacheEntry {
+                        value: None,
+                        fetched_at: now,
+                    },
+                    now,
+                );
                 None
             }
+        }
+    }
+
+    /// Deduplicate arbitrary `(lat, lon)` points by H3 Resolution 7 cell and fetch all uncached
+    /// cells concurrently, returning a map keyed by H3 Resolution 7 `i64` cell index.
+    pub async fn get_aqi_batch(&self, points: &[(f64, f64)]) -> HashMap<i64, AqiSnapshot> {
+        let mut results = HashMap::new();
+        if self.provider.is_noop() || points.is_empty() {
+            return results;
+        }
+
+        let now = Utc::now().timestamp();
+        let mut unique_cells: HashMap<i64, (f64, f64)> = HashMap::new();
+        for &(lat, lon) in points {
+            if let Ok(ll) = LatLng::new(lat, lon) {
+                let cell = ll.to_cell(Resolution::Seven);
+                let key = cell_to_i64(cell);
+                unique_cells.entry(key).or_insert_with(|| {
+                    let center = LatLng::from(cell);
+                    (center.lat(), center.lng())
+                });
+            }
+        }
+
+        let mut missing: Vec<(i64, f64, f64)> = Vec::new();
+        if let Ok(guard) = self.aqi_cache.read() {
+            for (key, (clat, clon)) in unique_cells {
+                if let Some(entry) = guard.get(&key)
+                    && entry.is_fresh(now, AQI_CACHE_TTL_S)
+                {
+                    if let Some(snap) = entry.value {
+                        results.insert(key, snap);
+                    }
+                } else {
+                    missing.push((key, clat, clon));
+                }
+            }
+        } else {
+            missing.extend(
+                unique_cells
+                    .into_iter()
+                    .map(|(k, (la, lo))| (k, la, lo)),
+            );
+        }
+
+        if missing.is_empty() {
+            return results;
+        }
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (key, clat, clon) in missing {
+            let provider = self.provider.clone();
+            join_set.spawn(async move {
+                let fetched = provider.fetch_aqi(clat, clon).await;
+                (key, fetched)
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            let Ok((key, fetched)) = res else {
+                continue;
+            };
+            match fetched {
+                Ok(snap) => {
+                    self.insert_aqi_entry(
+                        key,
+                        TimedCacheEntry {
+                            value: Some(snap),
+                            fetched_at: now,
+                        },
+                        now,
+                    );
+                    results.insert(key, snap);
+                }
+                Err(err) => {
+                    warn!(error = %err, "batch AQI fetch failed; applying short negative backoff");
+                    self.insert_aqi_entry(
+                        key,
+                        TimedCacheEntry {
+                            value: None,
+                            fetched_at: now,
+                        },
+                        now,
+                    );
+                }
+            }
+        }
+
+        results
+    }
+
+    fn insert_aqi_entry(&self, key: i64, entry: TimedCacheEntry<AqiSnapshot>, now: i64) {
+        if let Ok(mut guard) = self.aqi_cache.write() {
+            if guard.len() >= 256 {
+                guard.retain(|_, v| v.is_fresh(now, AQI_CACHE_TTL_S));
+                if guard.len() >= 256 {
+                    let mut by_age: Vec<(i64, i64)> =
+                        guard.iter().map(|(&k, v)| (k, v.fetched_at)).collect();
+                    by_age.sort_by_key(|&(_, ts)| ts);
+                    for (old_k, _) in by_age.into_iter().take(64) {
+                        guard.remove(&old_k);
+                    }
+                }
+            }
+            guard.insert(key, entry);
         }
     }
 }

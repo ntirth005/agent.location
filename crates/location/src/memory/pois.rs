@@ -8,7 +8,8 @@ use crate::ports::EngineError;
 use crate::types::{OsmPoi, haversine_m};
 
 use super::{
-    MemoryStore, build_relaxed_fts5_or_query, build_safe_fts5_query, cell_to_i64, i64_to_cell,
+    MemoryStore, build_relaxed_fts5_or_query, build_safe_fts5_query, build_trigram_fts5_query,
+    cell_to_i64, i64_to_cell,
 };
 
 impl MemoryStore {
@@ -129,7 +130,7 @@ impl MemoryStore {
         self.read_async(move |conn| {
             let mut out = Vec::new();
             if categories.is_empty() {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT osm_id, name, category, raw_tags_json, lat, lon, h3_res9, h3_res10
                      FROM osm_pois
                      WHERE lat BETWEEN ?1 AND ?2 AND lon BETWEEN ?3 AND ?4
@@ -177,7 +178,7 @@ impl MemoryStore {
 
     /// Full-text substring/token search over `osm_pois_fts`, optionally filtered by category
     /// and proximity-sorted around `bias` `(lat, lon)`. Automatically relaxes multi-word AND
-    /// queries to core-token OR queries when exact phrase tokens return 0 rows.
+    /// queries to core-token OR queries and trigram FTS5 queries for typo/substring matching.
     pub async fn search_pois_fts(
         &self,
         query: &str,
@@ -186,16 +187,20 @@ impl MemoryStore {
         limit: usize,
     ) -> Result<Vec<OsmPoi>, EngineError> {
         let fts_expr = build_safe_fts5_query(query);
-        if fts_expr.is_empty() {
+        let trigram_expr = build_trigram_fts5_query(query);
+        if fts_expr.is_empty() && trigram_expr.is_empty() {
             return Ok(Vec::new());
         }
         let relaxed_expr = build_relaxed_fts5_or_query(query);
         let lim = limit.clamp(1, 50) as i64;
         self.read_async(move |conn| {
             let run_fts = |expr: &str, cat: Option<&str>| -> rusqlite::Result<Vec<OsmPoi>> {
+                if expr.is_empty() {
+                    return Ok(Vec::new());
+                }
                 let mut rows_out = Vec::new();
                 if let Some(c) = cat {
-                    let mut stmt = conn.prepare(
+                    let mut stmt = conn.prepare_cached(
                         "SELECT p.osm_id, p.name, p.category, p.raw_tags_json, p.lat, p.lon, p.h3_res9, p.h3_res10
                          FROM osm_pois_fts f
                          JOIN osm_pois p ON p.rowid = f.rowid
@@ -208,7 +213,7 @@ impl MemoryStore {
                         rows_out.push(r?);
                     }
                 } else {
-                    let mut stmt = conn.prepare(
+                    let mut stmt = conn.prepare_cached(
                         "SELECT p.osm_id, p.name, p.category, p.raw_tags_json, p.lat, p.lon, p.h3_res9, p.h3_res10
                          FROM osm_pois_fts f
                          JOIN osm_pois p ON p.rowid = f.rowid
@@ -224,14 +229,55 @@ impl MemoryStore {
                 Ok(rows_out)
             };
 
+            let run_trigram = |expr: &str, cat: Option<&str>| -> rusqlite::Result<Vec<OsmPoi>> {
+                if expr.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut rows_out = Vec::new();
+                if let Some(c) = cat {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT p.osm_id, p.name, p.category, p.raw_tags_json, p.lat, p.lon, p.h3_res9, p.h3_res10
+                         FROM osm_pois_trigram f
+                         JOIN osm_pois p ON p.rowid = f.rowid
+                         WHERE osm_pois_trigram MATCH ?1 AND p.category = ?2
+                         ORDER BY bm25(osm_pois_trigram)
+                         LIMIT ?3",
+                    )?;
+                    let rows = stmt.query_map(params![expr, c, lim * 4], map_poi_row)?;
+                    for r in rows {
+                        rows_out.push(r?);
+                    }
+                } else {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT p.osm_id, p.name, p.category, p.raw_tags_json, p.lat, p.lon, p.h3_res9, p.h3_res10
+                         FROM osm_pois_trigram f
+                         JOIN osm_pois p ON p.rowid = f.rowid
+                         WHERE osm_pois_trigram MATCH ?1
+                         ORDER BY bm25(osm_pois_trigram)
+                         LIMIT ?2",
+                    )?;
+                    let rows = stmt.query_map(params![expr, lim * 4], map_poi_row)?;
+                    for r in rows {
+                        rows_out.push(r?);
+                    }
+                }
+                Ok(rows_out)
+            };
+
             let mut out = run_fts(&fts_expr, category.as_deref())?;
             if out.is_empty() && !relaxed_expr.is_empty() && relaxed_expr != fts_expr {
                 out = run_fts(&relaxed_expr, category.as_deref())?;
+            }
+            if out.is_empty() && !trigram_expr.is_empty() {
+                out = run_trigram(&trigram_expr, category.as_deref())?;
             }
             if out.is_empty() && category.is_some() {
                 out = run_fts(&fts_expr, None)?;
                 if out.is_empty() && !relaxed_expr.is_empty() && relaxed_expr != fts_expr {
                     out = run_fts(&relaxed_expr, None)?;
+                }
+                if out.is_empty() && !trigram_expr.is_empty() {
+                    out = run_trigram(&trigram_expr, None)?;
                 }
             }
 
@@ -262,7 +308,17 @@ impl MemoryStore {
             .into_iter()
             .map(cell_to_i64)
             .collect();
-        let candidates = self.query_pois_by_h3_res9(ring2, Vec::new()).await?;
+        let landmark_cats = vec![
+            "place".to_string(),
+            "landmark".to_string(),
+            "mall".to_string(),
+            "transit".to_string(),
+            "airport".to_string(),
+            "hospital".to_string(),
+            "park".to_string(),
+            "education".to_string(),
+        ];
+        let candidates = self.query_pois_by_h3_res9(ring2, landmark_cats).await?;
 
         let mut best_locality: Option<(f64, String)> = None;
         let mut best_landmark: Option<(f64, String)> = None;
@@ -274,16 +330,6 @@ impl MemoryStore {
                     best_locality = Some((d, poi.name));
                 }
             } else if d <= 250.0
-                && matches!(
-                    poi.category.as_str(),
-                    "landmark"
-                        | "mall"
-                        | "transit"
-                        | "airport"
-                        | "hospital"
-                        | "park"
-                        | "education"
-                )
                 && best_landmark.as_ref().is_none_or(|(best_d, _)| d < *best_d)
             {
                 best_landmark = Some((d, poi.name));

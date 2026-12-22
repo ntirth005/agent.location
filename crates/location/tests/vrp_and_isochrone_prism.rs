@@ -463,5 +463,9 @@ async fn test_isochrone_time_space_prism_and_watch_intersection() {
 
     let reqs = mock_state.isochrone_requests.lock().unwrap().clone();
     assert_eq!(reqs.len(), 2, "dual-anchor prism must call forward and reverse /isochrone");
-    assert_eq!(reqs[1]["reverse"], true);
+    assert!(
+        reqs.iter().any(|r| r["reverse"] == true)
+            && reqs.iter().any(|r| r["reverse"] != true),
+        "dual-anchor prism must issue both a forward and a reverse /isochrone request: {reqs:?}"
+    );
 }

@@ -60,6 +60,7 @@ PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 3000;
 PRAGMA cache_size = -16384;
+PRAGMA temp_store = MEMORY;
 
 -- 1. Static Public World (Populated by osm_ingest from .osm.pbf)
 CREATE TABLE IF NOT EXISTS osm_pois (
@@ -95,6 +96,27 @@ CREATE TRIGGER IF NOT EXISTS osm_pois_au AFTER UPDATE ON osm_pois BEGIN
     INSERT INTO osm_pois_fts(rowid, name, category) VALUES (new.rowid, new.name, new.category);
 END;
 
+-- 1b-ii. Trigram FTS5 Index for Substring & Typo-Tolerant POI Search
+CREATE VIRTUAL TABLE IF NOT EXISTS osm_pois_trigram USING fts5(
+    name,
+    category,
+    content='osm_pois',
+    content_rowid='rowid',
+    tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS osm_pois_tri_ai AFTER INSERT ON osm_pois BEGIN
+    INSERT INTO osm_pois_trigram(rowid, name, category) VALUES (new.rowid, new.name, new.category);
+END;
+CREATE TRIGGER IF NOT EXISTS osm_pois_tri_ad AFTER DELETE ON osm_pois BEGIN
+    INSERT INTO osm_pois_trigram(osm_pois_trigram, rowid, name, category)
+    VALUES('delete', old.rowid, old.name, old.category);
+END;
+CREATE TRIGGER IF NOT EXISTS osm_pois_tri_au AFTER UPDATE ON osm_pois BEGIN
+    INSERT INTO osm_pois_trigram(osm_pois_trigram, rowid, name, category)
+    VALUES('delete', old.rowid, old.name, old.category);
+    INSERT INTO osm_pois_trigram(rowid, name, category) VALUES (new.rowid, new.name, new.category);
+END;
+
 -- 1c. Named Linear OSM Highway Geometry (Named or ref-tagged highway=* ways only)
 CREATE TABLE IF NOT EXISTS osm_roads (
     way_id        TEXT PRIMARY KEY,
@@ -123,6 +145,25 @@ CREATE INDEX IF NOT EXISTS idx_roads_bbox ON osm_roads(min_lat, max_lat, min_lon
 CREATE INDEX IF NOT EXISTS idx_roads_h3 ON osm_roads(h3_res9_mid);
 CREATE INDEX IF NOT EXISTS idx_roads_bridge ON osm_roads(bridge) WHERE bridge = 1;
 
+-- 1c-ii. 2D R-Tree Spatial Index for Road Bounding Boxes
+CREATE VIRTUAL TABLE IF NOT EXISTS osm_roads_rtree USING rtree(
+    id,
+    min_lat, max_lat,
+    min_lon, max_lon
+);
+CREATE TRIGGER IF NOT EXISTS osm_roads_rtree_ai AFTER INSERT ON osm_roads BEGIN
+    INSERT OR REPLACE INTO osm_roads_rtree(id, min_lat, max_lat, min_lon, max_lon)
+    VALUES (new.rowid, new.min_lat, new.max_lat, new.min_lon, new.max_lon);
+END;
+CREATE TRIGGER IF NOT EXISTS osm_roads_rtree_ad AFTER DELETE ON osm_roads BEGIN
+    DELETE FROM osm_roads_rtree WHERE id = old.rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS osm_roads_rtree_au AFTER UPDATE ON osm_roads BEGIN
+    DELETE FROM osm_roads_rtree WHERE id = old.rowid;
+    INSERT OR REPLACE INTO osm_roads_rtree(id, min_lat, max_lat, min_lon, max_lon)
+    VALUES (new.rowid, new.min_lat, new.max_lat, new.min_lon, new.max_lon);
+END;
+
 -- 1d. External-Content FTS5 Full-Text Index for Named Roads
 CREATE VIRTUAL TABLE IF NOT EXISTS osm_roads_fts USING fts5(
     name,
@@ -147,6 +188,31 @@ CREATE TRIGGER IF NOT EXISTS osm_roads_au AFTER UPDATE ON osm_roads BEGIN
     VALUES (new.rowid, new.name, new.name_norm, COALESCE(new.ref_code, ''), COALESCE(new.locality, ''));
 END;
 
+-- 1d-ii. Trigram FTS5 Index for Substring & Typo-Tolerant Road Search
+CREATE VIRTUAL TABLE IF NOT EXISTS osm_roads_trigram USING fts5(
+    name,
+    name_norm,
+    ref_code,
+    locality,
+    content='osm_roads',
+    content_rowid='rowid',
+    tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS osm_roads_tri_ai AFTER INSERT ON osm_roads BEGIN
+    INSERT INTO osm_roads_trigram(rowid, name, name_norm, ref_code, locality)
+    VALUES (new.rowid, new.name, new.name_norm, COALESCE(new.ref_code, ''), COALESCE(new.locality, ''));
+END;
+CREATE TRIGGER IF NOT EXISTS osm_roads_tri_ad AFTER DELETE ON osm_roads BEGIN
+    INSERT INTO osm_roads_trigram(osm_roads_trigram, rowid, name, name_norm, ref_code, locality)
+    VALUES('delete', old.rowid, old.name, old.name_norm, COALESCE(old.ref_code, ''), COALESCE(old.locality, ''));
+END;
+CREATE TRIGGER IF NOT EXISTS osm_roads_tri_au AFTER UPDATE ON osm_roads BEGIN
+    INSERT INTO osm_roads_trigram(osm_roads_trigram, rowid, name, name_norm, ref_code, locality)
+    VALUES('delete', old.rowid, old.name, old.name_norm, COALESCE(old.ref_code, ''), COALESCE(old.locality, ''));
+    INSERT INTO osm_roads_trigram(rowid, name, name_norm, ref_code, locality)
+    VALUES (new.rowid, new.name, new.name_norm, COALESCE(new.ref_code, ''), COALESCE(new.locality, ''));
+END;
+
 -- 2. Private Overlay (Personal Ground Truth — ALWAYS read BEFORE public OSM!)
 CREATE TABLE IF NOT EXISTS private_overlay (
     id            TEXT PRIMARY KEY,
@@ -166,6 +232,7 @@ CREATE TABLE IF NOT EXISTS private_overlay (
 CREATE INDEX IF NOT EXISTS idx_overlay_label ON private_overlay(target_label COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_overlay_h3 ON private_overlay(h3_res9);
 CREATE INDEX IF NOT EXISTS idx_overlay_type ON private_overlay(rule_type);
+CREATE INDEX IF NOT EXISTS idx_overlay_osm_id ON private_overlay(osm_id);
 
 -- 3. Active Corridor Watches
 CREATE TABLE IF NOT EXISTS active_watches (
@@ -212,6 +279,7 @@ CREATE TABLE IF NOT EXISTS edge_speed_history (
     sample_count  INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (way_id, day_of_week, slot_5min)
 );
+CREATE INDEX IF NOT EXISTS idx_edge_speed_day_slot ON edge_speed_history(day_of_week, slot_5min);
 
 -- 7. Dynamic ETA Geofence Rules
 CREATE TABLE IF NOT EXISTS geofence_rules (
@@ -237,6 +305,7 @@ CREATE TABLE IF NOT EXISTS regret_log (
     corridor_hash TEXT NOT NULL,
     recorded_at   INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_regret_veh_corridor_ts ON regret_log(vehicle, corridor_hash, recorded_at DESC);
 
 -- 9. Lazy External Geocode Cache (30-day TTL)
 CREATE TABLE IF NOT EXISTS geocode_cache (
@@ -280,6 +349,7 @@ struct MemoryInner {
     writer: Mutex<Connection>,
     readers: Vec<Mutex<Connection>>,
     rr: AtomicUsize,
+    global_speed_avg_cache: Mutex<Option<Option<f64>>>,
 }
 
 impl MemoryStore {
@@ -306,6 +376,10 @@ impl MemoryStore {
             .execute_batch(SCHEMA_SQL)
             .context("failed to initialize SQLite WAL schema")?;
 
+        // Idempotent backfill for databases migrated from pre-R-Tree / pre-trigram schemas.
+        backfill_spatial_and_trigram_indexes(&writer)
+            .context("failed to backfill R-Tree and trigram FTS5 indexes")?;
+
         let mut readers = Vec::with_capacity(2);
         for _ in 0..2 {
             let reader = Connection::open_with_flags(
@@ -314,7 +388,7 @@ impl MemoryStore {
             )
             .with_context(|| format!("failed to open SQLite reader at {}", path_buf.display()))?;
             reader.execute_batch(
-                "PRAGMA query_only = ON; PRAGMA busy_timeout = 3000; PRAGMA cache_size = -16384;",
+                "PRAGMA query_only = ON; PRAGMA busy_timeout = 3000; PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;",
             )?;
             readers.push(Mutex::new(reader));
         }
@@ -325,12 +399,33 @@ impl MemoryStore {
                 writer: Mutex::new(writer),
                 readers,
                 rr: AtomicUsize::new(0),
+                global_speed_avg_cache: Mutex::new(None),
             }),
         })
     }
 
     pub fn db_path(&self) -> &Path {
         &self.inner.db_path
+    }
+
+    pub(super) fn invalidate_global_speed_cache(&self) {
+        if let Ok(mut guard) = self.inner.global_speed_avg_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    pub(super) fn cached_global_speed_avg(&self) -> Option<Option<f64>> {
+        self.inner
+            .global_speed_avg_cache
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+    }
+
+    pub(super) fn set_cached_global_speed_avg(&self, val: Option<f64>) {
+        if let Ok(mut guard) = self.inner.global_speed_avg_cache.lock() {
+            *guard = Some(val);
+        }
     }
 
     pub(super) fn with_reader<T, F>(&self, f: F) -> Result<T>
@@ -381,6 +476,53 @@ impl MemoryStore {
     }
 }
 
+fn backfill_spatial_and_trigram_indexes(conn: &Connection) -> Result<()> {
+    let roads_count: i64 = conn.query_row("SELECT COUNT(*) FROM osm_roads", [], |r| r.get(0))?;
+    if roads_count > 0 {
+        let rtree_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM osm_roads_rtree", [], |r| r.get(0))?;
+        if rtree_count != roads_count {
+            conn.execute_batch(
+                "DELETE FROM osm_roads_rtree;
+                 INSERT INTO osm_roads_rtree(id, min_lat, max_lat, min_lon, max_lon)
+                 SELECT rowid, min_lat, max_lat, min_lon, max_lon FROM osm_roads;",
+            )?;
+        }
+
+        let tri_roads_populated: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM osm_roads_trigram_docsize",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if tri_roads_populated != roads_count {
+            conn.execute(
+                "INSERT INTO osm_roads_trigram(osm_roads_trigram) VALUES('rebuild')",
+                [],
+            )?;
+        }
+    }
+
+    let pois_count: i64 = conn.query_row("SELECT COUNT(*) FROM osm_pois", [], |r| r.get(0))?;
+    if pois_count > 0 {
+        let tri_pois_populated: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM osm_pois_trigram_docsize",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if tri_pois_populated != pois_count {
+            conn.execute(
+                "INSERT INTO osm_pois_trigram(osm_pois_trigram) VALUES('rebuild')",
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Deterministic corridor key (`origin_h3_7:dest_h3_7`) used for `regret_log` ETA calibration.
 pub fn corridor_hash(origin_lat: f64, origin_lon: f64, dest_lat: f64, dest_lon: f64) -> String {
     let o = LatLng::new(origin_lat, origin_lon)
@@ -422,6 +564,66 @@ pub fn build_relaxed_fts5_or_query(raw: &str) -> String {
     raw.split(|c: char| !c.is_alphanumeric())
         .filter(|tok| !tok.is_empty())
         .map(|tok| format!("\"{tok}\"*"))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+/// Build a trigram FTS5 OR query from distinctive alphanumeric tokens of length >= 3 (and 3-char
+/// substrings for longer typo-prone tokens so single-character typos like `"Linkng"` still match
+/// `"Linking"`). Generic stop words such as `"road"`, `"street"`, or `"number"` are ignored unless
+/// no distinctive tokens exist.
+pub fn build_trigram_fts5_query(raw: &str) -> String {
+    const STOP_WORDS: &[&str] = &[
+        "the", "and", "for", "near", "nearby", "around", "closest", "nearest", "house", "houses",
+        "shop", "shops", "store", "stores", "place", "places", "center", "centre", "point", "spot",
+        "spots", "road", "street", "lane", "marg", "path", "avenue", "number", "no",
+    ];
+    let all_tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|t| t.chars().count() >= 3)
+        .collect();
+    let distinctive: Vec<String> = all_tokens
+        .iter()
+        .filter(|t| !STOP_WORDS.contains(&t.as_str()))
+        .cloned()
+        .collect();
+    let active_tokens = if !distinctive.is_empty() {
+        distinctive
+    } else {
+        all_tokens
+    };
+
+    let mut terms: Vec<String> = Vec::new();
+    for tok in active_tokens {
+        let chars: Vec<char> = tok.chars().collect();
+        if chars.len() <= 5 {
+            let escaped = tok.replace('"', "");
+            if !escaped.is_empty() && !terms.contains(&escaped) {
+                terms.push(escaped);
+            }
+        } else {
+            // Emit overlapping 3-char prefix/mid/suffix slices for typo tolerance.
+            let mid = chars.len() / 2;
+            let slices = [
+                chars[0..3].iter().collect::<String>(),
+                chars[mid.saturating_sub(1)..(mid + 2).min(chars.len())]
+                    .iter()
+                    .collect::<String>(),
+                chars[chars.len() - 3..].iter().collect::<String>(),
+            ];
+            for s in slices {
+                let escaped = s.replace('"', "");
+                if escaped.chars().count() >= 3 && !terms.contains(&escaped) {
+                    terms.push(escaped);
+                }
+            }
+        }
+    }
+    terms
+        .into_iter()
+        .take(12)
+        .map(|t| format!("\"{t}\""))
         .collect::<Vec<_>>()
         .join(" OR ")
 }

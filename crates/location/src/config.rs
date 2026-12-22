@@ -16,6 +16,10 @@ pub struct AppConfig {
     pub enrichment: EnrichmentConfig,
     pub geocoding: GeocodingConfig,
     pub saiy: SaiyConfig,
+    pub routing: RoutingConfig,
+    pub scoring: ScoringConfig,
+    pub spatial_index: SpatialIndexConfig,
+    pub agent_output: AgentOutputConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +72,8 @@ pub struct RadarConfig {
     pub poi_cooldown_min: u64,
     pub fuel_range_km: f64,
     pub fuel_reserve_km: f64,
+    pub off_route_threshold_m: f64,
+    pub off_route_consecutive_ticks: u8,
 }
 
 impl Default for RadarConfig {
@@ -82,6 +88,8 @@ impl Default for RadarConfig {
             poi_cooldown_min: 45,
             fuel_range_km: 250.0,
             fuel_reserve_km: 40.0,
+            off_route_threshold_m: 75.0,
+            off_route_consecutive_ticks: 2,
         }
     }
 }
@@ -192,6 +200,74 @@ impl Default for SaiyConfig {
             agent_socket: "agent.sock".to_string(),
             board_socket: "board.sock".to_string(),
             queue_capacity: 1000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutingConfig {
+    pub total_plan_budget_ms: u64,
+    pub parallel_profiles_max: usize,
+    pub plan_cache_capacity: usize,
+    pub plan_cache_ttl_s: i64,
+    pub disambiguation_ttl_s: i64,
+    pub clarification_confidence_gap: f64,
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            total_plan_budget_ms: 3500,
+            parallel_profiles_max: 3,
+            plan_cache_capacity: 32,
+            plan_cache_ttl_s: 900,
+            disambiguation_ttl_s: 300,
+            clarification_confidence_gap: 0.15,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScoringConfig {
+    pub max_candidates: usize,
+}
+
+impl Default for ScoringConfig {
+    fn default() -> Self {
+        Self { max_candidates: 3 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpatialIndexConfig {
+    pub enable_rtree: bool,
+    pub enable_trigram_fts: bool,
+}
+
+impl Default for SpatialIndexConfig {
+    fn default() -> Self {
+        Self {
+            enable_rtree: true,
+            enable_trigram_fts: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentOutputConfig {
+    pub max_maneuvers_in_agent_brief: usize,
+    pub include_candidate_polylines: bool,
+}
+
+impl Default for AgentOutputConfig {
+    fn default() -> Self {
+        Self {
+            max_maneuvers_in_agent_brief: 8,
+            include_candidate_polylines: false,
         }
     }
 }

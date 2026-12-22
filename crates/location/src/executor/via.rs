@@ -306,10 +306,9 @@ impl<S: EventSink> LocationEngine<S> {
             .resolve_place_text(&norm_q, Some(mid), allow_web_lookup)
             .await
         {
-            // Enforce strict numeric lock even on fallback so Road 1 never resolves to Road 2.
+            // Enforce strict numeric lock even on fallback so Road 9 never resolves to Road 1/2 or an unnumbered POI.
             if let Some(req_num) = extract_road_number(road_query)
-                && let Some(place_num) = extract_road_number(&place.label)
-                && place_num != req_num
+                && extract_road_number(&place.label) != Some(req_num)
             {
                 return Ok(None);
             }

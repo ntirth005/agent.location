@@ -13,8 +13,9 @@ PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 3000;
 PRAGMA cache_size = -16384; -- 16 MiB cap
+PRAGMA temp_store = MEMORY;
 ```
-**Concurrency Rule:** Run SQLite operations via a dedicated worker thread or `tokio::task::spawn_blocking` with a small read/write connection split (`1` writer connection + `2` read-only connections) so concurrent `execute` requests and live GPS radar lookups never block the Tokio executor.
+**Concurrency & Query Hygiene Rules:** Run SQLite operations via `tokio::task::spawn_blocking` with a read/write connection split (`1` writer connection + `2` read-only connections with `PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;`), and use `prepare_cached` on fixed hot-path SQL queries so concurrent `execute` requests and live GPS radar lookups never block the Tokio executor.
 
 ### 1.1 Table Definitions (Exact DDL)
 
@@ -52,6 +53,16 @@ CREATE TRIGGER IF NOT EXISTS osm_pois_au AFTER UPDATE ON osm_pois BEGIN
     INSERT INTO osm_pois_fts(rowid, name, category) VALUES (new.rowid, new.name, new.category);
 END;
 
+-- 1c. Trigram FTS5 Index for Substring & Typo-Tolerant POI Matching (auto-rebuilt on legacy DB migration)
+CREATE VIRTUAL TABLE IF NOT EXISTS osm_pois_trigram USING fts5(
+    name,
+    category,
+    content='osm_pois',
+    content_rowid='rowid',
+    tokenize='trigram'
+);
+-- Synced via osm_pois_trigram_ai / _ad / _au triggers.
+
 -- 2. Private Overlay (Personal Ground Truth — ALWAYS read BEFORE public OSM!)
 CREATE TABLE IF NOT EXISTS private_overlay (
     id            TEXT PRIMARY KEY,        -- UUID
@@ -71,6 +82,7 @@ CREATE TABLE IF NOT EXISTS private_overlay (
 CREATE INDEX IF NOT EXISTS idx_overlay_label ON private_overlay(target_label COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_overlay_h3 ON private_overlay(h3_res9);
 CREATE INDEX IF NOT EXISTS idx_overlay_type ON private_overlay(rule_type);
+CREATE INDEX IF NOT EXISTS idx_overlay_osm_id ON private_overlay(osm_id);
 
 -- 3. Active Corridor Watches (Decoupled Grocery / Errand Hooks)
 CREATE TABLE IF NOT EXISTS active_watches (
@@ -117,6 +129,7 @@ CREATE TABLE IF NOT EXISTS edge_speed_history (
     sample_count  INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (way_id, day_of_week, slot_5min)
 );
+CREATE INDEX IF NOT EXISTS idx_edge_speed_day_slot ON edge_speed_history(day_of_week, slot_5min);
 
 -- 7. Dynamic ETA Geofence Rules (Phase 2)
 CREATE TABLE IF NOT EXISTS geofence_rules (
@@ -142,6 +155,7 @@ CREATE TABLE IF NOT EXISTS regret_log (
     corridor_hash TEXT NOT NULL,
     recorded_at   INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_regret_veh_corridor_ts ON regret_log(vehicle, corridor_hash, recorded_at DESC);
 
 -- 9. Lazy External Geocode Cache (30-day TTL for arbitrary street addresses)
 CREATE TABLE IF NOT EXISTS geocode_cache (
@@ -199,6 +213,11 @@ CREATE INDEX IF NOT EXISTS idx_roads_name_norm ON osm_roads(name_norm);
 CREATE INDEX IF NOT EXISTS idx_roads_ref ON osm_roads(ref_code);
 CREATE INDEX IF NOT EXISTS idx_roads_h3 ON osm_roads(h3_res9_mid);
 
+CREATE VIRTUAL TABLE IF NOT EXISTS osm_roads_rtree USING rtree(
+    id, min_lat, max_lat, min_lon, max_lon
+);
+-- Synced via osm_roads_rtree_ai / _ad / _au triggers and idempotently backfilled on legacy DB open.
+
 CREATE VIRTUAL TABLE IF NOT EXISTS osm_roads_fts USING fts5(
     name,
     name_norm,
@@ -207,28 +226,25 @@ CREATE VIRTUAL TABLE IF NOT EXISTS osm_roads_fts USING fts5(
     content='osm_roads',
     content_rowid='rowid'
 );
-CREATE TRIGGER IF NOT EXISTS osm_roads_ai AFTER INSERT ON osm_roads BEGIN
-    INSERT INTO osm_roads_fts(rowid, name, name_norm, ref_code, locality)
-    VALUES (new.rowid, new.name, new.name_norm, COALESCE(new.ref_code, ''), COALESCE(new.locality, ''));
-END;
-CREATE TRIGGER IF NOT EXISTS osm_roads_ad AFTER DELETE ON osm_roads BEGIN
-    INSERT INTO osm_roads_fts(osm_roads_fts, rowid, name, name_norm, ref_code, locality)
-    VALUES('delete', old.rowid, old.name, old.name_norm, COALESCE(old.ref_code, ''), COALESCE(old.locality, ''));
-END;
-CREATE TRIGGER IF NOT EXISTS osm_roads_au AFTER UPDATE ON osm_roads BEGIN
-    INSERT INTO osm_roads_fts(osm_roads_fts, rowid, name, name_norm, ref_code, locality)
-    VALUES('delete', old.rowid, old.name, old.name_norm, COALESCE(old.ref_code, ''), COALESCE(old.locality, ''));
-    INSERT INTO osm_roads_fts(rowid, name, name_norm, ref_code, locality)
-    VALUES (new.rowid, new.name, new.name_norm, COALESCE(new.ref_code, ''), COALESCE(new.locality, ''));
-END;
+CREATE VIRTUAL TABLE IF NOT EXISTS osm_roads_trigram USING fts5(
+    name,
+    name_norm,
+    ref_code,
+    locality,
+    content='osm_roads',
+    content_rowid='rowid',
+    tokenize='trigram'
+);
+-- Both osm_roads_fts and osm_roads_trigram stay synchronized via AFTER INSERT/DELETE/UPDATE triggers
+-- and are idempotently rebuilt on startup when opening pre-upgrade databases.
 ```
 
 **Modular `src/memory/` Layout:**
-* `memory/mod.rs` — `MemoryStore` WAL connection pool, DDL bootstrap, H3 helpers
-* `memory/pois.rs` — `osm_pois` + `osm_pois_fts` queries
-* `memory/roads.rs` — `osm_roads` + `osm_roads_fts` bulk upsert, bbox/corridor, proximity, and bridge/flyover queries
+* `memory/mod.rs` — `MemoryStore` WAL connection pool, DDL bootstrap + idempotent R-Tree/trigram migration & backfill, H3 helpers, stop-word-filtered trigram FTS5 query builder
+* `memory/pois.rs` — `osm_pois` + `osm_pois_fts` + `osm_pois_trigram` queries and SQL category-filtered `nearest_locality_and_landmark`
+* `memory/roads.rs` — `osm_roads` bulk upsert, R-Tree-backed `query_roads_by_bbox` & `query_bridge_roads_by_bbox`, proximity, and FTS5/trigram search
 * `memory/overlay.rs` — `private_overlay`, exclusions, geofences, and watches
-* `memory/history.rs` — `habit_trips`, `trip_log`, `edge_speed_history`, `regret_log`, and caches
+* `memory/history.rs` — `habit_trips`, `trip_log`, `edge_speed_history` (with cached global baseline speed), `regret_log`, and caches
 
 ---
 
@@ -246,16 +262,18 @@ END;
 
 ---
 
-## 3. Valhalla Loopback HTTP Client (`src/valhalla.rs`)
+## 3. Routing Backend Trait & Valhalla Loopback HTTP Client (`src/valhalla.rs`)
 
 > **CRITICAL VALHALLA GOTCHA:** Valhalla encodes shapes using **6 digits of precision** (`polyline::decode_polyline(shape, 6)`), NOT Google's default 5! AI Studio **MUST** use precision `6`.
 
+`src/valhalla.rs` defines the `RoutingBackend` trait (`status`, `route`, `trace_attributes`, `sources_to_targets`, `isochrone`) implemented by `ValhallaClient` so routing backends stay cleanly abstracted and testable behind a common interface.
+
 ### 3.1 Required Endpoints
 1. **`GET /status`** — Health check on startup and `/health`.
-2. **`POST /route`** — Turn-by-turn routing with `alternates: 2`, `costing`, `costing_options`, `exclude_locations`, and `exclude_polygons`.
+2. **`POST /route`** — Turn-by-turn routing with `alternates: 2`, `costing`, `costing_options`, `exclude_locations`, and `exclude_polygons` (fanned out concurrently across up to `routing.parallel_profiles_max` route profiles when unconstrained).
 3. **`POST /trace_attributes`** — Map-matching recent GPS breadcrumbs (`shape_match: "map_snap"`) to get snapped road name, OSM `way_id`, speed limit, and heading.
-4. **`POST /sources_to_targets`** — Millisecond many-to-many travel time/distance matrix for scoring candidate stops and feeding the VRP solver.
-5. **`POST /isochrone`** — Reachability polygons (`contours: [{"time": N}]`) for Phase 2 Time-Space Prisms.
+4. **`POST /sources_to_targets`** — Millisecond many-to-many travel time/distance matrix for scoring candidate stops, batched 1-to-N geofence ETA evaluation, and feeding the VRP solver.
+5. **`POST /isochrone`** — Reachability polygons (`contours: [{"time": N}]`) for Phase 2 Time-Space Prisms (forward and reverse polygons fetched concurrently via `tokio::try_join!`).
 
 ### 3.2 Vehicle Costing Profiles (AI-Editable Routing Physics)
 
@@ -286,13 +304,14 @@ Valhalla enforces a hard cap on `exclude_locations` (default 50 points) and poly
 ## 4. Single-Shot Declarative Intent Compiler (`src/executor/`)
 
 `LocationEngine` is decomposed into focused submodules under `src/executor/`:
-* `executor/mod.rs` — `LocationEngine` state, `execute()` dispatch, telemetry intake, ambient snapshot, alert resolution
+* `executor/mod.rs` — `LocationEngine` state (including `PlanCache`, `DisambiguationCache`, write-invalidated `cached_watches`/`cached_geofences`, and H3 Res 10 `locality_cache`), `total_plan_budget_ms` Tokio timeout guard, `execute()`, `compare_candidates()`, `select_candidate()`, `resolve_disambiguation()`, telemetry intake, ambient snapshot, and constraint-preserving `resolve_alert()` (for `CORRIDOR_MATCH` stop splicing and `OFF_ROUTE` rerouting)
 * `executor/normalize.rs` — Indian road abbreviation expansion (`rd`, `ngr`, `chk`, `no`, `nh`), chained-via splitting (`->`, `and`), strict road-number locking (`Road 1 != Road 2`), bounded Levenshtein typo tolerance on non-numeric tokens $\ge 4$ chars, and spatial preposition parsing (`beside`, `next to`, `behind`, `along`, `past`)
-* `executor/via.rs` — typed pass-through resolution (`Road`, `Junction`, `Area`, `LandmarkRoad`): selects corridor-closest `osm_roads` segment(s) for long highways/Ring Roads, emits single `45 m`-radius `through` waypoints for chowks/junctions, emits `350 m`-radius arterial `through` waypoints for `via_areas` neighborhoods, and snaps landmark-anchored phrases to adjacent `osm_roads` segments
+* `executor/via.rs` — typed pass-through resolution (`Road`, `Junction`, `Area`, `LandmarkRoad`): selects corridor-closest `osm_roads` segment(s) for long highways/Ring Roads, enforces strict road-number matching on fallback lookups, emits single `45 m`-radius `through` waypoints for chowks/junctions, emits `350 m`-radius arterial `through` waypoints for `via_areas` neighborhoods, and snaps landmark-anchored phrases to adjacent `osm_roads` segments
 * `executor/avoid.rs` — ephemeral per-trip `avoid_places` resolver (never mutates `private_overlay`): converts avoided roads/flyovers/areas into narrow buffered `exclude_polygons` and sampled `exclude_locations` (within Valhalla's 50-point cap) and retries once if post-route inspection detects an unblocked edge
 * `executor/loops.rs` — round-trip (`dest = origin`) and `target_distance_km` / `time_budget_min` triangular loop generation with 1-shot distance calibration retry
-* `executor/search.rs` — `search_nearby`, `isochrone`, and corridor stop candidate search (including prefix/suffix polyline slicing for `before_via` / `after_via` stops and `near` anchor bias)
-* `executor/routing.rs` — `execute_routing_intent`, AQI BreathBudget & `route_prefs` alternate scoring, conditional traffic/rain fallback evaluation, ETA/fuel-range calculation, and **Post-Route Compliance Verification** (verifies returned polyline/maneuvers actually honor requested `via_roads`, `via_areas`, and `avoid_places`, setting `feasible: false` with an explicit explanation if a hard constraint could not be satisfied)
+* `executor/search.rs` — `search_nearby`, concurrent forward/reverse `isochrone` prism queries, and concurrent corridor stop matrix/overlay/open-status resolution (including `"food"` / `"atm"` category synonyms, prefix/suffix polyline slicing for `before_via` / `after_via` stops, and `near` anchor bias)
+* `executor/routing.rs` — `execute_routing_intent`, stationary ambiguity detection (`DisambiguationCache`), concurrent multi-profile route synthesis (`main_roads`, `fewer_turns`, primary) + deduplication, concurrent AQI BreathBudget & `route_prefs` scoring, `PlanCache` population, conditional traffic/rain fallback evaluation, ETA/fuel-range calculation, and **Post-Route Compliance Verification**
+* `executor/plan_cache.rs` — bounded TTL LRU `PlanCache` (`capacity: 32`, `ttl: 900 s`), `DisambiguationCache` (`ttl: 300 s`), and `<1 ms` `compare_cached_candidates` (Venn road diff, H3 Res 9 overlap ratio, peak divergence, and time/distance/AQI deltas)
 
 ---
 

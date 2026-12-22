@@ -19,7 +19,10 @@ use tracing::{debug, info, warn};
 use crate::board::verify_peer_uid;
 use crate::executor::LocationEngine;
 use crate::ports::{EngineError, EventSink};
-use crate::types::{AlertResolution, MemoryMutation, MemoryOp, SpatialIntent, WatchCommand};
+use crate::types::{
+    AlertResolution, MemoryMutation, MemoryOp, PlanCompareRequest, PlanSelectRequest,
+    ResolveDisambiguationRequest, SpatialIntent, SpatialResult, WatchCommand,
+};
 
 pub const WIRE_VERSION: u64 = 1;
 pub const SUPPORTED_VERSIONS: [u64; 2] = [1, 2];
@@ -365,6 +368,59 @@ pub fn build_agent_card() -> Value {
                 "context_needs": [],
                 "task_kind": "task",
                 "offered": false
+            },
+            {
+                "name": "compare_candidates",
+                "description": "Compare two cached route candidates from a previous plan by time, distance, unique roads, and overlap.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "plan_id": {"type": "string"},
+                        "candidate_a": {"type": "string"},
+                        "candidate_b": {"type": "string"}
+                    },
+                    "required": ["plan_id", "candidate_a", "candidate_b"]
+                },
+                "mode": "call",
+                "min_risk": "read_only",
+                "context_needs": [],
+                "task_kind": "task",
+                "offered": true
+            },
+            {
+                "name": "select_candidate",
+                "description": "Select a cached route candidate from a previous plan and optionally start live turn-by-turn guidance.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "plan_id": {"type": "string"},
+                        "candidate_id": {"type": "string"},
+                        "start_guidance": {"type": "boolean"}
+                    },
+                    "required": ["plan_id", "candidate_id"]
+                },
+                "mode": "call",
+                "min_risk": "low",
+                "context_needs": [],
+                "task_kind": "task",
+                "offered": true
+            },
+            {
+                "name": "resolve_disambiguation",
+                "description": "Resolve an ambiguous destination or origin prompt by choosing one of the returned option_id candidates.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "disambiguation_token": {"type": "string"},
+                        "option_id": {"type": "string"}
+                    },
+                    "required": ["disambiguation_token", "option_id"]
+                },
+                "mode": "call",
+                "min_risk": "low",
+                "context_needs": [],
+                "task_kind": "task",
+                "offered": true
             }
         ],
         "claims": [
@@ -372,7 +428,10 @@ pub fn build_agent_card() -> Value {
             {"category": "location.memory", "tool": "memory"},
             {"category": "location.watch", "tool": "watch"},
             {"category": "location.snapshot", "tool": "snapshot"},
-            {"category": "location.alert_resolve", "tool": "resolve_alert"}
+            {"category": "location.alert_resolve", "tool": "resolve_alert"},
+            {"category": "location.plan_compare", "tool": "compare_candidates"},
+            {"category": "location.plan_select", "tool": "select_candidate"},
+            {"category": "location.disambiguate", "tool": "resolve_disambiguation"}
         ],
         "interactions": ["notice", "question", "approval"]
     })
@@ -575,6 +634,18 @@ impl<S: EventSink> AgentLinkServer<S> {
         );
         tool_properties.insert("snapshot", &[]);
         tool_properties.insert("resolve_alert", &["alert_id", "outcome", "user_text"]);
+        tool_properties.insert(
+            "compare_candidates",
+            &["plan_id", "candidate_a", "candidate_b"],
+        );
+        tool_properties.insert(
+            "select_candidate",
+            &["plan_id", "candidate_id", "start_guidance"],
+        );
+        tool_properties.insert(
+            "resolve_disambiguation",
+            &["disambiguation_token", "option_id"],
+        );
 
         Self {
             engine,
@@ -844,7 +915,7 @@ impl<S: EventSink> AgentLinkServer<S> {
                     }
                 };
                 match self.engine.execute(intent).await {
-                    Ok(result) => ok_reply(result),
+                    Ok(result) => ok_reply(self.compact_spatial_result_for_agent(result)),
                     Err(err) => map_engine_error(err),
                 }
             }
@@ -935,8 +1006,72 @@ impl<S: EventSink> AgentLinkServer<S> {
                     Err(err) => map_engine_error(err),
                 }
             }
+            "compare_candidates" => {
+                let req: PlanCompareRequest = match serde_json::from_value(args) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return error_reply(
+                            "bad_args",
+                            format!("invalid compare_candidates args: {err}"),
+                            false,
+                        );
+                    }
+                };
+                match self.engine.compare_candidates(req) {
+                    Ok(result) => ok_reply(result),
+                    Err(err) => map_engine_error(err),
+                }
+            }
+            "select_candidate" => {
+                let req: PlanSelectRequest = match serde_json::from_value(args) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return error_reply(
+                            "bad_args",
+                            format!("invalid select_candidate args: {err}"),
+                            false,
+                        );
+                    }
+                };
+                match self.engine.select_candidate(req) {
+                    Ok(result) => ok_reply(self.compact_spatial_result_for_agent(result)),
+                    Err(err) => map_engine_error(err),
+                }
+            }
+            "resolve_disambiguation" => {
+                let req: ResolveDisambiguationRequest = match serde_json::from_value(args) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return error_reply(
+                            "bad_args",
+                            format!("invalid resolve_disambiguation args: {err}"),
+                            false,
+                        );
+                    }
+                };
+                match self.engine.resolve_disambiguation(req).await {
+                    Ok(result) => ok_reply(self.compact_spatial_result_for_agent(result)),
+                    Err(err) => map_engine_error(err),
+                }
+            }
             other => error_reply("unknown_tool", format!("unknown tool '{other}'"), false),
         }
+    }
+
+    fn compact_spatial_result_for_agent(&self, mut result: SpatialResult) -> SpatialResult {
+        let cfg = &self.engine.config().agent_output;
+        if cfg.max_maneuvers_in_agent_brief > 0 {
+            result.maneuvers.truncate(cfg.max_maneuvers_in_agent_brief);
+            result
+                .next_maneuvers
+                .truncate(cfg.max_maneuvers_in_agent_brief);
+        }
+        if !cfg.include_candidate_polylines {
+            for cand in &mut result.candidates {
+                cand.encoded_polyline6 = None;
+            }
+        }
+        result
     }
 }
 

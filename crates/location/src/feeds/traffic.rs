@@ -86,37 +86,41 @@ impl TrafficProvider for TomTomProvider {
         let mut ratio_sum = 0.0;
         let mut ratio_count = 0usize;
 
+        let mut join_set = tokio::task::JoinSet::new();
         for &(lat, lon) in sample_points.iter().take(4) {
-            let url = format!(
-                "https://api.tomtom.com/traffic/services/4/flowSegmentData/absolute/10/json?point={lat:.5},{lon:.5}&key={}",
-                self.api_key
-            );
-            let Ok(resp) = self.http.get(&url).send().await else {
-                continue;
-            };
-            if !resp.status().is_success() {
-                continue;
-            }
-            let Ok(val) = resp.json::<Value>().await else {
-                continue;
-            };
-            let Some(seg) = val.get("flowSegmentData") else {
-                continue;
-            };
-            let current = seg
-                .get("currentSpeed")
-                .and_then(Value::as_f64)
-                .unwrap_or(30.0);
-            let free_flow = seg
-                .get("freeFlowSpeed")
-                .and_then(Value::as_f64)
-                .unwrap_or(30.0)
-                .max(1.0);
-            let road_closure = seg
-                .get("roadClosure")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let http = self.http.clone();
+            let api_key = self.api_key.clone();
+            join_set.spawn(async move {
+                let url = format!(
+                    "https://api.tomtom.com/traffic/services/4/flowSegmentData/absolute/10/json?point={lat:.5},{lon:.5}&key={api_key}"
+                );
+                let resp = http.get(&url).send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let val = resp.json::<Value>().await.ok()?;
+                let seg = val.get("flowSegmentData")?;
+                let current = seg
+                    .get("currentSpeed")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(30.0);
+                let free_flow = seg
+                    .get("freeFlowSpeed")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(30.0)
+                    .max(1.0);
+                let road_closure = seg
+                    .get("roadClosure")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Some((lat, lon, current, free_flow, road_closure))
+            });
+        }
 
+        while let Some(res) = join_set.join_next().await {
+            let Ok(Some((lat, lon, current, free_flow, road_closure))) = res else {
+                continue;
+            };
             let ratio = (current / free_flow).clamp(0.0, 1.5);
             ratio_sum += ratio;
             ratio_count += 1;
@@ -422,8 +426,19 @@ impl CachedTrafficService {
         match self.provider.fetch_corridor_status(bbox, sample_points).await {
             Ok(report) => {
                 if let Ok(mut guard) = self.cache.write() {
-                    if guard.len() > 256 {
-                        guard.clear();
+                    if guard.len() >= 256 {
+                        let poll_interval = self.poll_interval_s;
+                        guard.retain(|_, v| (now - v.fetched_at) < poll_interval);
+                        if guard.len() >= 256 {
+                            let mut by_age: Vec<(i64, i64)> = guard
+                                .iter()
+                                .map(|(&k, v)| (k, v.fetched_at))
+                                .collect();
+                            by_age.sort_by_key(|&(_, ts)| ts);
+                            for (old_key, _) in by_age.into_iter().take(64) {
+                                guard.remove(&old_key);
+                            }
+                        }
                     }
                     guard.insert(tile_key, report.clone());
                 }

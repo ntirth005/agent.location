@@ -1,29 +1,41 @@
 mod avoid;
 mod loops;
 pub mod normalize;
+mod plan_cache;
 mod routing;
 mod search;
 mod via;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDateTime, NaiveTime, Timelike, Utc};
+use uuid::Uuid;
+
+pub use plan_cache::{
+    CachedCandidate, CachedPlan, DisambiguationCache, PendingDisambiguation, PlanCache,
+    candidate_h3_res9_set, compare_cached_candidates, extract_road_names,
+};
 
 use crate::config::AppConfig;
 use crate::feeds::{
     CachedGeocoderService, CachedTrafficService, CachedWeatherAqiService, LazyWebEnrichmentService,
 };
 use crate::geofence::execute_approved_geofence_webhook;
-use crate::memory::MemoryStore;
+use crate::memory::{MemoryStore, lat_lon_to_h3_i64};
+use crate::navigation::{cumulative_polyline_distances, project_along_polyline_windowed};
 use crate::ports::{EngineError, EventSink};
 use crate::radar::{RadarContext, RadarHandle, project_dead_reckoning_fix};
 use crate::sinks::CompositeSink;
 use crate::types::{
-    AlertEventType, AlertResolution, AmbientContext, BoundingBox, IntentAction, MemoryMutation,
-    MemoryResult, MotionState, OsmPoi, OverlayEntry, ResolutionAction, ResolutionOutcome,
-    RouteWaypoint, SelectedStop, SpatialAlert, SpatialIntent, SpatialResult, TelemetryFix,
-    VehicleProfile, WatchCommand, WatchResult, haversine_m,
+    ActiveWatch, AlertEventType, AlertResolution, AmbientContext, BoundingBox,
+    DisambiguationCandidate, DisambiguationPrompt, GeofenceRule, IntentAction, MemoryMutation,
+    MemoryOp, MemoryResult, MotionState, OsmPoi, OverlayEntry, PlanCompareRequest,
+    PlanCompareResult, PlanSelectRequest, ResolutionAction, ResolutionOutcome,
+    ResolveDisambiguationRequest, RoutePreference, RouteWaypoint, SelectedStop, SpatialAlert,
+    SpatialIntent, SpatialResult, TelemetryFix, VehicleProfile, WatchCommand, WatchOp, WatchResult,
+    haversine_m,
 };
 use crate::valhalla::{RouteRequest, ValhallaClient};
 
@@ -55,12 +67,17 @@ pub struct ActiveGuidedRoute {
     pub destination: (f64, f64),
     pub waypoints: Vec<(f64, f64)>,
     pub polyline: Vec<(f64, f64)>,
+    pub cum_dist_m: Vec<f64>,
     pub encoded_polyline6: String,
     pub maneuvers: Vec<crate::types::RouteManeuver>,
     pub stops: Vec<SelectedStop>,
     pub vehicle: VehicleProfile,
     pub duration_min: f64,
     pub distance_km: f64,
+    pub route_prefs: Vec<RoutePreference>,
+    pub exclude_locations: Vec<(f64, f64)>,
+    pub exclude_polygons: Vec<Vec<[f64; 2]>>,
+    pub after_sunset: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +101,11 @@ pub(crate) struct EngineRuntimeState {
     pub rain_hazard_manual_override: Option<bool>,
     pub distance_since_refuel_km: f64,
     pub ambient: AmbientContext,
+    pub plan_cache: PlanCache,
+    pub disambiguation_cache: DisambiguationCache,
+    pub cached_watches: Option<Vec<ActiveWatch>>,
+    pub cached_geofences: Option<Vec<GeofenceRule>>,
+    pub locality_cache: HashMap<i64, (Option<String>, Option<String>)>,
 }
 
 /// Transport-agnostic hexagonal core (`LocationEngine`) decoupled from HTTP / external protocols.
@@ -136,6 +158,14 @@ impl<S: EventSink> LocationEngine<S> {
         };
         let runtime = Arc::new(RwLock::new(EngineRuntimeState {
             ambient: default_ambient,
+            plan_cache: PlanCache::new(
+                config.routing.plan_cache_capacity,
+                config.routing.plan_cache_ttl_s,
+            ),
+            disambiguation_cache: DisambiguationCache::new(
+                32,
+                config.routing.disambiguation_ttl_s,
+            ),
             ..EngineRuntimeState::default()
         }));
 
@@ -290,12 +320,32 @@ impl<S: EventSink> LocationEngine<S> {
             ctx.updated_at = dr.ts_unix_ms / 1000;
         }
 
-        if let (Some(lat), Some(lon)) = (ctx.lat, ctx.lon)
-            && let Ok((locality, landmark)) =
+        if let (Some(lat), Some(lon)) = (ctx.lat, ctx.lon) {
+            let cell_key = lat_lon_to_h3_i64(lat, lon).ok().map(|(_, r10)| r10);
+            let cached = cell_key.and_then(|k| {
+                self.runtime
+                    .read()
+                    .ok()
+                    .and_then(|rt| rt.locality_cache.get(&k).cloned())
+            });
+            if let Some((locality, landmark)) = cached {
+                ctx.locality = locality;
+                ctx.nearest_landmark = landmark;
+            } else if let Ok((locality, landmark)) =
                 self.memory.nearest_locality_and_landmark(lat, lon).await
-        {
-            ctx.locality = locality;
-            ctx.nearest_landmark = landmark;
+            {
+                if let Some(k) = cell_key
+                    && let Ok(mut rt) = self.runtime.write()
+                {
+                    if rt.locality_cache.len() >= 128 {
+                        rt.locality_cache.clear();
+                    }
+                    rt.locality_cache
+                        .insert(k, (locality.clone(), landmark.clone()));
+                }
+                ctx.locality = locality;
+                ctx.nearest_landmark = landmark;
+            }
         }
         ctx
     }
@@ -307,9 +357,17 @@ impl<S: EventSink> LocationEngine<S> {
         cmd: MemoryMutation,
         allow_persistent_writes: bool,
     ) -> Result<MemoryResult, EngineError> {
-        self.memory
+        let op = cmd.op;
+        let res = self
+            .memory
             .mutate_memory(cmd, allow_persistent_writes)
-            .await
+            .await?;
+        if matches!(op, MemoryOp::SetGeofence | MemoryOp::Delete)
+            && let Ok(mut rt) = self.runtime.write()
+        {
+            rt.cached_geofences = None;
+        }
+        Ok(res)
     }
 
     /// Validate and ingest a mobile GPS/IMU fix (accuracy, out-of-order, and teleport jump filtering).
@@ -471,8 +529,31 @@ impl<S: EventSink> LocationEngine<S> {
                             (poi_name.clone(), (poi_lat, poi_lon))
                         };
 
+                        // Preserve remaining unvisited scheduled stops + active route constraints.
+                        let (preserved_stops, exclude_locations, exclude_polygons, after_sunset, route_prefs) =
+                            if let Some(ref r) = active_opt {
+                                let rem_stops = remaining_unvisited_stops(r, origin_pt, Some(&poi_id));
+                                (
+                                    rem_stops,
+                                    r.exclude_locations.clone(),
+                                    r.exclude_polygons.clone(),
+                                    r.after_sunset,
+                                    r.route_prefs.clone(),
+                                )
+                            } else {
+                                (Vec::new(), Vec::new(), Vec::new(), false, Vec::new())
+                            };
+
                         let mut waypoints = vec![origin_pt, (poi_lat, poi_lon)];
-                        if haversine_m(poi_lat, poi_lon, dest_pt.0, dest_pt.1) > 25.0 {
+                        for st in &preserved_stops {
+                            if haversine_m(poi_lat, poi_lon, st.lat, st.lon) > 25.0 {
+                                waypoints.push((st.lat, st.lon));
+                            }
+                        }
+                        if waypoints
+                            .last()
+                            .is_none_or(|&(la, lo)| haversine_m(la, lo, dest_pt.0, dest_pt.1) > 25.0)
+                        {
                             waypoints.push(dest_pt);
                         }
 
@@ -487,10 +568,10 @@ impl<S: EventSink> LocationEngine<S> {
                                 waypoints: req_waypoints,
                                 vehicle,
                                 alternates: 0,
-                                exclude_locations: Vec::new(),
-                                exclude_polygons: Vec::new(),
-                                after_sunset: false,
-                                route_prefs: Vec::new(),
+                                exclude_locations: exclude_locations.clone(),
+                                exclude_polygons: exclude_polygons.clone(),
+                                after_sunset,
+                                route_prefs: route_prefs.clone(),
                             })
                             .await
                             && !options.is_empty()
@@ -520,18 +601,31 @@ impl<S: EventSink> LocationEngine<S> {
                                 personal_note: String::new(),
                             };
 
+                            let mut all_stops = Vec::with_capacity(1 + preserved_stops.len());
+                            all_stops.push(spliced_stop);
+                            for mut st in preserved_stops {
+                                st.order = all_stops.len() + 1;
+                                all_stops.push(st);
+                            }
+
+                            let cum_dist_m = cumulative_polyline_distances(&chosen.points);
                             if let Ok(mut rt) = self.runtime.write() {
                                 rt.active_guided_route = Some(ActiveGuidedRoute {
                                     destination_label: dest_label.clone(),
                                     destination: dest_pt,
                                     waypoints,
                                     polyline: chosen.points.clone(),
+                                    cum_dist_m,
                                     encoded_polyline6: chosen.encoded_polyline6.clone(),
                                     maneuvers: chosen.rich_maneuvers.clone(),
-                                    stops: vec![spliced_stop.clone()],
+                                    stops: all_stops.clone(),
                                     vehicle,
                                     duration_min,
                                     distance_km,
+                                    route_prefs,
+                                    exclude_locations,
+                                    exclude_polygons,
+                                    after_sunset,
                                 });
                                 rt.ambient.motion_state = MotionState::MovingGuided;
                                 rt.ambient.destination_label = Some(dest_label.clone());
@@ -555,17 +649,130 @@ impl<S: EventSink> LocationEngine<S> {
                                 eta_local: Some(eta_dt.format("%H:%M").to_string()),
                                 recommended_depart_local: None,
                                 hazards_avoided: Vec::new(),
-                                selected_stops: vec![spliced_stop],
+                                selected_stops: all_stops,
                                 next_maneuvers: chosen.maneuvers.into_iter().take(5).collect(),
                                 maneuvers: chosen.rich_maneuvers,
                                 encoded_polyline6: chosen.encoded_polyline6,
                                 trips: Vec::new(),
                                 range_warning: None,
                                 ambient: None,
+                                plan_id: None,
+                                candidates: Vec::new(),
+                                disambiguation: None,
                             });
                             route_summary
                         } else {
                             format!("Approved alert '{}' (route splice unavailable)", alert.title)
+                        }
+                    } else {
+                        format!("Approved alert '{}'", alert.title)
+                    }
+                } else if alert.event == AlertEventType::OffRoute {
+                    let (origin_opt, active_opt, vehicle) = self
+                        .runtime
+                        .read()
+                        .map(|rt| {
+                            (
+                                rt.latest_gps.as_ref().map(|g| (g.lat, g.lon)),
+                                rt.active_guided_route.clone(),
+                                rt.ambient.vehicle,
+                            )
+                        })
+                        .unwrap_or((None, None, self.config.runtime.default_vehicle));
+
+                    let fallback_origin = alert
+                        .payload
+                        .get("lat")
+                        .and_then(|v| v.as_f64())
+                        .zip(alert.payload.get("lon").and_then(|v| v.as_f64()));
+
+                    if let (Some(origin_pt), Some(active)) = (origin_opt.or(fallback_origin), active_opt) {
+                        let rem_stops = remaining_unvisited_stops(&active, origin_pt, None);
+                        let mut waypoints = vec![origin_pt];
+                        for st in &rem_stops {
+                            waypoints.push((st.lat, st.lon));
+                        }
+                        waypoints.push(active.destination);
+
+                        let req_waypoints: Vec<RouteWaypoint> = waypoints
+                            .iter()
+                            .map(|&(la, lo)| RouteWaypoint::break_pt(la, lo))
+                            .collect();
+
+                        if let Ok(mut options) = self
+                            .valhalla
+                            .route(&RouteRequest {
+                                waypoints: req_waypoints,
+                                vehicle,
+                                alternates: 0,
+                                exclude_locations: active.exclude_locations.clone(),
+                                exclude_polygons: active.exclude_polygons.clone(),
+                                after_sunset: active.after_sunset,
+                                route_prefs: active.route_prefs.clone(),
+                            })
+                            .await
+                            && !options.is_empty()
+                        {
+                            let chosen = options.remove(0);
+                            let duration_min = (chosen.duration_s / 60.0 * 10.0).round() / 10.0;
+                            let distance_km = (chosen.distance_km * 10.0).round() / 10.0;
+                            let eta_dt = Local::now()
+                                + ChronoDuration::seconds(chosen.duration_s.round() as i64);
+                            let cum_dist_m = cumulative_polyline_distances(&chosen.points);
+
+                            if let Ok(mut rt) = self.runtime.write() {
+                                rt.active_guided_route = Some(ActiveGuidedRoute {
+                                    destination_label: active.destination_label.clone(),
+                                    destination: active.destination,
+                                    waypoints,
+                                    polyline: chosen.points.clone(),
+                                    cum_dist_m,
+                                    encoded_polyline6: chosen.encoded_polyline6.clone(),
+                                    maneuvers: chosen.rich_maneuvers.clone(),
+                                    stops: rem_stops.clone(),
+                                    vehicle,
+                                    duration_min,
+                                    distance_km,
+                                    route_prefs: active.route_prefs.clone(),
+                                    exclude_locations: active.exclude_locations.clone(),
+                                    exclude_polygons: active.exclude_polygons.clone(),
+                                    after_sunset: active.after_sunset,
+                                });
+                                rt.ambient.motion_state = MotionState::MovingGuided;
+                                rt.ambient.eta_min = Some(duration_min);
+                                rt.ambient.next_turn = None;
+                                rt.ambient.next_stop = None;
+                            }
+
+                            let route_summary = format!(
+                                "Rerouted to {}: {duration_min:.1} min ({distance_km:.1} km).",
+                                active.destination_label
+                            );
+                            updated_route = Some(SpatialResult {
+                                ok: true,
+                                action: IntentAction::Route,
+                                vehicle,
+                                feasible: true,
+                                summary: route_summary.clone(),
+                                total_duration_min: duration_min,
+                                total_distance_km: distance_km,
+                                eta_local: Some(eta_dt.format("%H:%M").to_string()),
+                                recommended_depart_local: None,
+                                hazards_avoided: Vec::new(),
+                                selected_stops: rem_stops,
+                                next_maneuvers: chosen.maneuvers.into_iter().take(5).collect(),
+                                maneuvers: chosen.rich_maneuvers,
+                                encoded_polyline6: chosen.encoded_polyline6,
+                                trips: Vec::new(),
+                                range_warning: None,
+                                ambient: None,
+                                plan_id: None,
+                                candidates: Vec::new(),
+                                disambiguation: None,
+                            });
+                            route_summary
+                        } else {
+                            format!("Approved off-route alert '{}' (reroute unavailable)", alert.title)
                         }
                     } else {
                         format!("Approved alert '{}'", alert.title)
@@ -608,11 +815,242 @@ impl<S: EventSink> LocationEngine<S> {
 
     /// Registers, removes, or lists decoupled corridor watches.
     pub async fn sync_watch(&self, cmd: WatchCommand) -> Result<WatchResult, EngineError> {
-        self.memory.sync_watch(cmd).await
+        let op = cmd.op;
+        let res = self.memory.sync_watch(cmd).await?;
+        if matches!(op, WatchOp::Set | WatchOp::Remove)
+            && let Ok(mut rt) = self.runtime.write()
+        {
+            rt.cached_watches = None;
+        }
+        Ok(res)
     }
 
-    /// Single-shot declarative spatial intent compiler.
+    /// Sub-millisecond Venn road & H3 Res 9 overlap comparison between two cached route candidates.
+    pub fn compare_candidates(
+        &self,
+        req: PlanCompareRequest,
+    ) -> Result<PlanCompareResult, EngineError> {
+        let plan_id = req.plan_id.trim();
+        if plan_id.is_empty() {
+            return Err(EngineError::BadArgs("plan_id is required".to_string()));
+        }
+        let now = Utc::now().timestamp();
+        let plan = self
+            .runtime
+            .write()
+            .map_err(|_| EngineError::Internal(anyhow::anyhow!("runtime lock poisoned")))?
+            .plan_cache
+            .get(plan_id, now)
+            .ok_or_else(|| {
+                EngineError::NotFound(format!("plan '{plan_id}' not found or expired"))
+            })?;
+        compare_cached_candidates(&plan, &req.candidate_a, &req.candidate_b)
+    }
+
+    /// Promote a cached candidate route (`plan_id` + `candidate_id`) without re-calling Valhalla.
+    pub fn select_candidate(&self, req: PlanSelectRequest) -> Result<SpatialResult, EngineError> {
+        let plan_id = req.plan_id.trim();
+        let candidate_id = req.candidate_id.trim();
+        if plan_id.is_empty() || candidate_id.is_empty() {
+            return Err(EngineError::BadArgs(
+                "plan_id and candidate_id are required".to_string(),
+            ));
+        }
+
+        let now = Utc::now().timestamp();
+        let plan = self
+            .runtime
+            .write()
+            .map_err(|_| EngineError::Internal(anyhow::anyhow!("runtime lock poisoned")))?
+            .plan_cache
+            .get(plan_id, now)
+            .ok_or_else(|| {
+                EngineError::NotFound(format!("plan '{plan_id}' not found or expired"))
+            })?;
+
+        let chosen = plan
+            .candidates
+            .iter()
+            .find(|c| c.candidate_id.eq_ignore_ascii_case(candidate_id))
+            .ok_or_else(|| {
+                EngineError::NotFound(format!(
+                    "candidate '{candidate_id}' not found in plan '{plan_id}'"
+                ))
+            })?;
+
+        let duration_min = (chosen.adjusted_duration_min * 10.0).round() / 10.0;
+        let distance_km = (chosen.distance_km * 10.0).round() / 10.0;
+        let eta_dt = Local::now() + ChronoDuration::seconds((duration_min * 60.0).round() as i64);
+
+        if req.start_guidance {
+            let mut waypoints = vec![plan.origin];
+            for s in &plan.selected_stops {
+                waypoints.push((s.lat, s.lon));
+            }
+            waypoints.push(plan.destination);
+            let cum_dist_m = cumulative_polyline_distances(&chosen.option.points);
+
+            if let Ok(mut rt) = self.runtime.write() {
+                rt.active_guided_route = Some(ActiveGuidedRoute {
+                    destination_label: plan.destination_label.clone(),
+                    destination: plan.destination,
+                    waypoints,
+                    polyline: chosen.option.points.clone(),
+                    cum_dist_m,
+                    encoded_polyline6: chosen.option.encoded_polyline6.clone(),
+                    maneuvers: chosen.option.rich_maneuvers.clone(),
+                    stops: plan.selected_stops.clone(),
+                    vehicle: plan.vehicle,
+                    duration_min,
+                    distance_km,
+                    route_prefs: plan.route_prefs.clone(),
+                    exclude_locations: plan.exclude_locations.clone(),
+                    exclude_polygons: plan.exclude_polygons.clone(),
+                    after_sunset: plan.after_sunset,
+                });
+                rt.ambient.motion_state = MotionState::MovingGuided;
+                rt.ambient.destination_label = Some(plan.destination_label.clone());
+                rt.ambient.inferred_destination = false;
+                rt.ambient.eta_min = Some(duration_min);
+                rt.ambient.vehicle = plan.vehicle;
+                rt.ambient.next_turn = None;
+                rt.ambient.next_stop = None;
+            }
+        }
+
+        let summaries = plan
+            .candidates
+            .iter()
+            .map(|c| c.to_summary(self.config.agent_output.include_candidate_polylines))
+            .collect();
+
+        let summary = format!(
+            "Selected {} ({}) to {}: {:.0} min ({:.1} km){}.",
+            chosen.candidate_id,
+            chosen.profile_label,
+            plan.destination_label,
+            duration_min,
+            distance_km,
+            if req.start_guidance {
+                " — guidance started"
+            } else {
+                ""
+            }
+        );
+
+        Ok(SpatialResult {
+            ok: true,
+            action: IntentAction::Route,
+            vehicle: plan.vehicle,
+            feasible: true,
+            summary,
+            total_duration_min: duration_min,
+            total_distance_km: distance_km,
+            eta_local: Some(eta_dt.format("%H:%M").to_string()),
+            recommended_depart_local: None,
+            hazards_avoided: plan.hazards_avoided.clone(),
+            selected_stops: plan.selected_stops.clone(),
+            next_maneuvers: chosen.option.maneuvers.iter().take(5).cloned().collect(),
+            maneuvers: chosen.option.rich_maneuvers.clone(),
+            encoded_polyline6: chosen.option.encoded_polyline6.clone(),
+            trips: Vec::new(),
+            range_warning: None,
+            ambient: None,
+            plan_id: Some(plan.plan_id),
+            candidates: summaries,
+            disambiguation: None,
+        })
+    }
+
+    /// Resolve a stationary disambiguation prompt (`disambiguation_token` + `option_id`) and
+    /// immediately execute the deferred spatial intent with the confirmed coordinates.
+    pub async fn resolve_disambiguation(
+        &self,
+        req: ResolveDisambiguationRequest,
+    ) -> Result<SpatialResult, EngineError> {
+        let token = req.disambiguation_token.trim();
+        let option_id = req.option_id.trim();
+        if token.is_empty() || option_id.is_empty() {
+            return Err(EngineError::BadArgs(
+                "disambiguation_token and option_id are required".to_string(),
+            ));
+        }
+
+        let now = Utc::now().timestamp();
+        let pending = self
+            .runtime
+            .write()
+            .map_err(|_| EngineError::Internal(anyhow::anyhow!("runtime lock poisoned")))?
+            .disambiguation_cache
+            .take(token, now)
+            .ok_or_else(|| {
+                EngineError::NotFound(format!(
+                    "disambiguation_token '{token}' not found or expired"
+                ))
+            })?;
+
+        let chosen = pending
+            .options
+            .iter()
+            .find(|o| o.option_id.eq_ignore_ascii_case(option_id))
+            .ok_or_else(|| {
+                EngineError::BadArgs(format!(
+                    "option_id '{option_id}' not found in disambiguation prompt"
+                ))
+            })?;
+
+        let resolved = ResolvedPlace {
+            label: match &chosen.locality {
+                Some(loc) if !loc.is_empty() => format!("{} ({loc})", chosen.name),
+                _ => chosen.name.clone(),
+            },
+            lat: chosen.lat,
+            lon: chosen.lon,
+            personal_note: String::new(),
+            from_private_overlay: false,
+        };
+
+        let vehicle = pending
+            .intent
+            .vehicle
+            .unwrap_or(self.config.runtime.default_vehicle);
+        let (origin_override, dest_override) = if pending.field == "origin" {
+            (Some(resolved), None)
+        } else {
+            (None, Some(resolved))
+        };
+
+        let budget_ms = self.config.routing.total_plan_budget_ms.max(1);
+        tokio::time::timeout(
+            Duration::from_millis(budget_ms),
+            self.execute_routing_intent_with_overrides(
+                &pending.intent,
+                vehicle,
+                origin_override,
+                dest_override,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            EngineError::Unavailable(format!(
+                "spatial plan exceeded latency budget of {budget_ms} ms"
+            ))
+        })?
+    }
+
+    /// Single-shot declarative spatial intent compiler with end-to-end latency budget enforcement.
     pub async fn execute(&self, intent: SpatialIntent) -> Result<SpatialResult, EngineError> {
+        let budget_ms = self.config.routing.total_plan_budget_ms.max(1);
+        tokio::time::timeout(Duration::from_millis(budget_ms), self.execute_inner(intent))
+            .await
+            .map_err(|_| {
+                EngineError::Unavailable(format!(
+                    "spatial plan exceeded latency budget of {budget_ms} ms"
+                ))
+            })?
+    }
+
+    async fn execute_inner(&self, intent: SpatialIntent) -> Result<SpatialResult, EngineError> {
         let vehicle = intent.vehicle.unwrap_or(self.config.runtime.default_vehicle);
 
         match intent.action {
@@ -681,6 +1119,9 @@ impl<S: EventSink> LocationEngine<S> {
             trips: Vec::new(),
             range_warning: None,
             ambient: Some(ambient),
+            plan_id: None,
+            candidates: Vec::new(),
+            disambiguation: None,
         })
     }
 
@@ -720,6 +1161,9 @@ impl<S: EventSink> LocationEngine<S> {
             trips,
             range_warning: None,
             ambient: None,
+            plan_id: None,
+            candidates: Vec::new(),
+            disambiguation: None,
         })
     }
 
@@ -915,6 +1359,198 @@ impl<S: EventSink> LocationEngine<S> {
 
         Ok((multiplier, Some(target_dt), is_arrive_by))
     }
+
+    /// Stationary-only place disambiguation check (Doc 06):
+    /// Only triggers when `motion_state == Stationary`, the query is not coordinates / `live_gps` /
+    /// an exact `private_overlay` label, and the top-2 distinct POI hits (>250 m apart) have a
+    /// confidence gap `<= config.routing.clarification_confidence_gap`.
+    pub(super) async fn check_stationary_disambiguation(
+        &self,
+        field: &str,
+        raw_text: Option<&str>,
+        bias: Option<(f64, f64)>,
+        intent: &SpatialIntent,
+    ) -> Result<Option<DisambiguationPrompt>, EngineError> {
+        let motion_state = self
+            .runtime
+            .read()
+            .map(|rt| rt.ambient.motion_state)
+            .unwrap_or(MotionState::Stationary);
+        if motion_state != MotionState::Stationary {
+            return Ok(None);
+        }
+
+        let Some(text) = raw_text.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        if text.eq_ignore_ascii_case("live_gps") || parse_lat_lon(text).is_some() {
+            return Ok(None);
+        }
+        if self.memory.find_overlay_by_label(text).await?.is_some() {
+            return Ok(None);
+        }
+
+        let hits = self.memory.search_pois_fts(text, None, bias, 6).await?;
+        if hits.len() < 2 {
+            return Ok(None);
+        }
+
+        let q_lower = text.to_lowercase();
+        let mut scored: Vec<(f64, OsmPoi, Option<f64>)> = hits
+            .into_iter()
+            .map(|p| {
+                let name_l = p.name.to_lowercase();
+                let base = if name_l == q_lower {
+                    0.95
+                } else if name_l.starts_with(&q_lower) || name_l.contains(&q_lower) {
+                    0.85
+                } else {
+                    0.70
+                };
+                let dist_km = bias.map(|(blat, blon)| haversine_m(blat, blon, p.lat, p.lon) / 1000.0);
+                let prox_penalty = dist_km.map(|d| (d / 200.0).min(0.15)).unwrap_or(0.0);
+                let conf = ((base - prox_penalty).clamp(0.1, 1.0) * 100.0).round() / 100.0;
+                (conf, p, dist_km)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        // Keep geographically distinct candidates (>= 250 m apart).
+        let mut distinct: Vec<(f64, OsmPoi, Option<f64>)> = Vec::new();
+        for item in scored {
+            if distinct
+                .iter()
+                .all(|(_, existing, _)| haversine_m(existing.lat, existing.lon, item.1.lat, item.1.lon) >= 250.0)
+            {
+                distinct.push(item);
+                if distinct.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        if distinct.len() < 2 {
+            return Ok(None);
+        }
+
+        let gap = (distinct[0].0 - distinct[1].0).abs();
+        if gap > self.config.routing.clarification_confidence_gap {
+            return Ok(None);
+        }
+
+        let options: Vec<DisambiguationCandidate> = distinct
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (conf, poi, dist_km))| DisambiguationCandidate {
+                option_id: format!("opt_{}", idx + 1),
+                name: poi.name,
+                category: poi.category,
+                locality: extract_locality_from_tags(&poi.raw_tags_json),
+                lat: poi.lat,
+                lon: poi.lon,
+                distance_km: dist_km.map(|d| (d * 10.0).round() / 10.0),
+                confidence: conf,
+            })
+            .collect();
+
+        let labels: Vec<String> = options
+            .iter()
+            .enumerate()
+            .map(|(i, o)| match (&o.locality, o.distance_km) {
+                (Some(loc), Some(d)) => format!("{}) {} in {} ({:.1} km)", i + 1, o.name, loc, d),
+                (Some(loc), None) => format!("{}) {} in {}", i + 1, o.name, loc),
+                (None, Some(d)) => format!("{}) {} ({:.1} km)", i + 1, o.name, d),
+                (None, None) => format!("{}) {}", i + 1, o.name),
+            })
+            .collect();
+        let prompt_text = format!(
+            "Multiple matches for '{text}' ({field}): {}. Which one did you mean?",
+            labels.join("; ")
+        );
+
+        let token = format!("disambig_{}", Uuid::new_v4().simple());
+        let now = Utc::now().timestamp();
+        let ttl_s = self.config.routing.disambiguation_ttl_s.max(30);
+        if let Ok(mut rt) = self.runtime.write() {
+            rt.disambiguation_cache.insert(
+                PendingDisambiguation {
+                    token: token.clone(),
+                    field: field.to_string(),
+                    query: text.to_string(),
+                    intent: intent.clone(),
+                    options: options.clone(),
+                    expires_at: now + ttl_s,
+                },
+                now,
+            );
+        }
+
+        Ok(Some(DisambiguationPrompt {
+            disambiguation_token: token,
+            field: field.to_string(),
+            query: text.to_string(),
+            options,
+            prompt: prompt_text,
+        }))
+    }
+}
+
+fn remaining_unvisited_stops(
+    active: &ActiveGuidedRoute,
+    rider_pos: (f64, f64),
+    exclude_osm_id: Option<&str>,
+) -> Vec<SelectedStop> {
+    if active.stops.is_empty() {
+        return Vec::new();
+    }
+    let fallback_cum: Vec<f64>;
+    let cum_dist: &[f64] = if active.cum_dist_m.len() == active.polyline.len() && active.polyline.len() >= 2 {
+        &active.cum_dist_m
+    } else if active.polyline.len() >= 2 {
+        fallback_cum = cumulative_polyline_distances(&active.polyline);
+        &fallback_cum
+    } else {
+        return active
+            .stops
+            .iter()
+            .filter(|s| exclude_osm_id != Some(s.osm_id.as_str()))
+            .filter(|s| haversine_m(rider_pos.0, rider_pos.1, s.lat, s.lon) > 65.0)
+            .cloned()
+            .collect();
+    };
+
+    let (rider_along_m, _, _) =
+        project_along_polyline_windowed(rider_pos.0, rider_pos.1, &active.polyline, cum_dist, None);
+    let mut out = Vec::new();
+    for st in &active.stops {
+        if exclude_osm_id == Some(st.osm_id.as_str()) {
+            continue;
+        }
+        let direct_m = haversine_m(rider_pos.0, rider_pos.1, st.lat, st.lon);
+        if direct_m <= 65.0 {
+            continue;
+        }
+        let (stop_along_m, _, _) =
+            project_along_polyline_windowed(st.lat, st.lon, &active.polyline, cum_dist, None);
+        if stop_along_m + 55.0 >= rider_along_m {
+            let mut cloned = st.clone();
+            cloned.order = out.len() + 1;
+            out.push(cloned);
+        }
+    }
+    out
+}
+
+fn extract_locality_from_tags(raw_tags_json: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw_tags_json).ok()?;
+    for key in ["addr:suburb", "addr:neighbourhood", "addr:district", "addr:city"] {
+        if let Some(val) = parsed.get(key).and_then(|v| v.as_str()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Spatially pre-filter candidate exclusion points/polygons to the origin–destination bounding box

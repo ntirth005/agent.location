@@ -22,14 +22,18 @@ pub use agent_link::{
 };
 pub use board::{BoardClient, build_board_set_many_payload};
 pub use config::AppConfig;
-pub use executor::{ActiveGuidedRoute, InferredDestination, LocationEngine};
+pub use executor::{
+    ActiveGuidedRoute, CachedCandidate, CachedPlan, InferredDestination, LocationEngine, PlanCache,
+    compare_cached_candidates,
+};
 pub use http_api::build_router;
 pub use memory::{
     MemoryStore, cell_to_i64, corridor_hash, i64_to_cell, lat_lon_to_h3_i64,
     lat_lon_to_h3_res8_i64,
 };
 pub use navigation::{
-    BrakingEnvelope, NavigationCueTrigger, compute_braking_envelope, evaluate_upcoming_turn,
+    BrakingEnvelope, NavigationCueTrigger, compute_braking_envelope, cumulative_polyline_distances,
+    evaluate_upcoming_turn, project_along_polyline_windowed,
 };
 pub use ports::{EngineError, EventSink, deterministic_alert_id};
 pub use radar::{
@@ -43,8 +47,14 @@ pub use saiy_sink::{
 pub use sinks::{
     AlertStatus, BufferedAlert, CompositeSink, EventBufferSink, LogWebhookSink, OutboundEnvelope,
 };
-pub use types::{OsmRoad, RoutePreference, RouteWaypoint, WaypointKind};
-pub use valhalla::{ValhallaClient, decode_polyline6, encode_polyline6, sample_polyline_h3_res9};
+pub use types::{
+    DisambiguationCandidate, DisambiguationPrompt, OsmRoad, PlanCompareRequest, PlanCompareResult,
+    PlanSelectRequest, ResolveDisambiguationRequest, RouteCandidateSummary, RoutePreference,
+    RouteWaypoint, WaypointKind,
+};
+pub use valhalla::{
+    RoutingBackend, ValhallaClient, decode_polyline6, encode_polyline6, sample_polyline_h3_res9,
+};
 pub use vrp::{
     DEFAULT_STOP_SERVICE_MIN, VrpSolution, VrpStop, geojson_isochrone_to_h3_res9, solve_vrp,
     solve_vrp_with_prereqs,

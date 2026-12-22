@@ -19,6 +19,8 @@ habit_confidence_threshold = 0.75
 poi_cooldown_min = 45
 fuel_range_km = 250.0
 fuel_reserve_km = 40.0
+off_route_threshold_m = 75.0
+off_route_consecutive_ticks = 2
 
 [events]
 ring_buffer_capacity = 100
@@ -54,3 +56,22 @@ pid_file = "location.pid"
 agent_socket = "agent.sock"
 board_socket = "board.sock"
 queue_capacity = 1000
+
+[routing]
+total_plan_budget_ms = 3500                # End-to-end latency budget for planning intents
+parallel_profiles_max = 3                  # Max route profiles synthesized concurrently
+plan_cache_capacity = 32                   # Bounded in-memory PlanCache slots
+plan_cache_ttl_s = 900                     # PlanCache TTL in seconds (15 min)
+disambiguation_ttl_s = 300                 # Stationary disambiguation token TTL (5 min)
+clarification_confidence_gap = 0.15        # Score gap below which stationary requests ask for disambiguation
+
+[scoring]
+max_candidates = 3                         # Max route candidates returned and cached per plan
+
+[spatial_index]
+enable_rtree = true                        # Use SQLite R-Tree 2D spatial index for road bbox queries
+enable_trigram_fts = true                  # Use trigram FTS5 fallback for typo/substring search
+
+[agent_output]
+max_maneuvers_in_agent_brief = 8           # Cap maneuvers returned over Saiy UDS agent link
+include_candidate_polylines = false        # Omit raw candidate polylines on UDS agent link

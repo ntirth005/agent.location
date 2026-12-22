@@ -298,7 +298,7 @@ impl MemoryStore {
 
     pub async fn list_overlay(&self) -> Result<Vec<OverlayEntry>, EngineError> {
         self.read_async(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, target_label, osm_id, rule_type, lat, lon, h3_res9, polygon_json,
                         tags_json, valid_hours, weight_delta, note, updated_at
                  FROM private_overlay ORDER BY updated_at DESC",
@@ -319,18 +319,17 @@ impl MemoryStore {
     ) -> Result<Option<OverlayEntry>, EngineError> {
         let lbl = label.trim().to_string();
         self.read_async(move |conn| {
-            conn.query_row(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, target_label, osm_id, rule_type, lat, lon, h3_res9, polygon_json,
                         tags_json, valid_hours, weight_delta, note, updated_at
                  FROM private_overlay
                  WHERE target_label = ?1 COLLATE NOCASE
                  ORDER BY CASE rule_type WHEN 'place_alias' THEN 0 ELSE 1 END, updated_at DESC
                  LIMIT 1",
-                params![lbl],
-                map_overlay_row,
-            )
-            .optional()
-            .map_err(Into::into)
+            )?;
+            stmt.query_row(params![lbl], map_overlay_row)
+                .optional()
+                .map_err(Into::into)
         })
         .await
     }
@@ -376,7 +375,7 @@ impl MemoryStore {
 
         let candidates = self
             .read_async(|conn| {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT id, target_label, osm_id, rule_type, lat, lon, h3_res9, polygon_json,
                             tags_json, valid_hours, weight_delta, note, updated_at
                      FROM private_overlay
@@ -598,7 +597,7 @@ impl MemoryStore {
 
     pub async fn list_active_watches(&self, now_unix: i64) -> Result<Vec<ActiveWatch>, EngineError> {
         self.read_async(move |conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT watch_id, owner_module, categories_json, max_detour_m, expires_at, updated_at
                  FROM active_watches
                  WHERE expires_at IS NULL OR expires_at > ?1
@@ -627,7 +626,7 @@ impl MemoryStore {
 
     pub async fn list_geofences(&self) -> Result<Vec<GeofenceRule>, EngineError> {
         self.read_async(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT rule_id, target_label, lat, lon, eta_threshold_min, min_speed_kph,
                         webhook_action, enabled, last_fired_at
                  FROM geofence_rules ORDER BY target_label",

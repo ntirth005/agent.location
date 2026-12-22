@@ -1,6 +1,13 @@
-use chrono::{Duration as ChronoDuration, Local, NaiveDateTime, NaiveTime, Timelike};
+use std::collections::{HashMap, HashSet};
 
-use crate::memory::corridor_hash;
+use chrono::{Duration as ChronoDuration, Local, NaiveDateTime, NaiveTime, Timelike, Utc};
+use h3o::{LatLng, Resolution};
+use tokio::task::JoinSet;
+use uuid::Uuid;
+
+use crate::feeds::AqiSnapshot;
+use crate::memory::{cell_to_i64, corridor_hash};
+use crate::navigation::cumulative_polyline_distances;
 use crate::ports::{EngineError, EventSink};
 use crate::types::{
     BoundingBox, IntentAction, MotionState, RoutePreference, RouteWaypoint, SelectedStop,
@@ -11,11 +18,14 @@ use crate::vrp::{DEFAULT_STOP_SERVICE_MIN, VrpStop, solve_vrp_with_prereqs};
 
 use super::avoid::find_avoid_violations;
 use super::loops::{is_round_trip_dest_sentinel, is_round_trip_request, target_loop_distance_km};
+use super::plan_cache::{
+    CachedCandidate, CachedPlan, candidate_h3_res9_set, extract_road_names,
+};
 use super::search::{find_matching_via_index, nearest_point_index};
 use super::via::{ResolvedVia, verify_via_compliance};
 use super::{
     ActiveGuidedRoute, EXCLUSION_BBOX_MARGIN_DEG, LocationEngine, MAX_VALHALLA_EXCLUDE_LOCATIONS,
-    filter_and_cap_exclusions, parse_local_time_or_datetime, sample_route_points,
+    ResolvedPlace, filter_and_cap_exclusions, parse_local_time_or_datetime, sample_route_points,
 };
 
 impl<S: EventSink> LocationEngine<S> {
@@ -24,14 +34,56 @@ impl<S: EventSink> LocationEngine<S> {
         intent: &SpatialIntent,
         vehicle: VehicleProfile,
     ) -> Result<SpatialResult, EngineError> {
+        self.execute_routing_intent_with_overrides(intent, vehicle, None, None)
+            .await
+    }
+
+    pub(super) async fn execute_routing_intent_with_overrides(
+        &self,
+        intent: &SpatialIntent,
+        vehicle: VehicleProfile,
+        origin_override: Option<ResolvedPlace>,
+        dest_override: Option<ResolvedPlace>,
+    ) -> Result<SpatialResult, EngineError> {
         let route_prefs = RoutePreference::parse_list(&intent.route_prefs);
         let round_trip = is_round_trip_request(intent, &route_prefs);
 
-        let origin = self
-            .resolve_origin(intent.origin.as_deref(), intent.allow_web_lookup)
-            .await?;
+        // Stationary-only disambiguation for ambiguous origin text (never interrupts moving riders).
+        if origin_override.is_none()
+            && let Some(prompt) = self
+                .check_stationary_disambiguation("origin", intent.origin.as_deref(), None, intent)
+                .await?
+        {
+            return Ok(disambiguation_result(intent.action, vehicle, prompt));
+        }
 
-        let dest = if round_trip && is_round_trip_dest_sentinel(intent.destination.as_deref()) {
+        let origin = match origin_override {
+            Some(o) => o,
+            None => {
+                self.resolve_origin(intent.origin.as_deref(), intent.allow_web_lookup)
+                    .await?
+            }
+        };
+
+        let is_round_trip_sentinel =
+            round_trip && is_round_trip_dest_sentinel(intent.destination.as_deref());
+        if dest_override.is_none()
+            && !is_round_trip_sentinel
+            && let Some(prompt) = self
+                .check_stationary_disambiguation(
+                    "destination",
+                    intent.destination.as_deref(),
+                    Some((origin.lat, origin.lon)),
+                    intent,
+                )
+                .await?
+        {
+            return Ok(disambiguation_result(intent.action, vehicle, prompt));
+        }
+
+        let dest = if let Some(d) = dest_override {
+            d
+        } else if is_round_trip_sentinel {
             let mut d = origin.clone();
             d.label = format!("{} (round trip)", origin.label);
             d
@@ -44,16 +96,92 @@ impl<S: EventSink> LocationEngine<S> {
             .await?
         };
 
-        // Check manual rain override first, otherwise poll cached Open-Meteo weather.
+        let local_now = Local::now();
+        let after_sunset = local_now.hour() >= 18
+            || local_now.hour() < 6
+            || route_prefs.contains(&RoutePreference::WellLit);
+
+        // Concurrent pre-checks: weather rain check, Tier 1 traffic, ephemeral avoids,
+        // via_roads, via_areas, historical time-slot multiplier, and regret calibration.
         let manual_rain = self
             .runtime
             .read()
             .ok()
             .and_then(|rt| rt.rain_hazard_manual_override);
+        let traffic_enabled = self.traffic.is_enabled();
+        let corridor_bbox = BoundingBox::from_points(
+            &[(origin.lat, origin.lon), (dest.lat, dest.lon)],
+            EXCLUSION_BBOX_MARGIN_DEG,
+        );
+        let mid_pt = ((origin.lat + dest.lat) * 0.5, (origin.lon + dest.lon) * 0.5);
+        let chash = corridor_hash(origin.lat, origin.lon, dest.lat, dest.lon);
+
+        let rain_fut = async {
+            if let Some(forced) = manual_rain {
+                Some(forced)
+            } else {
+                self.weather_aqi.is_rain_hazard(origin.lat, origin.lon).await
+            }
+        };
+        let traffic_fut = async {
+            if traffic_enabled
+                && let Some(bbox) = corridor_bbox
+            {
+                Some(
+                    self.traffic
+                        .get_corridor_status(
+                            bbox,
+                            &[(origin.lat, origin.lon), mid_pt, (dest.lat, dest.lon)],
+                        )
+                        .await,
+                )
+            } else {
+                None
+            }
+        };
+        let avoid_fut = self.resolve_ephemeral_avoids(
+            &intent.avoid_places,
+            &route_prefs,
+            (origin.lat, origin.lon),
+            (dest.lat, dest.lon),
+            intent.allow_web_lookup,
+        );
+        let via_roads_fut = self.resolve_via_roads(
+            &intent.via_roads,
+            (origin.lat, origin.lon),
+            (dest.lat, dest.lon),
+            intent.allow_web_lookup,
+        );
+        let via_areas_fut = self.resolve_via_areas(
+            &intent.via_areas,
+            (origin.lat, origin.lon),
+            (dest.lat, dest.lon),
+            intent.allow_web_lookup,
+        );
+        let time_slot_fut = self.compute_time_slot_adjustment(intent);
+        let regret_fut = self.memory.average_regret_ratio(vehicle.as_str(), &chash);
+
+        let (
+            rain_opt,
+            traffic_report_opt,
+            ephemeral_avoid_res,
+            via_roads_res,
+            via_areas_res,
+            time_slot_res,
+            regret_res,
+        ) = tokio::join!(
+            rain_fut,
+            traffic_fut,
+            avoid_fut,
+            via_roads_fut,
+            via_areas_fut,
+            time_slot_fut,
+            regret_fut
+        );
+
         let rain_active = if let Some(forced) = manual_rain {
             forced
-        } else if let Some(live_rain) = self.weather_aqi.is_rain_hazard(origin.lat, origin.lon).await
-        {
+        } else if let Some(live_rain) = rain_opt {
             if let Ok(mut rt) = self.runtime.write() {
                 rt.rain_hazard_active = live_rain;
                 rt.ambient.rain_hazard_active = live_rain;
@@ -66,10 +194,13 @@ impl<S: EventSink> LocationEngine<S> {
                 .unwrap_or(false)
         };
 
-        let local_now = Local::now();
-        let after_sunset = local_now.hour() >= 18
-            || local_now.hour() < 6
-            || route_prefs.contains(&RoutePreference::WellLit);
+        let ephemeral_avoid = ephemeral_avoid_res?;
+        let (mut resolved_vias, mut missing_vias) = via_roads_res?;
+        let (area_vias, missing_areas) = via_areas_res?;
+        resolved_vias.extend(area_vias);
+        missing_vias.extend(missing_areas);
+        let (time_multiplier, target_time_opt, is_arrive_by) = time_slot_res?;
+        let regret_multiplier = regret_res.unwrap_or(1.0);
 
         // 1. Gather persistent Private Overlay exclusions + spatial bbox pre-filtering + 50-pt cap.
         let active_exclusions = self
@@ -83,17 +214,7 @@ impl<S: EventSink> LocationEngine<S> {
         );
 
         // 2. Merge Tier 1 live traffic closures / standstill jams.
-        if self.traffic.is_enabled()
-            && let Some(bbox) = BoundingBox::from_points(
-                &[(origin.lat, origin.lon), (dest.lat, dest.lon)],
-                EXCLUSION_BBOX_MARGIN_DEG,
-            )
-        {
-            let mid = ((origin.lat + dest.lat) * 0.5, (origin.lon + dest.lon) * 0.5);
-            let report = self
-                .traffic
-                .get_corridor_status(bbox, &[(origin.lat, origin.lon), mid, (dest.lat, dest.lon)])
-                .await;
+        if let Some(report) = traffic_report_opt {
             for c in report.closures {
                 if filtered.locations.len() < MAX_VALHALLA_EXCLUDE_LOCATIONS {
                     filtered.locations.push((c.lat, c.lon));
@@ -128,16 +249,7 @@ impl<S: EventSink> LocationEngine<S> {
             }
         }
 
-        // 3. Resolve EPHEMERAL one-trip `avoid_places` + `no_flyovers` (never touches `private_overlay`!).
-        let ephemeral_avoid = self
-            .resolve_ephemeral_avoids(
-                &intent.avoid_places,
-                &route_prefs,
-                (origin.lat, origin.lon),
-                (dest.lat, dest.lon),
-                intent.allow_web_lookup,
-            )
-            .await?;
+        // 3. Merge EPHEMERAL one-trip `avoid_places` + `no_flyovers` (never touches `private_overlay`!).
         for pt in &ephemeral_avoid.exclude_locations {
             if filtered.locations.len() < MAX_VALHALLA_EXCLUDE_LOCATIONS
                 && !filtered
@@ -155,29 +267,11 @@ impl<S: EventSink> LocationEngine<S> {
             .hazards
             .extend(ephemeral_avoid.avoided_labels.iter().cloned());
 
-        // 4. Resolve typed `via_roads` (roads, chains, chowks, landmark-roads) & `via_areas` (wide areas).
-        let (mut resolved_vias, mut missing_vias) = self
-            .resolve_via_roads(
-                &intent.via_roads,
-                (origin.lat, origin.lon),
-                (dest.lat, dest.lon),
-                intent.allow_web_lookup,
-            )
-            .await?;
-        let (area_vias, missing_areas) = self
-            .resolve_via_areas(
-                &intent.via_areas,
-                (origin.lat, origin.lon),
-                (dest.lat, dest.lon),
-                intent.allow_web_lookup,
-            )
-            .await?;
-        resolved_vias.extend(area_vias);
-        missing_vias.extend(missing_areas);
-
-        // 5. Base route — handle calibrated distance/time loop if round-trip has no explicit stops/vias.
+        // 5. Base route & multi-candidate synthesis.
         let mut loop_note: Option<String> = None;
         let mut alt_note: Option<String> = None;
+        let mut synthesized_pool: Vec<(String, ValhallaRouteOption)> = Vec::new();
+
         let (mut chosen_route, mut active_waypoints) = if round_trip
             && intent.stops.is_empty()
             && resolved_vias.is_empty()
@@ -211,7 +305,7 @@ impl<S: EventSink> LocationEngine<S> {
 
             let want_alternates = resolved_vias.is_empty();
             let base_req = RouteRequest {
-                waypoints: base_waypoints,
+                waypoints: base_waypoints.clone(),
                 vehicle,
                 alternates: if want_alternates { 2 } else { 0 },
                 exclude_locations: filtered.locations.clone(),
@@ -219,11 +313,117 @@ impl<S: EventSink> LocationEngine<S> {
                 after_sunset,
                 route_prefs: route_prefs.clone(),
             };
-            let base_options = self.valhalla.route(&base_req).await?;
+
+            // Fan out secondary profiles concurrently when no explicit user profile/avoid/via/stop
+            // constraints restrict the request, keeping single-call semantics for constrained tests.
+            let allow_multi_profile = intent.action != IntentAction::SearchCorridor
+                && !round_trip
+                && intent.stops.is_empty()
+                && resolved_vias.is_empty()
+                && intent.avoid_places.is_empty()
+                && route_prefs.is_empty()
+                && self.config.routing.parallel_profiles_max > 1;
+
+            let mut labeled_options: Vec<(String, ValhallaRouteOption)> = Vec::new();
+            let primary_options = if allow_multi_profile {
+                let extra_profiles: Vec<(&'static str, Vec<RoutePreference>)> = vec![
+                    ("main_roads", vec![RoutePreference::MainRoads]),
+                    ("fewer_turns", vec![RoutePreference::FewerTurns]),
+                ]
+                .into_iter()
+                .take(self.config.routing.parallel_profiles_max.saturating_sub(1))
+                .collect();
+
+                let mut join_set = JoinSet::new();
+                for (prof_idx, (prof_label, prof_prefs)) in extra_profiles.into_iter().enumerate() {
+                    let client = self.valhalla.clone();
+                    let req = RouteRequest {
+                        waypoints: base_waypoints.clone(),
+                        vehicle,
+                        alternates: 0,
+                        exclude_locations: filtered.locations.clone(),
+                        exclude_polygons: filtered.polygons.clone(),
+                        after_sunset,
+                        route_prefs: prof_prefs,
+                    };
+                    join_set.spawn(async move { (prof_idx, prof_label, client.route(&req).await) });
+                }
+
+                let primary_res = self.valhalla.route(&base_req).await;
+                let mut secondary_results: Vec<(usize, &'static str, Vec<ValhallaRouteOption>)> =
+                    Vec::new();
+                while let Some(joined) = join_set.join_next().await {
+                    if let Ok((p_idx, p_label, Ok(opts))) = joined {
+                        secondary_results.push((p_idx, p_label, opts));
+                    }
+                }
+                secondary_results.sort_by_key(|(idx, _, _)| *idx);
+
+                let primary_opts = primary_res?;
+                let mut seen_sigs: HashSet<(String, usize, i64)> = HashSet::new();
+                for (i, opt) in primary_opts.iter().enumerate() {
+                    let sig = (
+                        opt.encoded_polyline6.clone(),
+                        opt.rich_maneuvers.len(),
+                        (opt.duration_s / 5.0).round() as i64,
+                    );
+                    if seen_sigs.insert(sig) {
+                        let label = if i == 0 {
+                            "balanced".to_string()
+                        } else {
+                            format!("alternate_{i}")
+                        };
+                        labeled_options.push((label, opt.clone()));
+                    }
+                }
+                for (_, p_label, opts) in secondary_results {
+                    for opt in opts {
+                        let sig = (
+                            opt.encoded_polyline6.clone(),
+                            opt.rich_maneuvers.len(),
+                            (opt.duration_s / 5.0).round() as i64,
+                        );
+                        if seen_sigs.insert(sig) {
+                            labeled_options.push((p_label.to_string(), opt));
+                        }
+                    }
+                }
+                primary_opts
+            } else {
+                let opts = self.valhalla.route(&base_req).await?;
+                let mut seen_sigs: HashSet<(String, usize, i64)> = HashSet::new();
+                for (i, opt) in opts.iter().enumerate() {
+                    let sig = (
+                        opt.encoded_polyline6.clone(),
+                        opt.rich_maneuvers.len(),
+                        (opt.duration_s / 5.0).round() as i64,
+                    );
+                    if seen_sigs.insert(sig) {
+                        let label = if i == 0 {
+                            if route_prefs.is_empty() {
+                                "balanced".to_string()
+                            } else {
+                                "preferred".to_string()
+                            }
+                        } else {
+                            format!("alternate_{i}")
+                        };
+                        labeled_options.push((label, opt.clone()));
+                    }
+                }
+                opts
+            };
+
+            let all_opts: Vec<ValhallaRouteOption> = if !labeled_options.is_empty() {
+                labeled_options.iter().map(|(_, o)| o.clone()).collect()
+            } else {
+                primary_options
+            };
             let (selected, note) = self
-                .select_preferred_alternate(&base_options, intent.aqi_aware, &route_prefs)
+                .select_preferred_alternate(&all_opts, intent.aqi_aware, &route_prefs)
                 .await;
             alt_note = note;
+            synthesized_pool = labeled_options;
             (selected, active_wps)
         };
 
@@ -241,6 +441,7 @@ impl<S: EventSink> LocationEngine<S> {
             local_now.naive_local()
         };
 
+        let mut stops_rerouted = false;
         if !intent.stops.is_empty() {
             let (matched_stops, unfulfilled, pos_notes) = self
                 .match_corridor_stop_specs(
@@ -295,6 +496,7 @@ impl<S: EventSink> LocationEngine<S> {
                         && !rerouted.is_empty()
                     {
                         chosen_route = rerouted.remove(0);
+                        stops_rerouted = true;
                     }
                 }
             }
@@ -325,6 +527,7 @@ impl<S: EventSink> LocationEngine<S> {
         // 7. Post-Route Compliance Verifier:
         //    (a) Verify ephemeral `avoid_places` were not traversed; retry once with offending points injected.
         let mut compliance_warnings: Vec<String> = Vec::new();
+        let mut compliance_retried = false;
         if !ephemeral_avoid.targets.is_empty() && intent.action != IntentAction::SearchCorridor {
             let mut violations = find_avoid_violations(
                 &chosen_route,
@@ -365,6 +568,7 @@ impl<S: EventSink> LocationEngine<S> {
                     if remaining.len() < violations.len() {
                         chosen_route = candidate;
                         violations = remaining;
+                        compliance_retried = true;
                     }
                 }
             }
@@ -398,18 +602,12 @@ impl<S: EventSink> LocationEngine<S> {
         }
 
         let hazards_avoided = filtered.hazards;
+        let saved_exclude_locations = filtered.locations;
+        let saved_exclude_polygons = filtered.polygons;
 
         // 8. Apply Tier 2 edge_speed_history congestion multiplier & regret_log ETA calibration.
-        let (time_multiplier, target_time_opt, is_arrive_by) =
-            self.compute_time_slot_adjustment(intent).await?;
-        let chash = corridor_hash(origin.lat, origin.lon, dest.lat, dest.lon);
-        let regret_multiplier = self
-            .memory
-            .average_regret_ratio(vehicle.as_str(), &chash)
-            .await
-            .unwrap_or(1.0);
-        let adjusted_duration_min =
-            (chosen_route.duration_s / 60.0) * time_multiplier * regret_multiplier;
+        let eta_scale = time_multiplier * regret_multiplier;
+        let adjusted_duration_min = (chosen_route.duration_s / 60.0) * eta_scale;
         let distance_km = (chosen_route.distance_km * 10.0).round() / 10.0;
 
         // Fuel / EV range guard for motorized vehicles.
@@ -458,6 +656,123 @@ impl<S: EventSink> LocationEngine<S> {
             &dest.label,
         );
 
+        // 9. Build & cache multi-candidate plan (`plan_id` + `r1..rN`) in `PlanCache` for
+        //    sub-ms `compare_candidates` and zero-Valhalla `select_candidate`.
+        let (plan_id_opt, candidate_summaries) = if intent.action != IntentAction::SearchCorridor {
+            let max_cands = self.config.scoring.max_candidates.clamp(1, 5);
+            let mut candidate_inputs: Vec<(String, ValhallaRouteOption)> = Vec::new();
+            candidate_inputs.push(("selected".to_string(), chosen_route.clone()));
+            if !stops_rerouted && !compliance_retried {
+                for (label, mut opt) in synthesized_pool {
+                    if opt.encoded_polyline6 == chosen_route.encoded_polyline6 {
+                        candidate_inputs[0].0 = label;
+                        continue;
+                    }
+                    annotate_stop_arrival_maneuvers(
+                        &mut opt.rich_maneuvers,
+                        &mut opt.maneuvers,
+                        &selected_stops,
+                        &dest.label,
+                    );
+                    candidate_inputs.push((label, opt));
+                }
+            }
+            candidate_inputs.truncate(max_cands);
+
+            // Batch-fetch AQI once across all candidate sample points if aqi_aware is enabled.
+            let aqi_map: HashMap<i64, AqiSnapshot> =
+                if intent.aqi_aware && self.weather_aqi.is_enabled() {
+                    let mut all_samples = Vec::new();
+                    for (_, opt) in &candidate_inputs {
+                        all_samples.extend(sample_route_points(&opt.points, 5));
+                    }
+                    self.weather_aqi.get_aqi_batch(&all_samples).await
+                } else {
+                    HashMap::new()
+                };
+
+            let lambda = self.config.feeds.aqi_exposure_lambda.max(0.0);
+            let cached_candidates: Vec<CachedCandidate> = candidate_inputs
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (profile_label, opt))| {
+                    let dur_min = (opt.duration_s / 60.0) * eta_scale;
+                    let dist_km = (opt.distance_km * 10.0).round() / 10.0;
+                    let (avg_aqi, score) = if !aqi_map.is_empty() {
+                        let samples = sample_route_points(&opt.points, 5);
+                        let dt_k = dur_min / (samples.len().max(1) as f64);
+                        let mut pm_sum = 0.0;
+                        let mut exposure = 0.0;
+                        let mut cnt = 0usize;
+                        for (la, lo) in samples {
+                            if let Ok(ll) = LatLng::new(la, lo) {
+                                let cell = cell_to_i64(ll.to_cell(Resolution::Seven));
+                                if let Some(snap) = aqi_map.get(&cell) {
+                                    pm_sum += snap.pm2_5;
+                                    exposure += snap.pm2_5 * dt_k;
+                                    cnt += 1;
+                                }
+                            }
+                        }
+                        if cnt > 0 {
+                            (Some(pm_sum / cnt as f64), dur_min + lambda * exposure)
+                        } else {
+                            (None, dur_min)
+                        }
+                    } else {
+                        (None, dur_min)
+                    };
+                    let road_names = extract_road_names(&opt);
+                    let h3_res9_cells = candidate_h3_res9_set(&opt.points);
+                    CachedCandidate {
+                        candidate_id: format!("r{}", idx + 1),
+                        profile_label,
+                        option: opt,
+                        adjusted_duration_min: dur_min,
+                        distance_km: dist_km,
+                        avg_aqi,
+                        score,
+                        road_names,
+                        h3_res9_cells,
+                    }
+                })
+                .collect();
+
+            let summaries = cached_candidates
+                .iter()
+                .map(|c| c.to_summary(self.config.agent_output.include_candidate_polylines))
+                .collect();
+
+            let plan_id = format!("plan_{}", Uuid::new_v4().simple());
+            let now_unix = Utc::now().timestamp();
+            let ttl_s = self.config.routing.plan_cache_ttl_s.max(30);
+            if let Ok(mut rt) = self.runtime.write() {
+                rt.plan_cache.insert(
+                    CachedPlan {
+                        plan_id: plan_id.clone(),
+                        created_at: now_unix,
+                        expires_at: now_unix + ttl_s,
+                        vehicle,
+                        origin_label: origin.label.clone(),
+                        origin: (origin.lat, origin.lon),
+                        destination_label: dest.label.clone(),
+                        destination: (dest.lat, dest.lon),
+                        hazards_avoided: hazards_avoided.clone(),
+                        selected_stops: selected_stops.clone(),
+                        exclude_locations: saved_exclude_locations.clone(),
+                        exclude_polygons: saved_exclude_polygons.clone(),
+                        after_sunset,
+                        route_prefs: route_prefs.clone(),
+                        candidates: cached_candidates,
+                    },
+                    now_unix,
+                );
+            }
+            (Some(plan_id), summaries)
+        } else {
+            (None, Vec::new())
+        };
+
         // Non-hijacking rule: update active guided route ONLY when action == Route AND start_guidance == true.
         if intent.action == IntentAction::Route && intent.start_guidance {
             let mut waypoints = vec![(origin.lat, origin.lon)];
@@ -465,6 +780,7 @@ impl<S: EventSink> LocationEngine<S> {
                 waypoints.push((s.lat, s.lon));
             }
             waypoints.push((dest.lat, dest.lon));
+            let cum_dist_m = cumulative_polyline_distances(&chosen_route.points);
 
             if let Ok(mut rt) = self.runtime.write() {
                 rt.active_guided_route = Some(ActiveGuidedRoute {
@@ -472,12 +788,17 @@ impl<S: EventSink> LocationEngine<S> {
                     destination: (dest.lat, dest.lon),
                     waypoints,
                     polyline: chosen_route.points.clone(),
+                    cum_dist_m,
                     encoded_polyline6: chosen_route.encoded_polyline6.clone(),
                     maneuvers: chosen_route.rich_maneuvers.clone(),
                     stops: selected_stops.clone(),
                     vehicle,
                     duration_min: adjusted_duration_min,
                     distance_km,
+                    route_prefs,
+                    exclude_locations: saved_exclude_locations,
+                    exclude_polygons: saved_exclude_polygons,
+                    after_sunset,
                 });
                 rt.ambient.motion_state = MotionState::MovingGuided;
                 rt.ambient.destination_label = Some(dest.label.clone());
@@ -561,6 +882,9 @@ impl<S: EventSink> LocationEngine<S> {
             trips: Vec::new(),
             range_warning,
             ambient: None,
+            plan_id: plan_id_opt,
+            candidates: candidate_summaries,
+            disambiguation: None,
         })
     }
 
@@ -799,31 +1123,44 @@ impl<S: EventSink> LocationEngine<S> {
         (options[0].clone(), None)
     }
 
-    /// Score route alternates with the BreathBudget AQI objective:
+    /// Score route alternates with the BreathBudget AQI objective using batched H3 Res 7
+    /// concurrent AQI fetches:
     /// `J(r) = T(r) + lambda * sum(PM2.5(k) * dt_k)` where `T(r)` is travel time in minutes.
     async fn select_breath_budget_route(
         &self,
         options: &[ValhallaRouteOption],
     ) -> (ValhallaRouteOption, Option<String>) {
         let lambda = self.config.feeds.aqi_exposure_lambda.max(0.0);
+        let sampled_per_opt: Vec<Vec<(f64, f64)>> = options
+            .iter()
+            .map(|opt| sample_route_points(&opt.points, 5))
+            .collect();
+        let all_pts: Vec<(f64, f64)> = sampled_per_opt
+            .iter()
+            .flat_map(|pts| pts.iter().copied())
+            .collect();
+        let aqi_map = self.weather_aqi.get_aqi_batch(&all_pts).await;
+
         let mut best_idx = 0usize;
         let mut best_score = f64::INFINITY;
         let mut best_avg_pm25 = 0.0;
 
-        for (idx, opt) in options.iter().enumerate() {
+        for (idx, (opt, sample_pts)) in options.iter().zip(sampled_per_opt.iter()).enumerate() {
             let t_min = opt.duration_s / 60.0;
-            let sample_pts = sample_route_points(&opt.points, 5);
             let m = sample_pts.len().max(1) as f64;
             let dt_k = t_min / m;
 
             let mut exposure_sum = 0.0;
             let mut pm_sum = 0.0;
             let mut pm_cnt = 0usize;
-            for (lat, lon) in sample_pts {
-                if let Some(aqi) = self.weather_aqi.get_aqi(lat, lon).await {
-                    exposure_sum += aqi.pm2_5 * dt_k;
-                    pm_sum += aqi.pm2_5;
-                    pm_cnt += 1;
+            for &(lat, lon) in sample_pts {
+                if let Ok(ll) = LatLng::new(lat, lon) {
+                    let cell = cell_to_i64(ll.to_cell(Resolution::Seven));
+                    if let Some(aqi) = aqi_map.get(&cell) {
+                        exposure_sum += aqi.pm2_5 * dt_k;
+                        pm_sum += aqi.pm2_5;
+                        pm_cnt += 1;
+                    }
                 }
             }
             let score = t_min + lambda * exposure_sum;
@@ -851,9 +1188,38 @@ impl<S: EventSink> LocationEngine<S> {
     }
 }
 
+fn disambiguation_result(
+    action: IntentAction,
+    vehicle: VehicleProfile,
+    prompt: crate::types::DisambiguationPrompt,
+) -> SpatialResult {
+    SpatialResult {
+        ok: true,
+        action,
+        vehicle,
+        feasible: false,
+        summary: prompt.prompt.clone(),
+        total_duration_min: 0.0,
+        total_distance_km: 0.0,
+        eta_local: None,
+        recommended_depart_local: None,
+        hazards_avoided: Vec::new(),
+        selected_stops: Vec::new(),
+        next_maneuvers: Vec::new(),
+        maneuvers: Vec::new(),
+        encoded_polyline6: String::new(),
+        trips: Vec::new(),
+        range_warning: None,
+        ambient: None,
+        plan_id: None,
+        candidates: Vec::new(),
+        disambiguation: Some(prompt),
+    }
+}
+
 /// Rewrite generic multi-leg `"Arrive at destination"` instructions from Valhalla/OSRM so
 /// intermediate stop legs clearly announce `"Arrive at Stop 1: Pharmacy (pharmacy)"` and the
-/// final leg announces `"Arrive at <destination>"`.
+/// final leg announces `"Arrive at <destination>"`, while preserving leg distance suffixes.
 fn annotate_stop_arrival_maneuvers(
     rich_maneuvers: &mut [crate::types::RouteManeuver],
     maneuver_texts: &mut Vec<String>,
@@ -910,10 +1276,18 @@ fn annotate_stop_arrival_maneuvers(
         }
     }
 
-    // Keep string maneuvers in sync with rich_maneuvers.
+    // Keep string maneuvers in sync with rich_maneuvers while preserving distance suffixes.
     *maneuver_texts = rich_maneuvers
         .iter()
-        .map(|m| m.instruction.clone())
+        .map(|m| {
+            if m.length_m >= 1000.0 {
+                format!("{} ({:.1} km)", m.instruction, m.length_m / 1000.0)
+            } else if m.length_m > 0.0 {
+                format!("{} ({:.0} m)", m.instruction, m.length_m.round())
+            } else {
+                m.instruction.clone()
+            }
+        })
         .collect();
 }
 

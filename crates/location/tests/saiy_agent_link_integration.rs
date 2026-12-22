@@ -250,13 +250,13 @@ async fn test_agent_card_bounds_permissions_pid_lock_and_describe() {
     assert_eq!(desc["card"]["contract"], 1);
 
     let tools = desc["card"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 8);
     let resolve_tool = tools
         .iter()
         .find(|t| t["name"] == "resolve_alert")
         .expect("resolve_alert tool present");
     assert_eq!(resolve_tool["offered"], false);
-    assert_eq!(desc["card"]["claims"].as_array().unwrap().len(), 5);
+    assert_eq!(desc["card"]["claims"].as_array().unwrap().len(), 8);
     assert_eq!(
         desc["card"]["interactions"],
         json!(["notice", "question", "approval"])
@@ -983,5 +983,242 @@ async fn test_end_to_end_closed_loop_grocery_watch_over_uds() {
 
     let _ = agent_stop.send(true);
     let _ = board_stop.send(true);
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn test_uds_plan_compare_select_disambiguate_and_compact_output() {
+    let tmp = TempDir::new().unwrap();
+    let location_sock = tmp.path().join("location.sock");
+    let pid_path = tmp.path().join("location.pid");
+
+    // Mock Valhalla returning distinct routes per costing profile + >4 maneuvers so we verify truncation.
+    let valhalla_app = Router::new()
+        .route("/status", get(|| async { Json(json!({"version": "3.5.0"})) }))
+        .route(
+            "/route",
+            post(|Json(body): Json<Value>| async move {
+                let locs = body["locations"].as_array().cloned().unwrap_or_default();
+                let start = (
+                    locs.first().and_then(|l| l["lat"].as_f64()).unwrap_or(19.076),
+                    locs.first().and_then(|l| l["lon"].as_f64()).unwrap_or(72.877),
+                );
+                let end = (
+                    locs.last().and_then(|l| l["lat"].as_f64()).unwrap_or(19.120),
+                    locs.last().and_then(|l| l["lon"].as_f64()).unwrap_or(72.885),
+                );
+                let opts = body["costing_options"]
+                    .as_object()
+                    .and_then(|m| m.values().next());
+                let fewer_turns = opts
+                    .and_then(|v| v.get("maneuver_penalty"))
+                    .and_then(Value::as_f64)
+                    .is_some_and(|v| v >= 20.0);
+                let main_roads = opts
+                    .and_then(|v| v.get("use_living_streets"))
+                    .and_then(Value::as_f64)
+                    .is_some_and(|v| v <= 0.01);
+                let (mid, road, time_s, dist_km) = if fewer_turns {
+                    (((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0 - 0.012), "Bandra Backroad", 900.0, 5.8)
+                } else if main_roads {
+                    (((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0 + 0.010), "Linking Road", 780.0, 5.6)
+                } else {
+                    (((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0), "Western Highway", 700.0, 5.4)
+                };
+                let shape = encode_polyline6(&[start, mid, end]).unwrap();
+                let maneuvers: Vec<Value> = (0..8)
+                    .map(|i| {
+                        json!({
+                            "instruction": format!("Step {} on {}", i + 1, road),
+                            "street_names": [road],
+                            "length": dist_km / 8.0,
+                            "time": time_s / 8.0,
+                            "type": if i == 7 { 4 } else { 1 },
+                            "begin_shape_index": 0,
+                            "end_shape_index": 2
+                        })
+                    })
+                    .collect();
+                Json(json!({
+                    "trip": {
+                        "summary": {"time": time_s, "length": dist_km},
+                        "legs": [{"shape": shape, "maneuvers": maneuvers}]
+                    }
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vaddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, valhalla_app).await.unwrap();
+    });
+
+    let mut cfg = AppConfig::default();
+    cfg.runtime.valhalla_url = format!("http://{vaddr}");
+    cfg.agent_output.max_maneuvers_in_agent_brief = 3;
+    cfg.agent_output.include_candidate_polylines = false;
+
+    let store = MemoryStore::open(tmp.path().join("uds_plan.db")).unwrap();
+    let (h9a, h10a) = lat_lon_to_h3_i64(19.0600, 72.8300).unwrap();
+    let (h9b, h10b) = lat_lon_to_h3_i64(19.0000, 72.8300).unwrap();
+    store
+        .bulk_upsert_pois(vec![
+            OsmPoi {
+                osm_id: "node:loc_a".to_string(),
+                name: "Bandra West".to_string(),
+                category: "locality".to_string(),
+                raw_tags_json: "{}".to_string(),
+                lat: 19.0600,
+                lon: 72.8300,
+                h3_res9: h9a,
+                h3_res10: h10a,
+            },
+            OsmPoi {
+                osm_id: "node:loc_b".to_string(),
+                name: "Lower Parel".to_string(),
+                category: "locality".to_string(),
+                raw_tags_json: "{}".to_string(),
+                lat: 19.0000,
+                lon: 72.8300,
+                h3_res9: h9b,
+                h3_res10: h10b,
+            },
+            OsmPoi {
+                osm_id: "node:bt_a".to_string(),
+                name: "Blue Tokai".to_string(),
+                category: "cafe".to_string(),
+                raw_tags_json: r#"{"opening_hours":"24/7"}"#.to_string(),
+                lat: 19.0602,
+                lon: 72.8302,
+                h3_res9: h9a,
+                h3_res10: h10a,
+            },
+            OsmPoi {
+                osm_id: "node:bt_b".to_string(),
+                name: "Blue Tokai".to_string(),
+                category: "cafe".to_string(),
+                raw_tags_json: r#"{"opening_hours":"24/7"}"#.to_string(),
+                lat: 19.0002,
+                lon: 72.8302,
+                h3_res9: h9b,
+                h3_res10: h10b,
+            },
+        ])
+        .await
+        .unwrap();
+
+    let buf = Arc::new(EventBufferSink::new(32));
+    let sink = Arc::new(CompositeSink::new(Arc::clone(&buf), None));
+    let engine = Arc::new(LocationEngine::new(cfg, store, sink));
+
+    let (uds_listener, _lock) =
+        AgentLinkServer::<CompositeSink>::bind_socket(&location_sock, &pid_path).unwrap();
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let server = Arc::new(AgentLinkServer::new(Arc::clone(&engine)));
+    tokio::spawn(async move {
+        let _ = server
+            .serve(uds_listener, async move {
+                let _ = stop_rx.wait_for(|&v| v).await;
+            })
+            .await;
+    });
+
+    let ctx = json!({"caller": "owner_typed", "authorization": "preapproved", "tainted": false});
+
+    // 1. Stationary ambiguous destination -> disambiguation prompt -> resolve_disambiguation over UDS.
+    let ambig = uds_roundtrip(
+        &location_sock,
+        &json!({
+            "op": "agent.call",
+            "v": 1,
+            "request_id": "plan-disambig-1",
+            "tool": "execute",
+            "args": {
+                "action": "route",
+                "vehicle": "car",
+                "origin": "19.0300,72.8300",
+                "destination": "Blue Tokai"
+            },
+            "context": ctx
+        }),
+    )
+    .await;
+    assert_eq!(ambig["ok"], true);
+    let token = ambig["result"]["disambiguation"]["disambiguation_token"]
+        .as_str()
+        .expect("disambiguation token returned")
+        .to_string();
+    let opt_id = ambig["result"]["disambiguation"]["options"][0]["option_id"]
+        .as_str()
+        .expect("option_id present")
+        .to_string();
+
+    let resolved = uds_roundtrip(
+        &location_sock,
+        &json!({
+            "op": "agent.call",
+            "v": 1,
+            "request_id": "plan-disambig-2",
+            "tool": "resolve_disambiguation",
+            "args": {
+                "disambiguation_token": token,
+                "option_id": opt_id
+            },
+            "context": ctx
+        }),
+    )
+    .await;
+    assert_eq!(resolved["ok"], true);
+    let plan_id = resolved["result"]["plan_id"]
+        .as_str()
+        .expect("plan_id returned")
+        .to_string();
+    let cands = resolved["result"]["candidates"].as_array().unwrap();
+    assert!(cands.len() >= 2);
+    // Compact agent output: maneuvers truncated to 3, candidate polylines omitted.
+    assert!(resolved["result"]["maneuvers"].as_array().unwrap().len() <= 3);
+    assert!(resolved["result"]["next_maneuvers"].as_array().unwrap().len() <= 3);
+    assert!(cands.iter().all(|c| c.get("encoded_polyline6").is_none()));
+
+    // 2. compare_candidates over UDS.
+    let cmp = uds_roundtrip(
+        &location_sock,
+        &json!({
+            "op": "agent.call",
+            "v": 1,
+            "request_id": "plan-cmp-1",
+            "tool": "compare_candidates",
+            "args": {
+                "plan_id": plan_id,
+                "candidate_a": cands[0]["candidate_id"],
+                "candidate_b": cands[1]["candidate_id"]
+            },
+            "context": ctx
+        }),
+    )
+    .await;
+    assert_eq!(cmp["ok"], true);
+    assert_eq!(cmp["result"]["plan_id"], plan_id);
+
+    // 3. select_candidate over UDS with start_guidance = true.
+    let sel = uds_roundtrip(
+        &location_sock,
+        &json!({
+            "op": "agent.call",
+            "v": 1,
+            "request_id": "plan-sel-1",
+            "tool": "select_candidate",
+            "args": {
+                "plan_id": plan_id,
+                "candidate_id": cands[1]["candidate_id"],
+                "start_guidance": true
+            },
+            "context": ctx
+        }),
+    )
+    .await;
+    assert_eq!(sel["ok"], true);
+    assert!(sel["result"]["maneuvers"].as_array().unwrap().len() <= 3);
+
     let _ = stop_tx.send(true);
 }

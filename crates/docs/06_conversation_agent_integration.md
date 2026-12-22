@@ -55,7 +55,10 @@
     • agent.call            │                          │ • announce (kind: notice)
       (execute, memory,     │                          │ • ask (question / approval)
        watch, snapshot,     │                          │ • withdraw_interaction
-       resolve_alert)       │                          │
+       resolve_alert,       │                          │
+       compare_candidates,  │                          │
+       select_candidate,    │                          │
+       resolve_disambiguation)                         │
                             ▼                          │
                     ┌──────────────────────────────────┴───────┐
                     │         locationd (Rust Daemon)          │
@@ -103,6 +106,9 @@ claims = [
   "location.watch",
   "location.snapshot",
   "location.alert_resolve",
+  "location.plan_compare",
+  "location.plan_select",
+  "location.disambiguate",
 ]
 interactions = ["notice", "question", "approval"]
 
@@ -131,6 +137,21 @@ timeout_s = 5
 risk = "low"
 offered = false
 timeout_s = 5
+
+[agents.location.tools.compare_candidates]
+risk = "read_only"
+guest_ok = false
+timeout_s = 5
+
+[agents.location.tools.select_candidate]
+risk = "low"
+guest_ok = false
+timeout_s = 5
+
+[agents.location.tools.resolve_disambiguation]
+risk = "low"
+guest_ok = false
+timeout_s = 15
 ```
 
 ### 3.2 `crates/saiy-protocol/src/auth_table.rs` (+ Exported `tests/fixtures/auth_table.json`)
@@ -329,6 +350,59 @@ ttl_s = 60
            "context_needs": [],
            "task_kind": "task",
            "offered": false
+         },
+         {
+           "name": "compare_candidates",
+           "description": "Compare two cached route candidates from a previous plan by time, distance, unique roads, and overlap.",
+           "parameters": {
+             "type": "object",
+             "properties": {
+               "plan_id": {"type": "string"},
+               "candidate_a": {"type": "string"},
+               "candidate_b": {"type": "string"}
+             },
+             "required": ["plan_id", "candidate_a", "candidate_b"]
+           },
+           "mode": "call",
+           "min_risk": "read_only",
+           "context_needs": [],
+           "task_kind": "task",
+           "offered": true
+         },
+         {
+           "name": "select_candidate",
+           "description": "Select a cached route candidate from a previous plan and optionally start live turn-by-turn guidance.",
+           "parameters": {
+             "type": "object",
+             "properties": {
+               "plan_id": {"type": "string"},
+               "candidate_id": {"type": "string"},
+               "start_guidance": {"type": "boolean"}
+             },
+             "required": ["plan_id", "candidate_id"]
+           },
+           "mode": "call",
+           "min_risk": "low",
+           "context_needs": [],
+           "task_kind": "task",
+           "offered": true
+         },
+         {
+           "name": "resolve_disambiguation",
+           "description": "Resolve an ambiguous destination or origin prompt by choosing one of the returned option_id candidates.",
+           "parameters": {
+             "type": "object",
+             "properties": {
+               "disambiguation_token": {"type": "string"},
+               "option_id": {"type": "string"}
+             },
+             "required": ["disambiguation_token", "option_id"]
+           },
+           "mode": "call",
+           "min_risk": "low",
+           "context_needs": [],
+           "task_kind": "task",
+           "offered": true
          }
        ],
        "claims": [
@@ -336,13 +410,16 @@ ttl_s = 60
          {"category": "location.memory", "tool": "memory"},
          {"category": "location.watch", "tool": "watch"},
          {"category": "location.snapshot", "tool": "snapshot"},
-         {"category": "location.alert_resolve", "tool": "resolve_alert"}
+         {"category": "location.alert_resolve", "tool": "resolve_alert"},
+         {"category": "location.plan_compare", "tool": "compare_candidates"},
+         {"category": "location.plan_select", "tool": "select_candidate"},
+         {"category": "location.disambiguate", "tool": "resolve_disambiguation"}
        ],
        "interactions": ["notice", "question", "approval"]
      }
    }
    ```
-* `AgentLinkRegistry` registers the `offered: true` tools in `ToolRegistry` as **`location_execute`**, **`location_memory`**, **`location_watch`**, and **`location_snapshot`**, while **`resolve_alert`** stays hidden (`offered: false`) and is invoked by `AgentDaemon` via `AgentCalls` (`location.alert_resolve`) when the user responds to an `ask` prompt/card.
+* `AgentLinkRegistry` registers the `offered: true` tools in `ToolRegistry` as **`location_execute`**, **`location_memory`**, **`location_watch`**, **`location_snapshot`**, **`location_compare_candidates`**, **`location_select_candidate`**, and **`location_resolve_disambiguation`**, while **`resolve_alert`** stays hidden (`offered: false`) and is invoked by `AgentDaemon` via `AgentCalls` (`location.alert_resolve`) when the user responds to an `ask` prompt/card.
 
 ### 4.2 Tool Invocation: `agent.call`
 Inbound calls arrive on `location.sock` as:
@@ -372,8 +449,9 @@ Inbound calls arrive on `location.sock` as:
 **Mandatory Handler Rules in `locationd`:**
 1. **Strict Argument Filtering & Validation:** Reject missing `request_id`, unknown `tool`, args > 256 KiB, missing required fields, or invalid enum/type values with `error_code: "bad_args"` / `"bad_request"` / `"unknown_tool"`. Strip undeclared properties.
 2. **`request_id` Idempotency & In-Flight Deduplication:** Maintain a bounded LRU cache (capacity ≥ 256) of successful (`ok: true`) replies keyed by `request_id`, and share in-flight execution if the same `request_id` arrives concurrently (never double-execute `memory` or `resolve_alert` on retry). Do **not** cache error replies so transient failures can be retried.
-3. **Compact Replies (Never Raw Multi-MB GeoJSON):**
-   * Success: `{"ok": true, "v": 1, "result": <SpatialResult | MemoryResult | WatchResult | AmbientContext | ResolutionOutcome>}`
+3. **Compact Replies & `[agent_output]` Enforcement (Never Raw Multi-MB GeoJSON):**
+   * Success: `{"ok": true, "v": 1, "result": <SpatialResult | PlanCompareResult | MemoryResult | WatchResult | AmbientContext | ResolutionOutcome>}`
+   * Before returning any `SpatialResult` over `location.sock` (`execute`, `select_candidate`, `resolve_disambiguation`, or `resolve_alert.updated_route`), `agent_link.rs` applies `[agent_output]` compactness policy: truncates `maneuvers` and `next_maneuvers` to `max_maneuvers_in_agent_brief` (default `8`) and strips `candidates[*].encoded_polyline6` when `include_candidate_polylines == false` (while leaving full geometry intact on the standalone HTTP harness).
    * Error / Refusal: `{"ok": false, "v": 1, "error_code": "...", "error": "...", "retryable": false}`
 
 | `EngineError` / Condition | `error_code` | `retryable` | `AgentLink` Semantics |
@@ -450,7 +528,7 @@ Covers `NAVIGATION_CUE`, `TRIP_INFERRED`, non-actionable `HAZARD_ALERT`, and inf
 > **Important `NAVIGATION_CUE` Fast-Path:** Because `NavigationCue` braking/turn advisories expire within seconds (`expires_at`), `SaiyEventSink` **SHOULD** drop queued `NAVIGATION_CUE` items whose `now >= expires_at` before sending, and `AgentDaemon`'s voice door **SHOULD** speak `spoken_brief` directly when `event == "NAVIGATION_CUE"` and `now < expires_at` rather than waiting on a slow LLM reword round-trip.
 
 #### Branch 2 — Actionable Prompt (`alert.requires_action == true`) → `op: "ask"`
-Covers `CORRIDOR_MATCH` (*"Reliance Fresh 600m ahead, stop?"*), reroute `HAZARD_ALERT` (*"Closure ahead, reroute saves 9 min?"*), and approval-gated `GEOFENCE_ACTION`. Send with `op: "ask"`, `kind: "question"` (with short options for voice/phone card) or `kind: "approval"`:
+Covers `CORRIDOR_MATCH` (*"Reliance Fresh 600m ahead, stop?"*), `OFF_ROUTE` (*"You're off route. Reroute from here?"*, default options `["Yes, reroute", "Keep going"]`), reroute `HAZARD_ALERT` (*"Closure ahead, reroute saves 9 min?"*), and approval-gated `GEOFENCE_ACTION`. Send with `op: "ask"`, `kind: "question"` (with short options for voice/phone card) or `kind: "approval"`:
 
 ```json
 {
@@ -481,7 +559,7 @@ Covers `CORRIDOR_MATCH` (*"Reliance Fresh 600m ahead, stop?"*), reroute `HAZARD_
 }
 ```
 * **Constraints (from `src/shared/agent_link/interactions.py`):**
-  * `event` **MUST** match `^[A-Z][A-Z0-9_]{0,47}$` (`CORRIDOR_MATCH`, `HAZARD_ALERT`, `TRIP_INFERRED`, `GEOFENCE_ACTION`, `NAVIGATION_CUE`).
+  * `event` **MUST** match `^[A-Z][A-Z0-9_]{0,47}$` (`CORRIDOR_MATCH`, `HAZARD_ALERT`, `TRIP_INFERRED`, `GEOFENCE_ACTION`, `NAVIGATION_CUE`, `OFF_ROUTE`).
   * `interaction_id` **MUST** match `^[A-Za-z0-9_.:\-]{1,128}$` (UUIDv5 `alert_id` fits directly; for `announce` notice records use `"n-" + alert_id` or deterministic hash ≤ 128 chars).
   * `summary`, `title`, `detail` capped at 4000 chars; `subject_id` capped at 160 chars; `payload` ≤ 256 KiB.
 

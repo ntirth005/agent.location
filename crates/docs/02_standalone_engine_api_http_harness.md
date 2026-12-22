@@ -13,11 +13,14 @@ All endpoints (except `GET /health`) **MUST** require `Authorization: Bearer <co
 | :--- | :--- | :--- |
 | **`GET /health`** | Health check | Returns `{"status": "ok", "valhalla": true, "pois_loaded": 18420}` (unauthenticated). |
 | **`POST /v1/execute`** | `engine.execute(intent)` | Single-shot route, corridor POI search, ambient snapshot, or time-space isochrone. |
+| **`POST /v1/plan/compare`** | `engine.compare_candidates(req)` | Sub-millisecond Venn road diff, H3 Res 9 overlap, and peak divergence between two cached candidates (`r1..r3`). |
+| **`POST /v1/plan/select`** | `engine.select_candidate(req)` | Activates/returns a cached candidate from `PlanCache` by `plan_id` + `candidate_id` without re-calling Valhalla. |
+| **`POST /v1/plan/disambiguate`** | `engine.resolve_disambiguation(req)` | Resolves a stationary ambiguity prompt using `disambiguation_token` + `option_id` and executes the original intent. |
 | **`POST /v1/memory`** | `engine.mutate_memory(cmd, allow)` | Save, update, list, or delete Private Overlay notes, avoid rules, or geofences. |
 | **`POST /v1/watches`** | `engine.sync_watch(cmd)` | Register, remove, or list decoupled corridor watches (e.g., grocery/errands). |
-| **`GET /v1/snapshot`** | `engine.ambient_snapshot()` | Instant read-only ambient state (motion, road, speed, ETA, rain flag). |
+| **`GET /v1/snapshot`** | `engine.ambient_snapshot()` | Instant read-only ambient state (motion, road, speed, dynamic ETA, next turn/stop, rain flag). |
 | **`GET /v1/events`** | `EventBufferSink::list()` | Lists recent proactive alerts & withdrawals emitted by the Lookahead Radar. |
-| **`POST /v1/events/{alert_id}/resolve`** | `engine.resolve_alert(res)` | Approves or rejects a pending proactive alert (e.g., splices a shop into active route). |
+| **`POST /v1/events/{alert_id}/resolve`** | `engine.resolve_alert(res)` | Approves or rejects a pending proactive alert (e.g., constraint-preserving stop splice or off-route reroute). |
 | **`POST /v1/telemetry`** | `engine.ingest_telemetry(fix)` | Ingests single GPS/IMU fix or JSON array batch from phone or replay script. |
 | **`GET /v1/telemetry/ws`** | `engine.ingest_telemetry(fix)` | Persistent WebSocket stream for live mobile GPS/IMU fixes. |
 
@@ -151,11 +154,39 @@ All endpoints (except `GET /health`) **MUST** require `Authorization: Bearer <co
     }
   ],
   "encoded_polyline6": "...",
-  "trips": []
+  "trips": [],
+  "plan_id": "plan_8c2a1f...",
+  "candidates": [
+    {
+      "candidate_id": "r1",
+      "profile_label": "fastest",
+      "total_duration_min": 24.0,
+      "total_distance_km": 11.2,
+      "maneuver_count": 6,
+      "key_roads": ["Link Road", "Western Express Hwy"],
+      "avg_aqi": null,
+      "score": 1.0,
+      "encoded_polyline6": "..."
+    }
+  ],
+  "disambiguation": null
 }
 ```
 * **`maneuvers` (structured):** Mirrors `next_maneuvers` with typed `direction` (`depart`, `straight`, `slight_left`, `left`, `sharp_left`, `slight_right`, `right`, `sharp_right`, `u_turn_left`, `u_turn_right`, `roundabout`, `merge`, `ramp_left`, `ramp_right`, `arrive`), junction coordinates, and safe `recommended_turn_speed_kph` so both the Radar's speed-adaptive turn guidance and any optional HUD/map wrapper share one source of truth.
-* **Live Turn State (`GET /v1/snapshot`):** While `MOVING_GUIDED`, `AmbientContext` includes `next_turn` (`UpcomingTurn`: `maneuver_index`, `direction`, `instruction`, `street_name`, `distance_m`, `eta_s`, `turn_lat`, `turn_lon`, `recommended_speed_kph`, `should_slow_down`, `braking_distance_m`, `wet_road_margin`, `stage`, `deceleration_advisory`, and optional back-to-back `then_direction`).
+* **`plan_id` & `candidates` (optional/additive):** Multi-candidate route responses populate `plan_id` and compact `RouteCandidateSummary` entries (`r1..r3`) cached in the engine's bounded `PlanCache` (capacity 32, 15 min TTL). Over Saiy UDS (`agent_link`), `[agent_output]` trims `maneuvers` / `next_maneuvers` to `max_maneuvers_in_agent_brief` (default 8) and strips `candidates[*].encoded_polyline6` when `include_candidate_polylines = false`.
+* **`disambiguation` (optional/additive):** When the rider is **stationary** and top place matches fall within `clarification_confidence_gap`, `execute` caches a short-lived `disambiguation_token` (5 min TTL) and returns `disambiguation: { disambiguation_token, field, query, options: [{ option_id, name, category, locality, lat, lon, distance_km, confidence }], prompt }`. When the rider is **moving**, disambiguation pauses are skipped for hands-free safety and the top match is auto-selected.
+* **Live Turn & Stop State (`GET /v1/snapshot`):** While `MOVING_GUIDED`, `AmbientContext` updates remaining `eta_min` dynamically on every tick and includes `next_turn` (`UpcomingTurn`) and `next_stop` (`UpcomingStop`).
+
+### 2.1b Plan Comparison, Selection & Disambiguation (`POST /v1/plan/*`)
+* **`POST /v1/plan/compare`** (`PlanCompareRequest` → `PlanCompareResult`):
+  * Request: `{"plan_id": "plan_...", "candidate_a": "r1", "candidate_b": "r2"}`
+  * Response: `{"ok": true, "plan_id": "...", "candidate_a": "r1", "candidate_b": "r2", "duration_delta_min": 2.4, "distance_delta_km": 0.8, "aqi_delta": null, "shared_roads": [...], "only_in_a_roads": [...], "only_in_b_roads": [...], "h3_overlap_pct": 62.5, "peak_divergence_m": 410.0, "summary": "..."}`
+* **`POST /v1/plan/select`** (`PlanSelectRequest` → `SpatialResult`):
+  * Request: `{"plan_id": "plan_...", "candidate_id": "r2", "start_guidance": true}`
+  * Immediately returns/activates the cached candidate without calling Valhalla.
+* **`POST /v1/plan/disambiguate`** (`ResolveDisambiguationRequest` → `SpatialResult`):
+  * Request: `{"disambiguation_token": "disambig_...", "option_id": "opt_1"}`
+  * Consumes the cached token, injects the chosen place coordinates into the stored `SpatialIntent`, and runs `execute`.
 
 ---
 
@@ -232,10 +263,11 @@ All endpoints (except `GET /health`) **MUST** require `Authorization: Bearer <co
   }
 }
 ```
-* **Event Types:** `CORRIDOR_MATCH`, `HAZARD_ALERT`, `TRIP_INFERRED`, `GEOFENCE_ACTION`, `NAVIGATION_CUE`.
+* **Event Types:** `CORRIDOR_MATCH`, `HAZARD_ALERT`, `TRIP_INFERRED`, `GEOFENCE_ACTION`, `NAVIGATION_CUE`, `OFF_ROUTE`.
 * **Urgency Tiers:** `"critical_interrupt" | "timely_window" | "deferrable" | "silent_log"`.
 * **Deterministic Anti-Nagging ID:** `alert_id` **MUST** be generated via UUIDv5 (fixed namespace UUID) over `"{trip_id}:{event}:{subject_id}:{poi_id}"` (or `"{trip_id}:NAVIGATION_CUE:maneuver_{index}:{stage}"` for turn-by-turn cues). Repeated GPS ticks approaching the same shop or maneuver stage produce the exact same `alert_id` and are suppressed after the first emission.
 * **`NAVIGATION_CUE` Semantics:** Always `requires_action: false` (informational guidance). Escalates from `"timely_window"` to `"critical_interrupt"` when the rider's live speed requires immediate deceleration (`braking_margin_tight == true`).
+* **`OFF_ROUTE` Semantics:** Emitted (`requires_action: true`, `urgency: "timely_window"`, default options `["Yes, reroute", "Keep going"]`) when a moving guided rider stays $> \text{off\_route\_threshold\_m}$ (default `75 m`) off the active polyline for `off_route_consecutive_ticks` (default `2`) consecutive fixes; automatically withdrawn if the rider returns onto the active route.
 * **Automatic Stale Withdrawal:** When an unanswered `CORRIDOR_MATCH` shop falls $> 200\text{ m}$ behind the user's heading (or past `expires_at`), the Radar calls `sink.withdraw_alert(&alert_id, "passed_poi")`, marking the alert `"withdrawn"` in `GET /v1/events`. Likewise, when the rider passes a guided maneuver ($> 20\text{ m}$ past the junction) or the route changes/splices, active `NAVIGATION_CUE` alerts for prior maneuvers are automatically withdrawn with `"passed_turn"` or `"route_updated"`.
 
 ### 3.2 `AlertResolution` (`POST /v1/events/{alert_id}/resolve`)
@@ -246,7 +278,8 @@ All endpoints (except `GET /health`) **MUST** require `Authorization: Bearer <co
 }
 ```
 * **`outcome`:** `"approved" | "rejected" | "ignored" | "expired"`
-* On `"approved"` for `CORRIDOR_MATCH`, `LocationEngine` immediately splices the shop into the active Valhalla route and returns the updated ETA.
+* On `"approved"` for `CORRIDOR_MATCH`, `LocationEngine` immediately splices the shop ahead of remaining unvisited stops into the active Valhalla route while preserving saved `route_prefs`, `exclude_locations`, `exclude_polygons`, and vehicle profile, and returns the updated ETA.
+* On `"approved"` for `OFF_ROUTE`, `LocationEngine` reroutes from the rider's live GPS fix through remaining unvisited stops to the active destination while preserving all saved exclusions and route preferences.
 * On `"rejected"`, `LocationEngine` suppresses that `poi_id` for 4 hours on the current watch.
 
 ---

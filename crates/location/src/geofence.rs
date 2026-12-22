@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use serde_json::json;
@@ -20,6 +20,17 @@ pub const GEOFENCE_COOLDOWN_S: i64 = 3600;
 /// Expiry window for pending `GEOFENCE_ACTION` confirmation alerts (5 minutes).
 pub const GEOFENCE_ALERT_TTL_S: i64 = 300;
 
+static WEBHOOK_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn webhook_client() -> &'static reqwest::Client {
+    WEBHOOK_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_millis(2500))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 /// Evaluate enabled dynamic ETA geofence rules against the current moving GPS fix.
 ///
 /// Emits a `GEOFENCE_ACTION` alert (`requires_action: true`, `expires_at = now + 300`) when
@@ -38,8 +49,20 @@ pub(crate) async fn evaluate_geofences<S: EventSink>(
     vehicle: VehicleProfile,
     fix_ts_s: i64,
 ) {
-    let Ok(rules) = memory.list_geofences().await else {
-        return;
+    let cached = runtime
+        .read()
+        .ok()
+        .and_then(|rt| rt.cached_geofences.clone());
+    let rules = if let Some(list) = cached {
+        list
+    } else {
+        let Ok(loaded) = memory.list_geofences().await else {
+            return;
+        };
+        if let Ok(mut rt) = runtime.write() {
+            rt.cached_geofences = Some(loaded.clone());
+        }
+        loaded
     };
     if rules.is_empty() {
         return;
@@ -47,6 +70,8 @@ pub(crate) async fn evaluate_geofences<S: EventSink>(
 
     let speed_kph = fix.speed_mps.max(0.0) * 3.6;
 
+    // Pre-filter eligible rules before issuing a single batched 1-to-N Valhalla matrix call.
+    let mut eligible: Vec<(GeofenceRule, f64)> = Vec::new();
     for rule in rules {
         if !rule.enabled {
             continue;
@@ -57,14 +82,35 @@ pub(crate) async fn evaluate_geofences<S: EventSink>(
         if rule.last_fired_at > 0 && (fix_ts_s - rule.last_fired_at) < GEOFENCE_COOLDOWN_S {
             continue;
         }
-
         // Skip very distant geofences (> 50 km straight-line) to avoid unnecessary Valhalla calls.
         let dist_m = haversine_m(fix.lat, fix.lon, rule.lat, rule.lon);
         if dist_m > 50_000.0 {
             continue;
         }
+        eligible.push((rule, dist_m));
+    }
 
-        let eta_min = compute_eta_min(valhalla, fix, &rule, vehicle, dist_m).await;
+    if eligible.is_empty() {
+        return;
+    }
+
+    let targets: Vec<(f64, f64)> = eligible.iter().map(|(r, _)| (r.lat, r.lon)).collect();
+    let matrix_row = valhalla
+        .sources_to_targets(&[(fix.lat, fix.lon)], &targets, vehicle)
+        .await
+        .ok()
+        .and_then(|mut m| m.drain(..).next());
+
+    let fallback_speed_mps = fix.speed_mps.max(5.0);
+
+    for (idx, (rule, dist_m)) in eligible.into_iter().enumerate() {
+        let eta_min = matrix_row
+            .as_ref()
+            .and_then(|row| row.get(idx))
+            .and_then(|cell| cell.duration_s)
+            .map(|secs| secs / 60.0)
+            .unwrap_or_else(|| (dist_m / fallback_speed_mps) / 60.0);
+
         if eta_min > rule.eta_threshold_min as f64 {
             continue;
         }
@@ -112,31 +158,17 @@ pub(crate) async fn evaluate_geofences<S: EventSink>(
         };
 
         if let Ok(mut rt) = runtime.write() {
+            if let Some(ref mut cached_rules) = rt.cached_geofences {
+                for cached_rule in cached_rules.iter_mut() {
+                    if cached_rule.rule_id == rule.rule_id {
+                        cached_rule.last_fired_at = fix_ts_s;
+                    }
+                }
+            }
             rt.pending_alerts.insert(alert_id, alert.clone());
         }
         sink.emit_alert(alert).await;
     }
-}
-
-async fn compute_eta_min(
-    valhalla: &ValhallaClient,
-    fix: &TelemetryFix,
-    rule: &GeofenceRule,
-    vehicle: VehicleProfile,
-    straight_dist_m: f64,
-) -> f64 {
-    if let Ok(matrix) = valhalla
-        .sources_to_targets(&[(fix.lat, fix.lon)], &[(rule.lat, rule.lon)], vehicle)
-        .await
-        && let Some(secs) = matrix
-            .first()
-            .and_then(|row| row.first())
-            .and_then(|cell| cell.duration_s)
-    {
-        return secs / 60.0;
-    }
-    let speed_mps = fix.speed_mps.max(5.0);
-    (straight_dist_m / speed_mps) / 60.0
 }
 
 /// Execute the configured local automation webhook ONLY after explicit user approval of a
@@ -186,10 +218,7 @@ pub(crate) async fn execute_approved_geofence_webhook(
         "payload": alert.payload
     });
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(2500))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let client = webhook_client();
 
     match client.post(&url).json(&body).send().await {
         Ok(resp) if resp.status().is_success() => {

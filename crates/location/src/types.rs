@@ -474,6 +474,84 @@ pub struct UpcomingStop {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteCandidateSummary {
+    pub candidate_id: String,
+    pub profile_label: String,
+    pub total_duration_min: f64,
+    pub total_distance_km: f64,
+    pub maneuver_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_roads: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_aqi: Option<f64>,
+    pub score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoded_polyline6: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanCompareRequest {
+    pub plan_id: String,
+    pub candidate_a: String,
+    pub candidate_b: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanCompareResult {
+    pub ok: bool,
+    pub plan_id: String,
+    pub candidate_a: String,
+    pub candidate_b: String,
+    pub duration_delta_min: f64,
+    pub distance_delta_km: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aqi_delta: Option<f64>,
+    pub shared_roads: Vec<String>,
+    pub only_in_a_roads: Vec<String>,
+    pub only_in_b_roads: Vec<String>,
+    pub h3_overlap_pct: f64,
+    pub peak_divergence_m: f64,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanSelectRequest {
+    pub plan_id: String,
+    pub candidate_id: String,
+    #[serde(default = "default_true")]
+    pub start_guidance: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisambiguationCandidate {
+    pub option_id: String,
+    pub name: String,
+    pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locality: Option<String>,
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_km: Option<f64>,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisambiguationPrompt {
+    pub disambiguation_token: String,
+    pub field: String,
+    pub query: String,
+    pub options: Vec<DisambiguationCandidate>,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolveDisambiguationRequest {
+    pub disambiguation_token: String,
+    pub option_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpatialResult {
     pub ok: bool,
     pub action: IntentAction,
@@ -497,6 +575,12 @@ pub struct SpatialResult {
     pub range_warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ambient: Option<AmbientContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<RouteCandidateSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disambiguation: Option<DisambiguationPrompt>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -708,6 +792,7 @@ pub enum AlertEventType {
     TripInferred,
     GeofenceAction,
     NavigationCue,
+    OffRoute,
 }
 
 impl AlertEventType {
@@ -718,6 +803,7 @@ impl AlertEventType {
             AlertEventType::TripInferred => "TRIP_INFERRED",
             AlertEventType::GeofenceAction => "GEOFENCE_ACTION",
             AlertEventType::NavigationCue => "NAVIGATION_CUE",
+            AlertEventType::OffRoute => "OFF_ROUTE",
         }
     }
 }

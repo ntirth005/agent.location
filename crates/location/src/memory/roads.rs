@@ -5,7 +5,9 @@ use crate::ports::EngineError;
 use crate::types::{BoundingBox, OsmRoad, haversine_m, point_to_polyline_distance_m};
 use crate::valhalla::decode_polyline6;
 
-use super::{MemoryStore, build_relaxed_fts5_or_query, build_safe_fts5_query};
+use super::{
+    MemoryStore, build_relaxed_fts5_or_query, build_safe_fts5_query, build_trigram_fts5_query,
+};
 
 impl MemoryStore {
     /// Synchronous bulk insert for named/ref-tagged OSM highway segments inside a single transaction.
@@ -14,7 +16,7 @@ impl MemoryStore {
             let tx = conn.transaction()?;
             {
                 // Use ON CONFLICT DO UPDATE so SQLite fires AFTER UPDATE triggers and keeps
-                // external-content `osm_roads_fts` synchronized.
+                // external-content `osm_roads_fts`, `osm_roads_trigram`, and `osm_roads_rtree` synchronized.
                 let mut stmt = tx.prepare_cached(
                     "INSERT INTO osm_roads
                      (way_id, name, name_norm, ref_code, highway_class, locality, oneway, bridge,
@@ -87,7 +89,8 @@ impl MemoryStore {
         .await
     }
 
-    /// Query named OSM highway segments whose bounding box overlaps `[min_lat..max_lat, min_lon..max_lon]`.
+    /// Query named OSM highway segments whose bounding box overlaps `[min_lat..max_lat, min_lon..max_lon]`
+    /// using the 2D `osm_roads_rtree` spatial index.
     pub async fn query_roads_by_bbox(
         &self,
         min_lat: f64,
@@ -98,12 +101,15 @@ impl MemoryStore {
     ) -> Result<Vec<OsmRoad>, EngineError> {
         let lim = limit.clamp(1, 1000) as i64;
         self.read_async(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT way_id, name, name_norm, ref_code, highway_class, locality, oneway, bridge,
-                        surface, lit, min_lat, max_lat, min_lon, max_lon, centroid_lat, centroid_lon,
-                        length_m, polyline6, h3_res9_mid
-                 FROM osm_roads
-                 WHERE max_lat >= ?1 AND min_lat <= ?2 AND max_lon >= ?3 AND min_lon <= ?4
+            let mut stmt = conn.prepare_cached(
+                "SELECT r.way_id, r.name, r.name_norm, r.ref_code, r.highway_class, r.locality,
+                        r.oneway, r.bridge, r.surface, r.lit, r.min_lat, r.max_lat, r.min_lon,
+                        r.max_lon, r.centroid_lat, r.centroid_lon, r.length_m, r.polyline6,
+                        r.h3_res9_mid
+                 FROM osm_roads_rtree rt
+                 JOIN osm_roads r ON r.rowid = rt.id
+                 WHERE rt.max_lat >= ?1 AND rt.min_lat <= ?2
+                   AND rt.max_lon >= ?3 AND rt.min_lon <= ?4
                  LIMIT ?5",
             )?;
             let rows = stmt.query_map(
@@ -119,7 +125,8 @@ impl MemoryStore {
         .await
     }
 
-    /// Query bridge/flyover segments (`bridge = 1`) overlapping a bounding box (used by `no_flyovers`).
+    /// Query bridge/flyover segments (`bridge = 1`) overlapping a bounding box (used by `no_flyovers`)
+    /// backed by the 2D `osm_roads_rtree` spatial index.
     pub async fn query_bridge_roads_by_bbox(
         &self,
         min_lat: f64,
@@ -130,14 +137,17 @@ impl MemoryStore {
     ) -> Result<Vec<OsmRoad>, EngineError> {
         let lim = limit.clamp(1, 200) as i64;
         self.read_async(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT way_id, name, name_norm, ref_code, highway_class, locality, oneway, bridge,
-                        surface, lit, min_lat, max_lat, min_lon, max_lon, centroid_lat, centroid_lon,
-                        length_m, polyline6, h3_res9_mid
-                 FROM osm_roads
-                 WHERE bridge = 1
-                   AND max_lat >= ?1 AND min_lat <= ?2 AND max_lon >= ?3 AND min_lon <= ?4
-                 ORDER BY length_m DESC
+            let mut stmt = conn.prepare_cached(
+                "SELECT r.way_id, r.name, r.name_norm, r.ref_code, r.highway_class, r.locality,
+                        r.oneway, r.bridge, r.surface, r.lit, r.min_lat, r.max_lat, r.min_lon,
+                        r.max_lon, r.centroid_lat, r.centroid_lon, r.length_m, r.polyline6,
+                        r.h3_res9_mid
+                 FROM osm_roads_rtree rt
+                 JOIN osm_roads r ON r.rowid = rt.id
+                 WHERE r.bridge = 1
+                   AND rt.max_lat >= ?1 AND rt.min_lat <= ?2
+                   AND rt.max_lon >= ?3 AND rt.min_lon <= ?4
+                 ORDER BY r.length_m DESC
                  LIMIT ?5",
             )?;
             let rows = stmt.query_map(
@@ -153,7 +163,7 @@ impl MemoryStore {
         .await
     }
 
-    /// Full-text search over `osm_roads_fts` (`name`, `name_norm`, `ref_code`, `locality`),
+    /// Full-text search over `osm_roads_fts` with automatic trigram FTS5 fallback for typos/substrings,
     /// optionally scoped to a corridor bounding box (with automatic global fallback if empty).
     pub async fn search_roads_fts(
         &self,
@@ -162,7 +172,8 @@ impl MemoryStore {
         limit: usize,
     ) -> Result<Vec<OsmRoad>, EngineError> {
         let fts_expr = build_safe_fts5_query(query);
-        if fts_expr.is_empty() {
+        let trigram_expr = build_trigram_fts5_query(query);
+        if fts_expr.is_empty() && trigram_expr.is_empty() {
             return Ok(Vec::new());
         }
         let relaxed_expr = build_relaxed_fts5_or_query(query);
@@ -171,9 +182,12 @@ impl MemoryStore {
         self.read_async(move |conn| {
             let run_fts =
                 |expr: &str, bb: Option<BoundingBox>| -> rusqlite::Result<Vec<OsmRoad>> {
+                    if expr.is_empty() {
+                        return Ok(Vec::new());
+                    }
                     let mut rows_out = Vec::new();
                     if let Some(b) = bb {
-                        let mut stmt = conn.prepare(
+                        let mut stmt = conn.prepare_cached(
                             "SELECT r.way_id, r.name, r.name_norm, r.ref_code, r.highway_class,
                                     r.locality, r.oneway, r.bridge, r.surface, r.lit,
                                     r.min_lat, r.max_lat, r.min_lon, r.max_lon,
@@ -194,7 +208,7 @@ impl MemoryStore {
                             rows_out.push(r?);
                         }
                     } else {
-                        let mut stmt = conn.prepare(
+                        let mut stmt = conn.prepare_cached(
                             "SELECT r.way_id, r.name, r.name_norm, r.ref_code, r.highway_class,
                                     r.locality, r.oneway, r.bridge, r.surface, r.lit,
                                     r.min_lat, r.max_lat, r.min_lon, r.max_lon,
@@ -213,14 +227,67 @@ impl MemoryStore {
                     Ok(rows_out)
                 };
 
+            let run_trigram =
+                |expr: &str, bb: Option<BoundingBox>| -> rusqlite::Result<Vec<OsmRoad>> {
+                    if expr.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let mut rows_out = Vec::new();
+                    if let Some(b) = bb {
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT r.way_id, r.name, r.name_norm, r.ref_code, r.highway_class,
+                                    r.locality, r.oneway, r.bridge, r.surface, r.lit,
+                                    r.min_lat, r.max_lat, r.min_lon, r.max_lon,
+                                    r.centroid_lat, r.centroid_lon, r.length_m, r.polyline6, r.h3_res9_mid
+                             FROM osm_roads_trigram f
+                             JOIN osm_roads r ON r.rowid = f.rowid
+                             WHERE osm_roads_trigram MATCH ?1
+                               AND r.max_lat >= ?2 AND r.min_lat <= ?3
+                               AND r.max_lon >= ?4 AND r.min_lon <= ?5
+                             ORDER BY bm25(osm_roads_trigram)
+                             LIMIT ?6",
+                        )?;
+                        let rows = stmt.query_map(
+                            params![expr, b.min_lat, b.max_lat, b.min_lon, b.max_lon, lim],
+                            map_road_row,
+                        )?;
+                        for r in rows {
+                            rows_out.push(r?);
+                        }
+                    } else {
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT r.way_id, r.name, r.name_norm, r.ref_code, r.highway_class,
+                                    r.locality, r.oneway, r.bridge, r.surface, r.lit,
+                                    r.min_lat, r.max_lat, r.min_lon, r.max_lon,
+                                    r.centroid_lat, r.centroid_lon, r.length_m, r.polyline6, r.h3_res9_mid
+                             FROM osm_roads_trigram f
+                             JOIN osm_roads r ON r.rowid = f.rowid
+                             WHERE osm_roads_trigram MATCH ?1
+                             ORDER BY bm25(osm_roads_trigram)
+                             LIMIT ?2",
+                        )?;
+                        let rows = stmt.query_map(params![expr, lim], map_road_row)?;
+                        for r in rows {
+                            rows_out.push(r?);
+                        }
+                    }
+                    Ok(rows_out)
+                };
+
             let mut out = run_fts(&fts_expr, bbox)?;
             if out.is_empty() && !relaxed_expr.is_empty() && relaxed_expr != fts_expr {
                 out = run_fts(&relaxed_expr, bbox)?;
+            }
+            if out.is_empty() && !trigram_expr.is_empty() {
+                out = run_trigram(&trigram_expr, bbox)?;
             }
             if out.is_empty() && bbox.is_some() {
                 out = run_fts(&fts_expr, None)?;
                 if out.is_empty() && !relaxed_expr.is_empty() && relaxed_expr != fts_expr {
                     out = run_fts(&relaxed_expr, None)?;
+                }
+                if out.is_empty() && !trigram_expr.is_empty() {
+                    out = run_trigram(&trigram_expr, None)?;
                 }
             }
             Ok(out)

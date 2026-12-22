@@ -475,15 +475,20 @@ pub fn corridor_category_synonyms(cat: &str) -> (Vec<String>, Vec<String>) {
             ],
         ),
         "restaurant" | "food" | "cafe" | "coffee" | "eatery" => (
-            vec!["cafe".to_string(), "restaurant".to_string()],
+            vec![
+                "food".to_string(),
+                "cafe".to_string(),
+                "restaurant".to_string(),
+            ],
             vec![
                 "restaurant".to_string(),
+                "food".to_string(),
                 "cafe".to_string(),
                 "biryani".to_string(),
             ],
         ),
         "atm" | "bank" => (
-            vec!["bank".to_string()],
+            vec!["atm".to_string(), "bank".to_string()],
             vec!["bank".to_string(), "atm".to_string()],
         ),
         "hospital" | "clinic" | "doctor" => (

@@ -1,15 +1,18 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use chrono::{Local, Utc};
+use chrono::{Local, NaiveDateTime, Utc};
 use h3o::{LatLng, Resolution};
+use tokio::task::JoinSet;
 
-use crate::memory::cell_to_i64;
+use crate::feeds::LazyWebEnrichmentService;
+use crate::memory::{MemoryStore, cell_to_i64};
 use crate::ports::{EngineError, EventSink};
 use crate::types::{
     IntentAction, OsmPoi, SelectedStop, SpatialIntent, SpatialResult, StopConstraint,
     VehicleProfile, haversine_m, point_to_polyline_distance_m,
 };
-use crate::valhalla::{ValhallaRouteOption, sample_polyline_h3_res9};
+use crate::valhalla::{ValhallaClient, ValhallaRouteOption, sample_polyline_h3_res9};
 use crate::vrp::{geojson_isochrone_to_h3_res9, point_in_any_polygon};
 
 use super::normalize::{
@@ -194,6 +197,14 @@ impl<S: EventSink> LocationEngine<S> {
         };
 
         let local_now = Local::now().naive_local();
+        let open_statuses = resolve_open_statuses_batch(
+            &self.memory,
+            &self.enrichment,
+            &candidates,
+            local_now,
+            intent.allow_web_lookup,
+        )
+        .await;
         let mut ranked: Vec<(f64, SelectedStop)> = Vec::with_capacity(candidates.len());
         for (idx, poi) in candidates.into_iter().enumerate() {
             let straight_km = haversine_m(origin.lat, origin.lon, poi.lat, poi.lon) / 1000.0;
@@ -205,15 +216,7 @@ impl<S: EventSink> LocationEngine<S> {
                 .map(|s| s / 60.0)
                 .unwrap_or_else(|| (straight_km / 40.0) * 60.0);
 
-            let open_now = self
-                .enrichment
-                .resolve_open_status(
-                    &self.memory,
-                    &poi,
-                    local_now,
-                    intent.allow_web_lookup && idx < 3,
-                )
-                .await;
+            let open_now = open_statuses.get(idx).copied().flatten();
             if open_now == Some(false) {
                 continue;
             }
@@ -303,6 +306,9 @@ impl<S: EventSink> LocationEngine<S> {
             trips: Vec::new(),
             range_warning: None,
             ambient: None,
+            plan_id: None,
+            candidates: Vec::new(),
+            disambiguation: None,
         })
     }
 
@@ -333,26 +339,37 @@ impl<S: EventSink> LocationEngine<S> {
             None
         };
 
-        let geojson_a = self
-            .valhalla
-            .isochrone_with_direction(origin.lat, origin.lon, one_way_min, vehicle, false)
-            .await?;
-        let (cells_a, polys_a) = geojson_isochrone_to_h3_res9(&geojson_a);
-
-        let mut polys_b = Vec::new();
-        let prism_cells: Vec<i64> = if let Some(ref dest) = dest_opt
+        let (polys_a, polys_b, prism_cells) = if let Some(ref dest) = dest_opt
             && haversine_m(origin.lat, origin.lon, dest.lat, dest.lon) > 50.0
         {
-            let geojson_b = self
-                .valhalla
-                .isochrone_with_direction(dest.lat, dest.lon, one_way_min, vehicle, true)
-                .await?;
+            let (geojson_a, geojson_b) = tokio::try_join!(
+                self.valhalla.isochrone_with_direction(
+                    origin.lat,
+                    origin.lon,
+                    one_way_min,
+                    vehicle,
+                    false
+                ),
+                self.valhalla.isochrone_with_direction(
+                    dest.lat,
+                    dest.lon,
+                    one_way_min,
+                    vehicle,
+                    true
+                ),
+            )?;
+            let (cells_a, pa) = geojson_isochrone_to_h3_res9(&geojson_a);
             let (cells_b, pb) = geojson_isochrone_to_h3_res9(&geojson_b);
-            polys_b = pb;
             let set_b: HashSet<i64> = cells_b.into_iter().collect();
-            cells_a.into_iter().filter(|c| set_b.contains(c)).collect()
+            let inter: Vec<i64> = cells_a.into_iter().filter(|c| set_b.contains(c)).collect();
+            (pa, pb, inter)
         } else {
-            cells_a
+            let geojson_a = self
+                .valhalla
+                .isochrone_with_direction(origin.lat, origin.lon, one_way_min, vehicle, false)
+                .await?;
+            let (cells_a, pa) = geojson_isochrone_to_h3_res9(&geojson_a);
+            (pa, Vec::new(), cells_a)
         };
 
         let watches = self
@@ -426,24 +443,28 @@ impl<S: EventSink> LocationEngine<S> {
         let overlay_map = self.load_overlay_map_for_pois(&candidates).await?;
         let pts: Vec<(f64, f64)> = candidates.iter().map(|p| (p.lat, p.lon)).collect();
 
-        let from_origin = if !pts.is_empty() {
-            self.valhalla
-                .sources_to_targets(&[(origin.lat, origin.lon)], &pts, vehicle)
-                .await
-                .ok()
+        let (from_origin, to_end) = if !pts.is_empty() {
+            let origin_slice = [(origin.lat, origin.lon)];
+            let end_slice = [end_anchor];
+            let (r1, r2) = tokio::join!(
+                self.valhalla
+                    .sources_to_targets(&origin_slice, &pts, vehicle),
+                self.valhalla.sources_to_targets(&pts, &end_slice, vehicle),
+            );
+            (r1.ok(), r2.ok())
         } else {
-            None
-        };
-        let to_end = if !pts.is_empty() {
-            self.valhalla
-                .sources_to_targets(&pts, &[end_anchor], vehicle)
-                .await
-                .ok()
-        } else {
-            None
+            (None, None)
         };
 
         let local_now = Local::now().naive_local();
+        let open_statuses = resolve_open_statuses_batch(
+            &self.memory,
+            &self.enrichment,
+            &candidates,
+            local_now,
+            intent.allow_web_lookup,
+        )
+        .await;
         let mut ranked: Vec<(f64, SelectedStop)> = Vec::new();
         for (idx, poi) in candidates.into_iter().enumerate() {
             let t1 = from_origin
@@ -470,15 +491,7 @@ impl<S: EventSink> LocationEngine<S> {
                 continue;
             }
 
-            let open_now = self
-                .enrichment
-                .resolve_open_status(
-                    &self.memory,
-                    &poi,
-                    local_now,
-                    intent.allow_web_lookup && idx < 3,
-                )
-                .await;
+            let open_now = open_statuses.get(idx).copied().flatten();
             if open_now == Some(false) {
                 continue;
             }
@@ -561,6 +574,9 @@ impl<S: EventSink> LocationEngine<S> {
             trips: Vec::new(),
             range_warning: None,
             ambient: None,
+            plan_id: None,
+            candidates: Vec::new(),
+            disambiguation: None,
         })
     }
 
@@ -587,8 +603,18 @@ impl<S: EventSink> LocationEngine<S> {
         let mid = ((origin.lat + dest.lat) * 0.5, (origin.lon + dest.lon) * 0.5);
         let last_idx = base_route.points.len().saturating_sub(1);
 
+        // Pre-resolve positional anchors for every stop spec, then fan out corridor searches concurrently.
+        struct PreparedStopSpec {
+            spec_idx: usize,
+            spec: StopConstraint,
+            slice_bounds: Option<(usize, usize)>,
+            near_anchor: Option<(f64, f64)>,
+            positional_anchor_fallback: Option<(f64, f64)>,
+            positional_desc: Option<String>,
+        }
+
+        let mut prepared = Vec::with_capacity(stops.len());
         for (spec_idx, spec) in stops.iter().enumerate() {
-            // Optional positional corridor slice `[slice_start..=slice_end]` for `before_via` / `after_via`
             let mut slice_start = 0usize;
             let mut slice_end = last_idx;
             let mut has_positional_slice = false;
@@ -623,11 +649,13 @@ impl<S: EventSink> LocationEngine<S> {
                 });
             }
 
-            let slice_bounds = if has_positional_slice && slice_start <= slice_end && !base_route.points.is_empty() {
-                Some((slice_start, slice_end))
-            } else {
-                None
-            };
+            let slice_bounds =
+                if has_positional_slice && slice_start <= slice_end && !base_route.points.is_empty()
+                {
+                    Some((slice_start, slice_end))
+                } else {
+                    None
+                };
 
             let near_anchor = if let Some(ref near_q) = spec.near
                 && !near_q.trim().is_empty()
@@ -638,45 +666,135 @@ impl<S: EventSink> LocationEngine<S> {
                 None
             };
 
-            let mut candidates = self
-                .search_corridor_candidates(
-                    origin,
-                    dest,
-                    base_route,
-                    &spec.category,
-                    spec.query.as_deref(),
-                    max_detour_min,
-                    8,
-                    vehicle,
-                    allow_web_lookup,
-                    slice_bounds,
-                    near_anchor,
-                )
-                .await?;
+            prepared.push(PreparedStopSpec {
+                spec_idx,
+                spec: spec.clone(),
+                slice_bounds,
+                near_anchor,
+                positional_anchor_fallback,
+                positional_desc,
+            });
+        }
 
-            // If a strict prefix/suffix slice had 0 mapped POIs, gracefully widen to the full corridor
-            // (biasing toward the positional anchor so we pick the closest available POI to it)
-            // and emit an honest note explaining the relaxation.
-            let mut relaxed_slice = false;
-            if candidates.is_empty() && slice_bounds.is_some() {
-                relaxed_slice = true;
-                candidates = self
+        type SpecCandidateRow = (
+            usize,
+            StopConstraint,
+            Vec<SelectedStop>,
+            bool,
+            Option<String>,
+        );
+        let mut per_spec_results: Vec<SpecCandidateRow> = Vec::with_capacity(prepared.len());
+
+        if prepared.len() <= 1 {
+            for p in prepared {
+                let mut candidates = self
                     .search_corridor_candidates(
                         origin,
                         dest,
                         base_route,
-                        &spec.category,
-                        spec.query.as_deref(),
+                        &p.spec.category,
+                        p.spec.query.as_deref(),
                         max_detour_min,
                         8,
                         vehicle,
                         allow_web_lookup,
-                        None,
-                        near_anchor.or(positional_anchor_fallback),
+                        p.slice_bounds,
+                        p.near_anchor,
                     )
                     .await?;
+                let mut relaxed_slice = false;
+                if candidates.is_empty() && p.slice_bounds.is_some() {
+                    relaxed_slice = true;
+                    candidates = self
+                        .search_corridor_candidates(
+                            origin,
+                            dest,
+                            base_route,
+                            &p.spec.category,
+                            p.spec.query.as_deref(),
+                            max_detour_min,
+                            8,
+                            vehicle,
+                            allow_web_lookup,
+                            None,
+                            p.near_anchor.or(p.positional_anchor_fallback),
+                        )
+                        .await?;
+                }
+                per_spec_results.push((
+                    p.spec_idx,
+                    p.spec,
+                    candidates,
+                    relaxed_slice,
+                    p.positional_desc,
+                ));
             }
+        } else {
+            let mut join_set = JoinSet::new();
+            for p in prepared {
+                let memory = self.memory.clone();
+                let valhalla = self.valhalla.clone();
+                let enrichment = Arc::clone(&self.enrichment);
+                let origin_c = origin.clone();
+                let dest_c = dest.clone();
+                let route_c = base_route.clone();
+                join_set.spawn(async move {
+                    let mut candidates = search_corridor_candidates_detached(
+                        &memory,
+                        &valhalla,
+                        &enrichment,
+                        &origin_c,
+                        &dest_c,
+                        &route_c,
+                        &p.spec.category,
+                        p.spec.query.as_deref(),
+                        max_detour_min,
+                        8,
+                        vehicle,
+                        allow_web_lookup,
+                        p.slice_bounds,
+                        p.near_anchor,
+                    )
+                    .await?;
+                    let mut relaxed_slice = false;
+                    if candidates.is_empty() && p.slice_bounds.is_some() {
+                        relaxed_slice = true;
+                        candidates = search_corridor_candidates_detached(
+                            &memory,
+                            &valhalla,
+                            &enrichment,
+                            &origin_c,
+                            &dest_c,
+                            &route_c,
+                            &p.spec.category,
+                            p.spec.query.as_deref(),
+                            max_detour_min,
+                            8,
+                            vehicle,
+                            allow_web_lookup,
+                            None,
+                            p.near_anchor.or(p.positional_anchor_fallback),
+                        )
+                        .await?;
+                    }
+                    Ok::<_, EngineError>((
+                        p.spec_idx,
+                        p.spec,
+                        candidates,
+                        relaxed_slice,
+                        p.positional_desc,
+                    ))
+                });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok(res) = joined {
+                    per_spec_results.push(res?);
+                }
+            }
+            per_spec_results.sort_by_key(|(idx, _, _, _, _)| *idx);
+        }
 
+        for (spec_idx, spec, candidates, relaxed_slice, positional_desc) in per_spec_results {
             if let Some(stop) = candidates
                 .into_iter()
                 .find(|c| used_osm_ids.insert(c.osm_id.clone()))
@@ -733,372 +851,438 @@ impl<S: EventSink> LocationEngine<S> {
         slice_bounds: Option<(usize, usize)>,
         near_anchor: Option<(f64, f64)>,
     ) -> Result<Vec<SelectedStop>, EngineError> {
-        let route_points = match slice_bounds {
-            Some((s, e)) if s <= e && e < base_route.points.len() => &base_route.points[s..=e],
-            _ => &base_route.points,
-        };
-        let base_duration_s = base_route.duration_s;
-        let cat = category.trim().to_lowercase();
-        let query_clean = query.map(str::trim).filter(|q| !q.is_empty());
+        search_corridor_candidates_detached(
+            &self.memory,
+            &self.valhalla,
+            &self.enrichment,
+            origin,
+            dest,
+            base_route,
+            category,
+            query,
+            max_detour_min,
+            limit,
+            vehicle,
+            allow_web_lookup,
+            slice_bounds,
+            near_anchor,
+        )
+        .await
+    }
+}
 
-        let mut min_lat = if slice_bounds.is_some() {
-            f64::INFINITY
-        } else {
-            origin.lat.min(dest.lat)
-        };
-        let mut max_lat = if slice_bounds.is_some() {
-            f64::NEG_INFINITY
-        } else {
-            origin.lat.max(dest.lat)
-        };
-        let mut min_lon = if slice_bounds.is_some() {
-            f64::INFINITY
-        } else {
-            origin.lon.min(dest.lon)
-        };
-        let mut max_lon = if slice_bounds.is_some() {
-            f64::NEG_INFINITY
-        } else {
-            origin.lon.max(dest.lon)
-        };
-        for &(lat, lon) in route_points {
-            min_lat = min_lat.min(lat);
-            max_lat = max_lat.max(lat);
-            min_lon = min_lon.min(lon);
-            max_lon = max_lon.max(lon);
+async fn resolve_open_statuses_batch(
+    memory: &MemoryStore,
+    enrichment: &Arc<LazyWebEnrichmentService>,
+    candidates: &[OsmPoi],
+    local_now: NaiveDateTime,
+    allow_web_lookup: bool,
+) -> Vec<Option<bool>> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut results = vec![None; candidates.len()];
+    let web_limit = if allow_web_lookup {
+        candidates.len().min(3)
+    } else {
+        0
+    };
+
+    if web_limit > 0 {
+        let mut join_set = JoinSet::new();
+        for (idx, poi) in candidates.iter().take(web_limit).enumerate() {
+            let mem = memory.clone();
+            let enr = Arc::clone(enrichment);
+            let p = poi.clone();
+            join_set.spawn(async move {
+                let status = enr.resolve_open_status(&mem, &p, local_now, true).await;
+                (idx, status)
+            });
         }
-        if let Some((nlat, nlon)) = near_anchor {
-            min_lat = min_lat.min(nlat);
-            max_lat = max_lat.max(nlat);
-            min_lon = min_lon.min(nlon);
-            max_lon = max_lon.max(nlon);
-        }
-        if !min_lat.is_finite() {
-            min_lat = origin.lat.min(dest.lat);
-            max_lat = origin.lat.max(dest.lat);
-            min_lon = origin.lon.min(dest.lon);
-            max_lon = origin.lon.max(dest.lon);
-        }
-
-        let margin_m = (max_detour_min * 450.0).clamp(1_500.0, 25_000.0);
-        let d_lat = margin_m / 111_320.0;
-        let mid_lat = (min_lat + max_lat) * 0.5;
-        let mid_lon = (min_lon + max_lon) * 0.5;
-        let cos_lat = mid_lat.to_radians().cos().abs().max(0.2);
-        let d_lon = d_lat / cos_lat;
-        let bbox_min_lat = min_lat - d_lat;
-        let bbox_max_lat = max_lat + d_lat;
-        let bbox_min_lon = min_lon - d_lon;
-        let bbox_max_lon = max_lon + d_lon;
-
-        let in_expanded_bbox = |p: &OsmPoi| -> bool {
-            p.lat >= bbox_min_lat
-                && p.lat <= bbox_max_lat
-                && p.lon >= bbox_min_lon
-                && p.lon <= bbox_max_lon
-        };
-
-        let (synonym_cats, stem_keywords) = corridor_category_synonyms(&cat);
-        let mut candidates: Vec<OsmPoi> = Vec::new();
-        let mut seen_ids: HashSet<String> = HashSet::new();
-        let mut push_unique = |list: Vec<OsmPoi>, out: &mut Vec<OsmPoi>| {
-            for p in list {
-                if seen_ids.insert(p.osm_id.clone()) {
-                    out.push(p);
-                }
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((idx, status)) = joined {
+                results[idx] = status;
             }
-        };
+        }
+    }
 
+    for (idx, poi) in candidates.iter().enumerate().skip(web_limit) {
+        results[idx] = enrichment
+            .resolve_open_status(memory, poi, local_now, false)
+            .await;
+    }
+    results
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_corridor_candidates_detached(
+    memory: &MemoryStore,
+    valhalla: &ValhallaClient,
+    enrichment: &Arc<LazyWebEnrichmentService>,
+    origin: &ResolvedPlace,
+    dest: &ResolvedPlace,
+    base_route: &ValhallaRouteOption,
+    category: &str,
+    query: Option<&str>,
+    max_detour_min: f64,
+    limit: usize,
+    vehicle: VehicleProfile,
+    allow_web_lookup: bool,
+    slice_bounds: Option<(usize, usize)>,
+    near_anchor: Option<(f64, f64)>,
+) -> Result<Vec<SelectedStop>, EngineError> {
+    let route_points = match slice_bounds {
+        Some((s, e)) if s <= e && e < base_route.points.len() => &base_route.points[s..=e],
+        _ => &base_route.points,
+    };
+    let base_duration_s = base_route.duration_s;
+    let cat = category.trim().to_lowercase();
+    let query_clean = query.map(str::trim).filter(|q| !q.is_empty());
+
+    let mut min_lat = if slice_bounds.is_some() {
+        f64::INFINITY
+    } else {
+        origin.lat.min(dest.lat)
+    };
+    let mut max_lat = if slice_bounds.is_some() {
+        f64::NEG_INFINITY
+    } else {
+        origin.lat.max(dest.lat)
+    };
+    let mut min_lon = if slice_bounds.is_some() {
+        f64::INFINITY
+    } else {
+        origin.lon.min(dest.lon)
+    };
+    let mut max_lon = if slice_bounds.is_some() {
+        f64::NEG_INFINITY
+    } else {
+        origin.lon.max(dest.lon)
+    };
+    for &(lat, lon) in route_points {
+        min_lat = min_lat.min(lat);
+        max_lat = max_lat.max(lat);
+        min_lon = min_lon.min(lon);
+        max_lon = max_lon.max(lon);
+    }
+    if let Some((nlat, nlon)) = near_anchor {
+        min_lat = min_lat.min(nlat);
+        max_lat = max_lat.max(nlat);
+        min_lon = min_lon.min(nlon);
+        max_lon = max_lon.max(nlon);
+    }
+    if !min_lat.is_finite() {
+        min_lat = origin.lat.min(dest.lat);
+        max_lat = origin.lat.max(dest.lat);
+        min_lon = origin.lon.min(dest.lon);
+        max_lon = origin.lon.max(dest.lon);
+    }
+
+    let margin_m = (max_detour_min * 450.0).clamp(1_500.0, 25_000.0);
+    let d_lat = margin_m / 111_320.0;
+    let mid_lat = (min_lat + max_lat) * 0.5;
+    let mid_lon = (min_lon + max_lon) * 0.5;
+    let cos_lat = mid_lat.to_radians().cos().abs().max(0.2);
+    let d_lon = d_lat / cos_lat;
+    let bbox_min_lat = min_lat - d_lat;
+    let bbox_max_lat = max_lat + d_lat;
+    let bbox_min_lon = min_lon - d_lon;
+    let bbox_max_lon = max_lon + d_lon;
+
+    let in_expanded_bbox = |p: &OsmPoi| -> bool {
+        p.lat >= bbox_min_lat
+            && p.lat <= bbox_max_lat
+            && p.lon >= bbox_min_lon
+            && p.lon <= bbox_max_lon
+    };
+
+    let (synonym_cats, stem_keywords) = corridor_category_synonyms(&cat);
+    let mut candidates: Vec<OsmPoi> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut push_unique = |list: Vec<OsmPoi>, out: &mut Vec<OsmPoi>| {
+        for p in list {
+            if seen_ids.insert(p.osm_id.clone()) {
+                out.push(p);
+            }
+        }
+    };
+
+    if let Some(q) = query_clean {
+        let ql = q.to_lowercase();
+        let mut q_tokens = extract_search_tokens(q);
+        let (_, q_syn_stems) = corridor_category_synonyms(&ql);
+        for st in q_syn_stems {
+            if !q_tokens.contains(&st) {
+                q_tokens.push(st);
+            }
+        }
+
+        let (fts_hits_res, bbox_all_res) = tokio::join!(
+            memory.search_pois_fts(q, None, Some(near_anchor.unwrap_or((mid_lat, mid_lon))), 40),
+            memory.query_pois_by_bbox(
+                bbox_min_lat,
+                bbox_max_lat,
+                bbox_min_lon,
+                bbox_max_lon,
+                Vec::new(),
+                400,
+            ),
+        );
+        push_unique(
+            fts_hits_res?.into_iter().filter(&in_expanded_bbox).collect(),
+            &mut candidates,
+        );
+        let matched_bbox: Vec<OsmPoi> = bbox_all_res?
+            .into_iter()
+            .filter(|p| {
+                let name_l = p.name.to_lowercase();
+                let tags_l = p.raw_tags_json.to_lowercase();
+                let cat_l = p.category.to_lowercase();
+                if name_l.contains(&ql) || tags_l.contains(&ql) {
+                    return true;
+                }
+                !q_tokens.is_empty()
+                    && q_tokens.iter().any(|tok| {
+                        cat_l.contains(tok) || name_l.contains(tok) || tags_l.contains(tok)
+                    })
+            })
+            .collect();
+        push_unique(matched_bbox, &mut candidates);
+    }
+
+    if candidates.is_empty() && !cat.is_empty() {
+        let corridor_cells = sample_polyline_h3_res9(route_points, None, 100.0, 1);
+        let (h3_res, bbox_res) = tokio::join!(
+            memory.query_pois_by_h3_res9(corridor_cells, vec![cat.clone()]),
+            memory.query_pois_by_bbox(
+                bbox_min_lat,
+                bbox_max_lat,
+                bbox_min_lon,
+                bbox_max_lon,
+                synonym_cats.clone(),
+                250,
+            ),
+        );
+        push_unique(h3_res?, &mut candidates);
+        push_unique(bbox_res?, &mut candidates);
+
+        if candidates.is_empty() {
+            let search_terms: Vec<String> = if stem_keywords.is_empty() {
+                vec![cat.clone()]
+            } else {
+                stem_keywords.clone()
+            };
+            for term in &search_terms {
+                let fts_hits = memory
+                    .search_pois_fts(term, None, Some((mid_lat, mid_lon)), 30)
+                    .await?;
+                push_unique(
+                    fts_hits.into_iter().filter(&in_expanded_bbox).collect(),
+                    &mut candidates,
+                );
+            }
+            if candidates.is_empty() {
+                let bbox_all = memory
+                    .query_pois_by_bbox(
+                        bbox_min_lat,
+                        bbox_max_lat,
+                        bbox_min_lon,
+                        bbox_max_lon,
+                        Vec::new(),
+                        400,
+                    )
+                    .await?;
+                let stem_hits: Vec<OsmPoi> = bbox_all
+                    .into_iter()
+                    .filter(|p| {
+                        let name_l = p.name.to_lowercase();
+                        let tags_l = p.raw_tags_json.to_lowercase();
+                        let cat_l = p.category.to_lowercase();
+                        search_terms.iter().any(|kw| {
+                            cat_l.contains(kw) || name_l.contains(kw) || tags_l.contains(kw)
+                        })
+                    })
+                    .collect();
+                push_unique(stem_hits, &mut candidates);
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| {
         if let Some(q) = query_clean {
             let ql = q.to_lowercase();
-            let mut q_tokens = extract_search_tokens(q);
-            let (_, q_syn_stems) = corridor_category_synonyms(&ql);
-            for st in q_syn_stems {
-                if !q_tokens.contains(&st) {
-                    q_tokens.push(st);
-                }
-            }
-
-            let fts_hits = self
-                .memory
-                .search_pois_fts(q, None, Some(near_anchor.unwrap_or((mid_lat, mid_lon))), 40)
-                .await?;
-            push_unique(
-                fts_hits.into_iter().filter(&in_expanded_bbox).collect(),
-                &mut candidates,
-            );
-
-            let bbox_all = self
-                .memory
-                .query_pois_by_bbox(
-                    bbox_min_lat,
-                    bbox_max_lat,
-                    bbox_min_lon,
-                    bbox_max_lon,
-                    Vec::new(),
-                    400,
-                )
-                .await?;
-            let matched_bbox: Vec<OsmPoi> = bbox_all
-                .into_iter()
-                .filter(|p| {
-                    let name_l = p.name.to_lowercase();
-                    let tags_l = p.raw_tags_json.to_lowercase();
-                    let cat_l = p.category.to_lowercase();
-                    if name_l.contains(&ql) || tags_l.contains(&ql) {
-                        return true;
-                    }
-                    !q_tokens.is_empty()
-                        && q_tokens.iter().any(|tok| {
-                            cat_l.contains(tok) || name_l.contains(tok) || tags_l.contains(tok)
-                        })
-                })
-                .collect();
-            push_unique(matched_bbox, &mut candidates);
-        }
-
-        if candidates.is_empty() && !cat.is_empty() {
-            let corridor_cells = sample_polyline_h3_res9(route_points, None, 100.0, 1);
-            let h3_hits = self
-                .memory
-                .query_pois_by_h3_res9(corridor_cells, vec![cat.clone()])
-                .await?;
-            push_unique(h3_hits, &mut candidates);
-
-            let bbox_cat_hits = self
-                .memory
-                .query_pois_by_bbox(
-                    bbox_min_lat,
-                    bbox_max_lat,
-                    bbox_min_lon,
-                    bbox_max_lon,
-                    synonym_cats.clone(),
-                    250,
-                )
-                .await?;
-            push_unique(bbox_cat_hits, &mut candidates);
-
-            if candidates.is_empty() {
-                let search_terms: Vec<String> = if stem_keywords.is_empty() {
-                    vec![cat.clone()]
+            let q_tokens = extract_search_tokens(q);
+            let rank_poi = |p: &OsmPoi| -> (u8, usize) {
+                let name_l = p.name.to_lowercase();
+                let tags_l = p.raw_tags_json.to_lowercase();
+                let exact = if name_l.contains(&ql) {
+                    2
+                } else if tags_l.contains(&ql) {
+                    1
                 } else {
-                    stem_keywords.clone()
+                    0
                 };
-                for term in &search_terms {
-                    let fts_hits = self
-                        .memory
-                        .search_pois_fts(term, None, Some((mid_lat, mid_lon)), 30)
-                        .await?;
-                    push_unique(
-                        fts_hits.into_iter().filter(&in_expanded_bbox).collect(),
-                        &mut candidates,
-                    );
-                }
-                if candidates.is_empty() {
-                    let bbox_all = self
-                        .memory
-                        .query_pois_by_bbox(
-                            bbox_min_lat,
-                            bbox_max_lat,
-                            bbox_min_lon,
-                            bbox_max_lon,
-                            Vec::new(),
-                            400,
-                        )
-                        .await?;
-                    let stem_hits: Vec<OsmPoi> = bbox_all
-                        .into_iter()
-                        .filter(|p| {
-                            let name_l = p.name.to_lowercase();
-                            let tags_l = p.raw_tags_json.to_lowercase();
-                            let cat_l = p.category.to_lowercase();
-                            search_terms.iter().any(|kw| {
-                                cat_l.contains(kw) || name_l.contains(kw) || tags_l.contains(kw)
-                            })
-                        })
-                        .collect();
-                    push_unique(stem_hits, &mut candidates);
-                }
+                let hits = q_tokens
+                    .iter()
+                    .filter(|t| name_l.contains(t.as_str()) || tags_l.contains(t.as_str()))
+                    .count();
+                (exact, hits)
+            };
+            let ra = rank_poi(a);
+            let rb = rank_poi(b);
+            if ra != rb {
+                return rb.cmp(&ra);
             }
         }
+        if let Some((nlat, nlon)) = near_anchor {
+            let da = haversine_m(nlat, nlon, a.lat, a.lon);
+            let db = haversine_m(nlat, nlon, b.lat, b.lon);
+            return da.total_cmp(&db);
+        }
+        let da = point_to_polyline_distance_m(a.lat, a.lon, route_points);
+        let db = point_to_polyline_distance_m(b.lat, b.lon, route_points);
+        da.total_cmp(&db)
+    });
 
-        candidates.sort_by(|a, b| {
-            if let Some(q) = query_clean {
-                let ql = q.to_lowercase();
-                let q_tokens = extract_search_tokens(q);
-                let rank_poi = |p: &OsmPoi| -> (u8, usize) {
-                    let name_l = p.name.to_lowercase();
-                    let tags_l = p.raw_tags_json.to_lowercase();
-                    let exact = if name_l.contains(&ql) {
-                        2
-                    } else if tags_l.contains(&ql) {
-                        1
-                    } else {
-                        0
-                    };
-                    let hits = q_tokens
+    if let Some(q) = query_clean {
+        let ql = q.to_lowercase();
+        let dest_l = dest.label.to_lowercase();
+        if !dest_l.contains(&ql) {
+            candidates.retain(|p| haversine_m(p.lat, p.lon, dest.lat, dest.lon) > 80.0);
+        }
+        let q_tokens = extract_search_tokens(q);
+        if let Some(best_hits) = candidates
+            .iter()
+            .map(|p| {
+                let name_l = p.name.to_lowercase();
+                let tags_l = p.raw_tags_json.to_lowercase();
+                let exact_bonus = if name_l.contains(&ql) { 10 } else { 0 };
+                exact_bonus
+                    + q_tokens
+                        .iter()
+                        .filter(|t| name_l.contains(t.as_str()) || tags_l.contains(t.as_str()))
+                        .count()
+            })
+            .max()
+            && best_hits >= 2
+        {
+            candidates.retain(|p| {
+                let name_l = p.name.to_lowercase();
+                let tags_l = p.raw_tags_json.to_lowercase();
+                let exact_bonus = if name_l.contains(&ql) { 10 } else { 0 };
+                let score = exact_bonus
+                    + q_tokens
                         .iter()
                         .filter(|t| name_l.contains(t.as_str()) || tags_l.contains(t.as_str()))
                         .count();
-                    (exact, hits)
-                };
-                let ra = rank_poi(a);
-                let rb = rank_poi(b);
-                if ra != rb {
-                    return rb.cmp(&ra);
-                }
-            }
-            if let Some((nlat, nlon)) = near_anchor {
-                let da = haversine_m(nlat, nlon, a.lat, a.lon);
-                let db = haversine_m(nlat, nlon, b.lat, b.lon);
-                return da.total_cmp(&db);
-            }
-            let da = point_to_polyline_distance_m(a.lat, a.lon, route_points);
-            let db = point_to_polyline_distance_m(b.lat, b.lon, route_points);
-            da.total_cmp(&db)
-        });
-
-        if let Some(q) = query_clean {
-            let ql = q.to_lowercase();
-            let dest_l = dest.label.to_lowercase();
-            if !dest_l.contains(&ql) {
-                candidates.retain(|p| haversine_m(p.lat, p.lon, dest.lat, dest.lon) > 80.0);
-            }
-            let q_tokens = extract_search_tokens(q);
-            if let Some(best_hits) = candidates
-                .iter()
-                .map(|p| {
-                    let name_l = p.name.to_lowercase();
-                    let tags_l = p.raw_tags_json.to_lowercase();
-                    let exact_bonus = if name_l.contains(&ql) { 10 } else { 0 };
-                    exact_bonus
-                        + q_tokens
-                            .iter()
-                            .filter(|t| name_l.contains(t.as_str()) || tags_l.contains(t.as_str()))
-                            .count()
-                })
-                .max()
-                && best_hits >= 2
-            {
-                candidates.retain(|p| {
-                    let name_l = p.name.to_lowercase();
-                    let tags_l = p.raw_tags_json.to_lowercase();
-                    let exact_bonus = if name_l.contains(&ql) { 10 } else { 0 };
-                    let score = exact_bonus
-                        + q_tokens
-                            .iter()
-                            .filter(|t| name_l.contains(t.as_str()) || tags_l.contains(t.as_str()))
-                            .count();
-                    score >= best_hits
-                });
-            }
-        }
-
-        // Enforce strict polyline projection bounds for `before_via` / `after_via` slices
-        // so stops located PAST a `before_via` anchor (or BEFORE an `after_via` anchor) are rejected.
-        if let Some((s_start, s_end)) = slice_bounds
-            && !base_route.points.is_empty()
-        {
-            candidates.retain(|p| {
-                nearest_point_index(&base_route.points, (p.lat, p.lon))
-                    .is_some_and(|proj| proj >= s_start && proj <= s_end)
+                score >= best_hits
             });
         }
-
-        candidates.truncate(20);
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let overlay_map = self.load_overlay_map_for_pois(&candidates).await?;
-        let pts: Vec<(f64, f64)> = candidates.iter().map(|p| (p.lat, p.lon)).collect();
-        let from_origin = self
-            .valhalla
-            .sources_to_targets(&[(origin.lat, origin.lon)], &pts, vehicle)
-            .await
-            .ok();
-        let to_dest = self
-            .valhalla
-            .sources_to_targets(&pts, &[(dest.lat, dest.lon)], vehicle)
-            .await
-            .ok();
-
-        let local_now = Local::now().naive_local();
-        let mut ranked: Vec<(f64, SelectedStop)> = Vec::new();
-        for (idx, poi) in candidates.into_iter().enumerate() {
-            let t1 = from_origin
-                .as_ref()
-                .and_then(|m| m.first())
-                .and_then(|r| r.get(idx))
-                .and_then(|c| c.duration_s);
-            let t2 = to_dest
-                .as_ref()
-                .and_then(|m| m.get(idx))
-                .and_then(|r| r.first())
-                .and_then(|c| c.duration_s);
-
-            let detour_min = match (t1, t2) {
-                (Some(a), Some(b)) => ((a + b - base_duration_s).max(0.0)) / 60.0,
-                _ => point_to_polyline_distance_m(poi.lat, poi.lon, route_points) * 2.0 / 500.0,
-            };
-
-            if detour_min > max_detour_min {
-                continue;
-            }
-
-            let open_now = self
-                .enrichment
-                .resolve_open_status(
-                    &self.memory,
-                    &poi,
-                    local_now,
-                    allow_web_lookup && idx < 3,
-                )
-                .await;
-            if open_now == Some(false) {
-                continue;
-            }
-
-            let overlay = overlay_map.get(&poi.osm_id);
-            let weight_delta = overlay.map(|o| o.weight_delta).unwrap_or(0.0);
-            let personal_note = overlay.map(|o| o.note.clone()).unwrap_or_default();
-            let near_penalty = near_anchor
-                .map(|(nlat, nlon)| haversine_m(nlat, nlon, poi.lat, poi.lon) / 300.0)
-                .unwrap_or(0.0);
-            let slice_penalty = if slice_bounds.is_some() {
-                point_to_polyline_distance_m(poi.lat, poi.lon, route_points) / 400.0
-            } else {
-                0.0
-            };
-            let score = detour_min - (weight_delta * 0.05) + near_penalty + slice_penalty;
-
-            ranked.push((
-                score,
-                SelectedStop {
-                    order: 0,
-                    osm_id: poi.osm_id,
-                    name: poi.name,
-                    category: poi.category,
-                    lat: poi.lat,
-                    lon: poi.lon,
-                    detour_min: (detour_min * 10.0).round() / 10.0,
-                    open_now,
-                    personal_note,
-                },
-            ));
-        }
-
-        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Ok(ranked
-            .into_iter()
-            .take(limit)
-            .enumerate()
-            .map(|(i, (_, mut stop))| {
-                stop.order = i + 1;
-                stop
-            })
-            .collect())
     }
+
+    // Enforce strict polyline projection bounds for `before_via` / `after_via` slices
+    // so stops located PAST a `before_via` anchor (or BEFORE an `after_via` anchor) are rejected.
+    if let Some((s_start, s_end)) = slice_bounds
+        && !base_route.points.is_empty()
+    {
+        candidates.retain(|p| {
+            nearest_point_index(&base_route.points, (p.lat, p.lon))
+                .is_some_and(|proj| proj >= s_start && proj <= s_end)
+        });
+    }
+
+    candidates.truncate(20);
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let ids: Vec<String> = candidates.iter().map(|p| p.osm_id.clone()).collect();
+    let pts: Vec<(f64, f64)> = candidates.iter().map(|p| (p.lat, p.lon)).collect();
+    let local_now = Local::now().naive_local();
+
+    let origin_slice = [(origin.lat, origin.lon)];
+    let dest_slice = [(dest.lat, dest.lon)];
+    let (overlay_entries_res, from_origin_res, to_dest_res, open_statuses) = tokio::join!(
+        memory.find_overlay_by_osm_ids(ids),
+        valhalla.sources_to_targets(&origin_slice, &pts, vehicle),
+        valhalla.sources_to_targets(&pts, &dest_slice, vehicle),
+        resolve_open_statuses_batch(memory, enrichment, &candidates, local_now, allow_web_lookup),
+    );
+    let mut overlay_map = HashMap::new();
+    for e in overlay_entries_res? {
+        if let Some(ref oid) = e.osm_id {
+            overlay_map.insert(oid.clone(), e);
+        }
+    }
+    let from_origin = from_origin_res.ok();
+    let to_dest = to_dest_res.ok();
+
+    let mut ranked: Vec<(f64, SelectedStop)> = Vec::new();
+    for (idx, poi) in candidates.into_iter().enumerate() {
+        let t1 = from_origin
+            .as_ref()
+            .and_then(|m| m.first())
+            .and_then(|r| r.get(idx))
+            .and_then(|c| c.duration_s);
+        let t2 = to_dest
+            .as_ref()
+            .and_then(|m| m.get(idx))
+            .and_then(|r| r.first())
+            .and_then(|c| c.duration_s);
+
+        let detour_min = match (t1, t2) {
+            (Some(a), Some(b)) => ((a + b - base_duration_s).max(0.0)) / 60.0,
+            _ => point_to_polyline_distance_m(poi.lat, poi.lon, route_points) * 2.0 / 500.0,
+        };
+
+        if detour_min > max_detour_min {
+            continue;
+        }
+
+        let open_now = open_statuses.get(idx).copied().flatten();
+        if open_now == Some(false) {
+            continue;
+        }
+
+        let overlay = overlay_map.get(&poi.osm_id);
+        let weight_delta = overlay.map(|o| o.weight_delta).unwrap_or(0.0);
+        let personal_note = overlay.map(|o| o.note.clone()).unwrap_or_default();
+        let near_penalty = near_anchor
+            .map(|(nlat, nlon)| haversine_m(nlat, nlon, poi.lat, poi.lon) / 300.0)
+            .unwrap_or(0.0);
+        let slice_penalty = if slice_bounds.is_some() {
+            point_to_polyline_distance_m(poi.lat, poi.lon, route_points) / 400.0
+        } else {
+            0.0
+        };
+        let score = detour_min - (weight_delta * 0.05) + near_penalty + slice_penalty;
+
+        ranked.push((
+            score,
+            SelectedStop {
+                order: 0,
+                osm_id: poi.osm_id,
+                name: poi.name,
+                category: poi.category,
+                lat: poi.lat,
+                lon: poi.lon,
+                detour_min: (detour_min * 10.0).round() / 10.0,
+                open_now,
+                personal_note,
+            },
+        ));
+    }
+
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(ranked
+        .into_iter()
+        .take(limit)
+        .enumerate()
+        .map(|(i, (_, mut stop))| {
+            stop.order = i + 1;
+            stop
+        })
+        .collect())
 }
 
 /// Match a `before_via` / `after_via` string against the list of resolved vias.

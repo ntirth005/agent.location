@@ -89,27 +89,21 @@ cargo run --release --bin osm_ingest -- \
 
 ---
 
-## 3. Automated Test Suite (`tests/spatial_pipeline.rs`)
+## 3. Automated Test Suite (`crates/location/tests/`, 69 Tests Across 11 Binaries)
 
 Every test **MUST** pass via `cargo test` with zero external internet API keys (using mock Valhalla HTTP responses via a local test listener and `NoopTrafficProvider` / `OfflineWebEnricher` / `NoopGeocoder`):
 
-* `test_valhalla_polyline_precision6`: Confirms decoding a Valhalla precision-6 shape matches expected lat/lon within $10^{-5}$ degrees.
-* `test_private_overlay_priority`: Confirms a saved `"Home"` alias and `"My Mechanic"` note override public OSM POIs in `LocationEngine::execute`.
-* `test_write_safety_guard`: Confirms `mutate_memory(..., allow_persistent_writes = false)` returns `EngineError::Refused` and leaves SQLite untouched.
-* `test_fts5_place_and_station_lookup`: Confirms substring/multi-token queries like `"Terminal 2"` and `"Andheri Station"` resolve cleanly via `osm_pois_fts`.
-* `test_search_nearby_and_no_guidance_hijack`: Confirms `search_nearby` returns nearest open POIs ranked by travel time and `eta` / `start_guidance: false` never overwrites an active guided route.
-* `test_arrive_by_departure_planning`: Seeds `edge_speed_history` congestion for a weekday time slot and confirms `arrive_by` returns an adjusted `recommended_depart_local`.
-* `test_rain_hazard_auto_exclusion`: Simulates rain $\ge 10\text{ mm/hr}$ and asserts `waterlogged_rain` coordinates are injected into Valhalla's `exclude_locations`.
-* `test_corridor_watch_single_fire_and_withdraw`: Replays 10 synthetic GPS ticks (`tests/fixtures/sample_trace.json`) approaching and passing a watched supermarket; asserts `CORRIDOR_MATCH` fires **exactly once** (UUIDv5) and triggers `sink.withdraw_alert(..., "passed_poi")` once $> 200\text{ m}$ past.
-* `test_resolve_approved_splices_stop`: Calls `resolve_alert(approved)` on a pending `CORRIDOR_MATCH` and verifies the active guided route updates with the new waypoint.
-* `test_habit_destination_inference`: Seeds 3 past trips in `habit_trips` (including a competing commute branch), replays 5 live GPS ticks along the prefix, and verifies free-roam locks `inferred_destination` at confidence $\ge 0.75$.
-* `test_auto_last_parked_and_trip_log`: Confirms transitioning `MOVING -> STATIONARY` on `two_wheeler` pins `"last_parked"` in `private_overlay` and records a retrievable `trip_log` entry via `action: "trip_history"`.
-* `test_vrp_precedence_and_deadline` *(Phase 2)*: Verifies `"last"` stop ordering and `before_hhmm` deadline feasibility checks.
-* `test_pothole_two_trip_threshold` *(Phase 2)*: Verifies a single IMU Z-spike does not write to `private_overlay`, while a second spike on the same H3 Res 10 cell on a separate trip auto-inserts `rough_surface`.
-* `test_braking_envelope_scales_with_speed_turn_sharpness_and_rain` (`tests/turn_by_turn_speed_guidance.rs`): Verifies speed-scaled braking distance, tighter target speeds for sharp vs. slight turns, and longer wet-road lead margins under `rain_hazard_active`.
-* `test_speed_adaptive_left_turn_slow_down_turn_now_and_passed_withdrawal` (`tests/turn_by_turn_speed_guidance.rs`): Replays a live GPS trace approaching a left turn at 54 km/h, asserting `AmbientContext.next_turn`, deterministic `NAVIGATION_CUE` stages (`slow_down` $\to$ `turn_now`), and automatic `"passed_turn"` withdrawal once past the junction.
-* `test_wet_road_rain_prompts_earlier_deceleration_and_escalates_critical_when_too_fast` (`tests/turn_by_turn_speed_guidance.rs`): Confirms wet-road mode triggers earlier deceleration advisories and escalates `NAVIGATION_CUE` urgency to `critical_interrupt` when approaching a sharp turn too fast.
-* `tests/saiy_agent_link_integration.rs` (7 tests): Verifies `0750`/`0600` runtime/socket permissions, `PidLock` exclusivity, `SO_PEERCRED` UDS framing, `AgentCard` bounds, wire version negotiation, tightening-only `CallContext` memory write guard, `request_id` LRU + in-flight idempotency, `SaiyEventSink` (`announce`/`ask`/`withdraw_interaction`/retry queue/expired `NAVIGATION_CUE` drop), typed-only `board.sock` hygiene, and closed-loop grocery watch approval splicing over `location.sock` ↔ `agent.sock` + `board.sock`.
+* `src/bin/osm_ingest.rs` (3 unit tests): Tag normalization, way centroid calculation, and road ingestion helpers.
+* `tests/memory_and_ports.rs` (6 tests): SQLite WAL DDL, FTS5 substring matching, H3 `u64 <-> i64` round-trip, `EventBufferSink` dedup/ring cap, `MemoryMutation` write guard, and `osm_ingest` tag normalization.
+* `tests/routing_and_intent_compiler.rs` (10 tests): Precision-6 polyline codec, Private Overlay priority, write-safety guard, FTS5 place/station lookup, `search_nearby` + non-hijacking `start_guidance`, `arrive_by` departure planning via `edge_speed_history`, exclusion bbox/50-point cap enforcement, and route preference costing.
+* `tests/path_robustness_suite.rs` (7 tests): Vague Indian road/chowk/area pass-throughs, `before_via`/`after_via` stop ordering, strict road-number locking, ephemeral `avoid_places`, calibrated `target_distance_km` loops, and post-route compliance verification.
+* `tests/http_api_and_telemetry.rs` (5 tests): Constant-time Bearer auth (`401`), `X-Allow-Persistent-Writes` (`403`), HTTP control endpoints, and telemetry REST/WebSocket ingestion & filtering.
+* `tests/radar_and_external_feeds.rs` (8 tests): Rain hazard auto-exclusion, `sample_trace.json` corridor watch single-fire & `>200 m` `"passed_poi"` withdrawal, `resolve_alert(approved)` stop splicing, Bayesian habit destination inference, `"last_parked"` + `trip_log`, and lazy web/geocoder caches.
+* `tests/vrp_and_isochrone_prism.rs` (3 tests): Held-Karp partial-order VRP precedence + `before_hhmm` deadlines, and concurrent forward/reverse `/isochrone` Time-Space Prism watch intersection.
+* `tests/sensors_aqi_and_geofences.rs` (6 tests): BreathBudget AQI scoring, 2-trip IMU pothole auto-tagging, GNSS+IMU dead reckoning, `regret_log` ETA calibration, fuel/EV range guard, and approval-gated `GEOFENCE_ACTION`.
+* `tests/turn_by_turn_speed_guidance.rs` (4 tests): Speed/sharpness/rain braking envelope, live `AmbientContext.next_turn` stages (`slow_down` $\to$ `turn_now`) & `"passed_turn"` withdrawal, and wet-road `critical_interrupt` escalation.
+* `tests/saiy_agent_link_integration.rs` (8 tests): `0750`/`0600` runtime/socket permissions, `PidLock` exclusivity, `SO_PEERCRED` UDS framing, 8-tool `AgentCard` bounds, wire version negotiation, tightening-only `CallContext` write guard, `request_id` LRU + in-flight idempotency, `SaiyEventSink` (`announce`/`ask`/`withdraw_interaction`/retry queue/expired `NAVIGATION_CUE` drop), typed-only `board.sock` hygiene, closed-loop grocery watch approval splicing, and UDS `compare_candidates` / `select_candidate` / `resolve_disambiguation` + compact output truncation.
+* `tests/performance_and_plan_upgrades.rs` (9 tests): SQLite R-Tree road bbox queries, trigram FTS5 typo/substring matching & legacy DB idempotent migration/backfill, multi-candidate synthesis + `PlanCache` hit/expiry + `<1 ms` Venn/H3 `compare_candidates` + `select_candidate` (HTTP & engine), stationary vs. moving `resolve_disambiguation`, concurrent H3 Res 7 deduplicated AQI batching, windowed polyline projection on self-intersecting loops + dynamic live ETA + 2-tick `OFF_ROUTE` detection & approval rerouting, constraint-preserving stop splicing, batched 1-to-N geofence ETA evaluation, and `"food"` / `"atm"` corridor synonyms.
 
 ---
 
@@ -143,12 +137,21 @@ curl -s -X POST "$BASE/v1/telemetry" \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"device_id":"phone","ts_unix_ms":1795678900000,"lat":19.0760,"lon":72.8777,"accuracy_m":8.0,"speed_mps":10.5,"heading_deg":350.0}'
 
-# 5. Run a single-shot spatial route + errand query
+# 5. Run a single-shot spatial route + errand query (returns plan_id & candidates r1..r3)
 curl -s -X POST "$BASE/v1/execute" \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"action":"route","vehicle":"two_wheeler","destination":"Home","stops":[{"category":"supermarket","order":"last"}],"max_detour_min":8}'
 
-# 6. Inspect emitted proactive alerts & approve one
+# 6. Compare two cached route candidates & switch to r2 without re-calling Valhalla
+curl -s -X POST "$BASE/v1/plan/compare" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"plan_id":"<PLAN_ID>","candidate_a":"r1","candidate_b":"r2"}'
+
+curl -s -X POST "$BASE/v1/plan/select" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"plan_id":"<PLAN_ID>","candidate_id":"r2","start_guidance":true}'
+
+# 7. Inspect emitted proactive alerts & approve one
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/v1/events"
 ```
 

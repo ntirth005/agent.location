@@ -272,6 +272,38 @@ pub struct MatrixCell {
     pub distance_km: Option<f64>,
 }
 
+/// Hexagonal routing backend port decoupling `LocationEngine` from concrete Valhalla HTTP transport.
+pub trait RoutingBackend: Send + Sync {
+    fn status(&self) -> impl std::future::Future<Output = bool> + Send;
+
+    fn route(
+        &self,
+        req: &RouteRequest,
+    ) -> impl std::future::Future<Output = Result<Vec<ValhallaRouteOption>, EngineError>> + Send;
+
+    fn trace_attributes(
+        &self,
+        points: &[(f64, f64)],
+        vehicle: VehicleProfile,
+    ) -> impl std::future::Future<Output = Result<TraceMatch, EngineError>> + Send;
+
+    fn sources_to_targets(
+        &self,
+        sources: &[(f64, f64)],
+        targets: &[(f64, f64)],
+        vehicle: VehicleProfile,
+    ) -> impl std::future::Future<Output = Result<Vec<Vec<MatrixCell>>, EngineError>> + Send;
+
+    fn isochrone_with_direction(
+        &self,
+        lat: f64,
+        lon: f64,
+        minutes: f64,
+        vehicle: VehicleProfile,
+        reverse: bool,
+    ) -> impl std::future::Future<Output = Result<Value, EngineError>> + Send;
+}
+
 #[derive(Clone)]
 pub struct ValhallaClient {
     base_url: String,
@@ -613,6 +645,44 @@ impl ValhallaClient {
             .await
             .context("invalid JSON from Valhalla /isochrone")?;
         Ok(val)
+    }
+}
+
+impl RoutingBackend for ValhallaClient {
+    async fn status(&self) -> bool {
+        ValhallaClient::status(self).await
+    }
+
+    async fn route(&self, req: &RouteRequest) -> Result<Vec<ValhallaRouteOption>, EngineError> {
+        ValhallaClient::route(self, req).await
+    }
+
+    async fn trace_attributes(
+        &self,
+        points: &[(f64, f64)],
+        vehicle: VehicleProfile,
+    ) -> Result<TraceMatch, EngineError> {
+        ValhallaClient::trace_attributes(self, points, vehicle).await
+    }
+
+    async fn sources_to_targets(
+        &self,
+        sources: &[(f64, f64)],
+        targets: &[(f64, f64)],
+        vehicle: VehicleProfile,
+    ) -> Result<Vec<Vec<MatrixCell>>, EngineError> {
+        ValhallaClient::sources_to_targets(self, sources, targets, vehicle).await
+    }
+
+    async fn isochrone_with_direction(
+        &self,
+        lat: f64,
+        lon: f64,
+        minutes: f64,
+        vehicle: VehicleProfile,
+        reverse: bool,
+    ) -> Result<Value, EngineError> {
+        ValhallaClient::isochrone_with_direction(self, lat, lon, minutes, vehicle, reverse).await
     }
 }
 
