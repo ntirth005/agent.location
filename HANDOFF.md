@@ -2,7 +2,7 @@
 
 Goal: 100% Rust backend (`locationd`) plus the TypeScript/React UI in `ui/`, deployed as **one
 Docker container on Render** (`$PORT`). No TS fallback anywhere. Work is on `rust-only-backend`, with per-user sessions on
-`per-user-sessions` on top of it. Neither is pushed or merged.
+`per-user-sessions` on top of it. Both are pushed to `origin`; not merged yet.
 
 ## Done
 
