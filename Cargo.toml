@@ -57,6 +57,10 @@ name = "performance_and_plan_upgrades"
 path = "crates/location/tests/performance_and_plan_upgrades.rs"
 
 [[test]]
+name = "sessions"
+path = "crates/location/tests/sessions.rs"
+
+[[test]]
 name = "embedded_router"
 path = "crates/location/tests/embedded_router.rs"
 

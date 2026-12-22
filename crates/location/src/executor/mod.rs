@@ -106,6 +106,8 @@ pub(crate) struct EngineRuntimeState {
     pub disambiguation_cache: DisambiguationCache,
     pub cached_watches: Option<Vec<ActiveWatch>>,
     pub cached_geofences: Option<Vec<GeofenceRule>>,
+    /// [`MemoryStore::rules_version`] the two caches above were loaded at.
+    pub rules_seen: u64,
     pub locality_cache: HashMap<i64, (Option<String>, Option<String>)>,
 }
 
@@ -193,6 +195,43 @@ impl<S: EventSink> LocationEngine<S> {
             enrichment,
             geocoder,
             radar,
+        }
+    }
+
+    /// A second engine with its own live state (position, route, alerts, plans) over the same
+    /// database and data feeds.
+    pub fn fork(&self, sink: Arc<S>) -> Self {
+        Self::new_with_feeds(
+            self.config.clone(),
+            self.memory.clone(),
+            sink,
+            Arc::clone(&self.traffic),
+            Arc::clone(&self.weather_aqi),
+            Arc::clone(&self.enrichment),
+            Arc::clone(&self.geocoder),
+        )
+    }
+
+    /// Ends guidance and forgets saved plans and pending alerts; the position is kept.
+    pub fn clear_trip(&self) {
+        if let Ok(mut rt) = self.runtime.write() {
+            rt.active_guided_route = None;
+            rt.inferred_destination = None;
+            rt.pending_alerts.clear();
+            rt.plan_cache = PlanCache::new(
+                self.config.routing.plan_cache_capacity,
+                self.config.routing.plan_cache_ttl_s,
+            );
+            rt.disambiguation_cache =
+                DisambiguationCache::new(32, self.config.routing.disambiguation_ttl_s);
+            rt.ambient.destination_label = None;
+            rt.ambient.inferred_destination = false;
+            rt.ambient.eta_min = None;
+            rt.ambient.next_turn = None;
+            rt.ambient.next_stop = None;
+            if rt.ambient.motion_state == MotionState::MovingGuided {
+                rt.ambient.motion_state = MotionState::Stationary;
+            }
         }
     }
 
@@ -388,10 +427,8 @@ impl<S: EventSink> LocationEngine<S> {
             .memory
             .mutate_memory(cmd, allow_persistent_writes)
             .await?;
-        if matches!(op, MemoryOp::SetGeofence | MemoryOp::Delete)
-            && let Ok(mut rt) = self.runtime.write()
-        {
-            rt.cached_geofences = None;
+        if matches!(op, MemoryOp::SetGeofence | MemoryOp::Delete) {
+            self.memory.bump_rules_version();
         }
         Ok(res)
     }
@@ -843,10 +880,8 @@ impl<S: EventSink> LocationEngine<S> {
     pub async fn sync_watch(&self, cmd: WatchCommand) -> Result<WatchResult, EngineError> {
         let op = cmd.op;
         let res = self.memory.sync_watch(cmd).await?;
-        if matches!(op, WatchOp::Set | WatchOp::Remove)
-            && let Ok(mut rt) = self.runtime.write()
-        {
-            rt.cached_watches = None;
+        if matches!(op, WatchOp::Set | WatchOp::Remove) {
+            self.memory.bump_rules_version();
         }
         Ok(res)
     }

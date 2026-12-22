@@ -90,10 +90,19 @@ impl Workbench {
         };
         let download = MapDownload { place: name, done: 0, failed: 0, total: tiles.len() };
         let report = download.report();
+        if tiles.is_empty() {
+            self.state.lock().map_download = Some(download);
+            return json!({ "ok": true, "result": report, "note": "the pin has moved there" });
+        }
+        let Ok(permit) = Arc::clone(&self.download_gate).try_acquire_owned() else {
+            self.state.lock().map_download = None;
+            return json!({ "ok": true, "note": "the pin has moved there, but another map download is running; ask to explore it again in a few minutes" });
+        };
         self.state.lock().map_download = Some(download);
 
         let (roads, state) = (Arc::clone(&self.roads), Arc::clone(&self.state));
         tokio::spawn(async move {
+            let _permit = permit;
             // Public map servers fail often but briefly, so failed tiles get a later second pass.
             let mut retry = Vec::new();
             for tile in tiles {

@@ -18,6 +18,12 @@ pub fn expand_local_alias(query: &str, near: (f64, f64)) -> String {
         .map_or_else(|| query.to_string(), |a| a.1.to_string())
 }
 
+/// Whether two spellings mean the same road here ("Main Road" / "Mahatma Gandhi Road").
+pub fn same_road(a: &str, b: &str, near: (f64, f64)) -> bool {
+    let canon = |q: &str| normalize_road_name(&expand_local_alias(q, near));
+    canon(a) == canon(b)
+}
+
 /// Whether `label` really names what `query` asked for. Full-text fallbacks happily return any
 /// entry sharing a generic word ("road"), which must not count as a match.
 pub fn plausibly_named(label: &str, query: &str) -> bool {

@@ -254,6 +254,16 @@ impl CompositeSink {
         }
     }
 
+    /// A sink for one browser session: its own event buffer and observer, the same webhook,
+    /// and no Saiy socket (that belongs to the single local device).
+    pub fn for_session(&self, observer: Arc<dyn EventObserver>) -> Self {
+        Self::new(
+            Arc::new(EventBufferSink::new(self.buffer.capacity)),
+            self.log_webhook.webhook_url.clone(),
+        )
+        .with_observer(observer)
+    }
+
     pub fn buffer(&self) -> Arc<EventBufferSink> {
         Arc::clone(&self.buffer)
     }
