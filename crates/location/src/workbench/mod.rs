@@ -1,0 +1,873 @@
+//! Browser-facing `/api/*` layer of `locationd`.
+//!
+//! Everything the TypeScript frontend needs lives here, in Rust: workbench state, the Gemini chat
+//! agent, live OSM hydration, telemetry pacing and the in-process Saiy `agent_link` bridge.
+//! The same binary serves the compiled frontend bundle, so one container (one `$PORT`) is enough.
+
+mod auth;
+mod explore;
+pub mod gemini;
+pub mod osm;
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use tower_http::services::{ServeDir, ServeFile};
+use tracing::{info, warn};
+
+use crate::road_source::RoadSource;
+use crate::agent_link::AgentLinkServer;
+use crate::config::WorkbenchConfig;
+use crate::executor::LocationEngine;
+use crate::saiy_sink::{build_agent_interaction_envelope, build_withdraw_interaction_envelope};
+use crate::sinks::{CompositeSink, EventObserver};
+use crate::types::{AmbientContext, SpatialAlert, haversine_m};
+
+use gemini::{GeminiAgent, GeminiSettings, ToolExecutor};
+use osm::{BuildingFootprint, MapPoi, OsmHydrator, OsmSyncResult};
+
+const MAX_WIRE_LOG: usize = 80;
+const MAX_INTERACTIONS: usize = 60;
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WireFrame {
+    pub id: String,
+    pub ts: i64,
+    pub channel: &'static str,
+    pub direction: &'static str,
+    pub summary: String,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentInteractionRecord {
+    pub interaction_id: String,
+    pub alert_id: String,
+    pub op: String,
+    pub kind: String,
+    pub event: String,
+    pub subject_id: String,
+    pub title: String,
+    pub summary: String,
+    pub spoken_brief: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub withdraw_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution_outcome: Option<String>,
+    pub received_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Pin {
+    pub lat: f64,
+    pub lon: f64,
+    pub label: String,
+}
+
+struct Inner {
+    agent_card: Option<Value>,
+    agent_offer_received: bool,
+    board_state: Value,
+    interactions: Vec<AgentInteractionRecord>,
+    wire_log: VecDeque<WireFrame>,
+    active_route: Option<Value>,
+    pin: Pin,
+    map_pois: Vec<MapPoi>,
+    map_buildings: Vec<BuildingFootprint>,
+    map_download: Option<explore::MapDownload>,
+    last_osm_note: String,
+    last_telemetry_ts_ms: i64,
+    last_accepted_fix: Option<(f64, f64)>,
+}
+
+/// Mutable workbench state; also the in-process stand-in for Saiy's `agent.sock` / `board.sock`.
+pub struct WorkbenchState {
+    inner: Mutex<Inner>,
+}
+
+impl WorkbenchState {
+    fn new(pin: Pin) -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                agent_card: None,
+                agent_offer_received: false,
+                board_state: json!({}),
+                interactions: Vec::new(),
+                wire_log: VecDeque::new(),
+                active_route: None,
+                pin,
+                map_pois: Vec::new(),
+                map_buildings: Vec::new(),
+                map_download: None,
+                last_osm_note: "All-India OpenStreetMap (live OSM v0.6 + SQLite H3)".to_string(),
+                last_telemetry_ts_ms: now_ms(),
+                last_accepted_fix: None,
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push_wire(&self, channel: &'static str, direction: &'static str, summary: String, payload: Value) {
+        let mut g = self.lock();
+        g.wire_log.push_front(WireFrame {
+            id: uuid::Uuid::new_v4().to_string(),
+            ts: now_ms(),
+            channel,
+            direction,
+            summary,
+            payload,
+        });
+        g.wire_log.truncate(MAX_WIRE_LOG);
+    }
+
+    /// Mirrors what Saiy's `agent.sock` would do with an `announce` / `ask` / `withdraw` envelope.
+    fn handle_agent_message(&self, msg: &Value) {
+        let s = |k: &str| msg.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        match s("op").as_str() {
+            "agent_offer" => {
+                self.lock().agent_offer_received = true;
+                self.push_wire("agent.sock", "inbound", "agent_offer (location)".into(), msg.clone());
+            }
+            "withdraw_interaction" => {
+                let id = s("interaction_id");
+                let reason = if s("reason").is_empty() { "withdrawn".to_string() } else { s("reason") };
+                self.push_wire(
+                    "agent.sock",
+                    "inbound",
+                    format!("withdraw_interaction ({reason})"),
+                    msg.clone(),
+                );
+                let mut g = self.lock();
+                for item in g.interactions.iter_mut() {
+                    if (item.interaction_id == id || item.alert_id == id) && item.status == "pending" {
+                        item.status = "withdrawn";
+                        item.withdraw_reason = Some(reason.clone());
+                    }
+                }
+            }
+            op @ ("announce" | "ask") => {
+                let interaction_id = {
+                    let id = s("interaction_id");
+                    if id.is_empty() { uuid::Uuid::new_v4().to_string() } else { id }
+                };
+                let payload = msg.get("payload").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
+                let alert_id = payload
+                    .get("alert_id")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| interaction_id.clone(), ToString::to_string);
+                let event = if s("event").is_empty() { "LOCATION_EVENT".to_string() } else { s("event") };
+                self.push_wire("agent.sock", "inbound", format!("{op} · {event}"), msg.clone());
+
+                let mut g = self.lock();
+                if g.interactions.iter().any(|i| i.interaction_id == interaction_id) {
+                    return;
+                }
+                let summary = s("summary");
+                let rec = AgentInteractionRecord {
+                    interaction_id,
+                    alert_id,
+                    op: op.to_string(),
+                    kind: if s("kind").is_empty() { "notice".into() } else { s("kind") },
+                    title: if s("title").is_empty() { event.clone() } else { s("title") },
+                    event,
+                    subject_id: s("subject_id"),
+                    spoken_brief: payload
+                        .get("spoken_brief")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| summary.clone(), ToString::to_string),
+                    summary,
+                    options: payload.get("options").and_then(Value::as_array).map(|a| {
+                        a.iter()
+                            .map(|x| x.as_str().map_or_else(|| x.to_string(), ToString::to_string))
+                            .collect()
+                    }),
+                    status: "pending",
+                    withdraw_reason: None,
+                    resolution_outcome: None,
+                    received_at: now_ms(),
+                    expires_at: payload.get("expires_at").and_then(Value::as_i64),
+                    payload,
+                };
+                g.interactions.insert(0, rec);
+                g.interactions.truncate(MAX_INTERACTIONS);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_board_message(&self, msg: &Value) {
+        if msg.get("op").and_then(Value::as_str) != Some("board.set_many") {
+            return;
+        }
+        let Some(values) = msg.get("values").and_then(Value::as_object) else {
+            return;
+        };
+        let mut state = values.clone();
+        state.insert(
+            "_namespace".into(),
+            msg.get("namespace").cloned().unwrap_or_else(|| json!("location")),
+        );
+        state.insert("_received_at".into(), json!(now_ms()));
+        let label = values
+            .get("motion_state")
+            .and_then(Value::as_str)
+            .unwrap_or("update")
+            .to_string();
+        self.lock().board_state = Value::Object(state);
+        self.push_wire("board.sock", "inbound", format!("board.set_many ({label})"), msg.clone());
+    }
+}
+
+impl EventObserver for WorkbenchState {
+    fn on_alert(&self, alert: &SpatialAlert) {
+        let (_, envelope) = build_agent_interaction_envelope(alert);
+        self.handle_agent_message(&envelope);
+    }
+
+    fn on_withdraw(&self, alert_id: &str, reason: &str) {
+        self.handle_agent_message(&build_withdraw_interaction_envelope(alert_id, reason));
+    }
+
+    fn on_ambient(&self, ctx: &AmbientContext) {
+        self.handle_board_message(&crate::board::build_board_set_many_payload(ctx));
+    }
+}
+
+pub struct Workbench {
+    engine: Arc<LocationEngine<CompositeSink>>,
+    link: Arc<AgentLinkServer<CompositeSink>>,
+    pub state: Arc<WorkbenchState>,
+    osm: Arc<OsmHydrator>,
+    agent: GeminiAgent,
+    roads: Arc<RoadSource>,
+    cfg: WorkbenchConfig,
+    pin_path: PathBuf,
+    telemetry_lock: tokio::sync::Mutex<()>,
+}
+
+impl Workbench {
+    /// `state` must be the same `Arc` that was attached to the engine's `CompositeSink` as observer.
+    pub fn new(
+        engine: Arc<LocationEngine<CompositeSink>>,
+        state: Arc<WorkbenchState>,
+        cfg: WorkbenchConfig,
+    ) -> Arc<Self> {
+        let db_path = engine.config().runtime.db_path.clone();
+        let pin_path = std::path::Path::new(&db_path)
+            .parent()
+            .map(|p| p.join("last_pin.json"))
+            .unwrap_or_else(|| PathBuf::from("last_pin.json"));
+
+        let osm = Arc::new(OsmHydrator::new(
+            engine.memory().clone(),
+            &cfg.nominatim_url,
+            &cfg.osm_api_url,
+            cfg.nominatim_min_interval_ms,
+            cfg.osm_hydration,
+        ));
+        let agent = GeminiAgent::new(GeminiSettings {
+            api_key: std::env::var(&cfg.gemini_api_key_env).ok(),
+            base_url: cfg.gemini_base_url.clone(),
+            default_model: cfg.default_model.clone(),
+            secondary_model: cfg.secondary_model.clone(),
+            timeout: std::time::Duration::from_millis(cfg.gemini_timeout_ms),
+        });
+        let link = Arc::new(AgentLinkServer::new(Arc::clone(&engine)));
+        let endpoints = &engine.config().runtime.overpass_urls;
+        let roads = Arc::new(
+            RoadSource::new(
+                engine.memory().clone(),
+                endpoints.iter().filter(|u| !u.trim().is_empty()).cloned().collect(),
+            )
+            .with_osm_api_url(&cfg.osm_api_url),
+        );
+
+        let wb = Arc::new(Self {
+            engine,
+            link,
+            state,
+            osm,
+            agent,
+            roads,
+            cfg,
+            pin_path,
+            telemetry_lock: tokio::sync::Mutex::new(()),
+        });
+        wb.load_persisted_pin();
+        wb
+    }
+
+    pub fn state_handle(cfg: &WorkbenchConfig) -> Arc<WorkbenchState> {
+        Arc::new(WorkbenchState::new(Pin {
+            lat: cfg.default_pin_lat,
+            lon: cfg.default_pin_lon,
+            label: cfg.default_pin_label.clone(),
+        }))
+    }
+
+    fn load_persisted_pin(&self) {
+        let Ok(raw) = std::fs::read_to_string(&self.pin_path) else { return };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else { return };
+        if let (Some(lat), Some(lon)) = (
+            v.get("lat").and_then(Value::as_f64),
+            v.get("lon").and_then(Value::as_f64),
+        ) && lat.abs() <= 90.0
+            && lon.abs() <= 180.0
+        {
+            let label = v
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| format!("{lat:.5}, {lon:.5}"), ToString::to_string);
+            self.state.lock().pin = Pin { lat, lon, label };
+        }
+    }
+
+    fn pin(&self) -> Pin {
+        self.state.lock().pin.clone()
+    }
+
+    /// Handshake, seed data, initial fix. Called once before serving requests.
+    pub async fn start(self: &Arc<Self>) -> anyhow::Result<()> {
+        let describe = json!({ "op": "agent.describe", "v": 1 });
+        let reply = self.send_location(describe).await;
+        if reply.get("ok").and_then(Value::as_bool) == Some(true)
+            && let Some(card) = reply.get("card").cloned()
+        {
+            let mut g = self.state.lock();
+            g.agent_card = Some(card);
+            g.agent_offer_received = true;
+        }
+
+        let seeded = self.osm.seed().await.unwrap_or(0);
+        let pin = self.pin();
+        let pois = self.osm.list_pois(160, Some((pin.lat, pin.lon))).await;
+        self.state.lock().map_pois = pois;
+
+        self.send_telemetry(pin.lat, pin.lon, 0.0, 0.0, Some(6.0), "two_wheeler").await?;
+
+        // Non-blocking live OSM sync around the initial pin.
+        let wb = Arc::clone(self);
+        tokio::spawn(async move {
+            let res = wb.osm.sync_live_osm_around_point(pin.lat, pin.lon).await;
+            wb.apply_sync(&res);
+        });
+
+        info!(seeded_pois = seeded, gemini = self.agent.configured(), "workbench ready");
+        Ok(())
+    }
+
+    fn apply_sync(&self, res: &OsmSyncResult) {
+        let mut g = self.state.lock();
+        g.map_pois = res.pois.clone();
+        g.map_buildings = res.buildings.clone();
+        g.last_osm_note = res.note.clone();
+    }
+
+    // ----- agent_link bridge ----------------------------------------------------------------
+
+    async fn send_location(&self, request: Value) -> Value {
+        let label = if request.get("op").and_then(Value::as_str) == Some("agent.call") {
+            format!(
+                "agent.call · {}",
+                request.get("tool").and_then(Value::as_str).unwrap_or("")
+            )
+        } else {
+            request.get("op").and_then(Value::as_str).unwrap_or("req").to_string()
+        };
+        self.state.push_wire("location.sock", "outbound", label.clone(), request.clone());
+        let bytes = serde_json::to_vec(&request).unwrap_or_default();
+        let reply = self.link.handle_raw_line(&bytes).await;
+        let verdict = if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+            "ok".to_string()
+        } else {
+            reply.get("error_code").and_then(Value::as_str).unwrap_or("error").to_string()
+        };
+        self.state.push_wire("location.sock", "inbound", format!("{label} -> {verdict}"), reply.clone());
+        reply
+    }
+
+    fn build_context(ctx: Option<&Value>) -> Value {
+        let g = |k: &str, d: &str| {
+            ctx.and_then(|c| c.get(k))
+                .and_then(Value::as_str)
+                .map_or_else(|| d.to_string(), ToString::to_string)
+        };
+        json!({
+            "episode_id": g("episode_id", "workbench"),
+            "turn_id": ctx.and_then(|c| c.get("turn_id")).and_then(Value::as_str)
+                .map_or_else(|| format!("turn_{}", now_ms()), ToString::to_string),
+            "origin_ref": g("origin_ref", "ui/workbench"),
+            "caller": g("caller", "owner_typed"),
+            "voice_band": g("voice_band", ""),
+            "authorization": g("authorization", "preapproved"),
+            "tainted": ctx.and_then(|c| c.get("tainted")).and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+
+    /// Calls one `agent_link` tool (`execute|memory|watch|snapshot|resolve_alert`) in-process.
+    pub async fn call_tool(&self, tool: &str, args: Value, ctx: Option<&Value>) -> Value {
+        if tool == "explore_area" {
+            return self.explore_area(&args).await;
+        }
+        let pin = self.pin();
+        let pin_pt = (pin.lat, pin.lon);
+
+        if tool == "execute" {
+            self.hydrate_for_execute(&args, pin_pt).await;
+        }
+
+        let request = json!({
+            "op": "agent.call",
+            "v": 1,
+            "request_id": format!("req_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            "tool": tool,
+            "args": args,
+            "context": Self::build_context(ctx),
+        });
+        let mut reply = self.send_location(request).await;
+        // A route that fails while the city is still downloading should say why.
+        if tool == "execute"
+            && reply.get("ok").and_then(Value::as_bool) != Some(true)
+            && let Some(download) = self.active_download()
+        {
+            reply["map_download"] = download;
+        }
+        let ok = reply.get("ok").and_then(Value::as_bool) == Some(true);
+
+        if ok && tool == "execute"
+            && let Some(result) = reply.get("result")
+            && result.get("encoded_polyline6").is_some()
+        {
+            self.state.lock().active_route = Some(result.clone());
+        }
+        if ok && tool == "resolve_alert" {
+            let alert_id = args.get("alert_id").and_then(Value::as_str).unwrap_or("");
+            let outcome = args.get("outcome").and_then(Value::as_str).unwrap_or("");
+            let mut g = self.state.lock();
+            for item in g.interactions.iter_mut() {
+                if item.alert_id == alert_id || item.interaction_id == alert_id {
+                    item.status = "resolved";
+                    item.resolution_outcome = Some(outcome.to_string());
+                }
+            }
+            if let Some(route) = reply.pointer("/result/updated_route").filter(|r| r.is_object()) {
+                g.active_route = Some(route.clone());
+            }
+        }
+        reply
+    }
+
+    /// Resolves every named place/road/POI query of an `execute` intent into SQLite first.
+    async fn hydrate_for_execute(&self, args: &Value, pin: (f64, f64)) {
+        if !self.osm.enabled() {
+            return;
+        }
+        let skip = |s: &str| {
+            matches!(
+                s.trim().to_lowercase().as_str(),
+                "round trip" | "round_trip" | "roundtrip" | "loop" | "back here" | "here"
+                    | "origin" | "start" | "same" | "current location" | "my location" | "return"
+            )
+        };
+        let text = |k: &str| {
+            args.get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+
+        if let Some(d) = text("destination")
+            && !skip(d)
+        {
+            self.osm.ensure_place(d, Some(pin)).await;
+        }
+        if let Some(o) = text("origin") {
+            self.osm.ensure_place(o, Some(pin)).await;
+        }
+        self.osm.hydrate_spatial_intent(args, pin).await;
+        self.prewarm_corridor(args, pin).await;
+
+        let action = text("action").unwrap_or("");
+        if action == "search_nearby" || action == "search_corridor" {
+            let (q, c) = (text("query"), text("category"));
+            if (q.is_some() || c.is_some()) && self.osm.hydrate_query_pois(pin.0, pin.1, q, c).await > 0 {
+                self.refresh_map_pois(pin).await;
+            }
+        }
+        if let Some(stops) = args.get("stops").and_then(Value::as_array) {
+            let mut added = 0;
+            for stop in stops.iter().take(5) {
+                let sq = stop.get("query").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                let sc = stop.get("category").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                if sq.is_none() && sc.is_none() {
+                    continue;
+                }
+                added += self.osm.hydrate_query_pois(pin.0, pin.1, sq, sc).await;
+                if let Some(q) = sq
+                    && self.osm.ensure_place(q, Some(pin)).await
+                {
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                self.refresh_map_pois(pin).await;
+            }
+        }
+    }
+
+    /// Fetches road tiles for the pin→destination corridor *before* the engine's latency budget
+    /// starts, so the embedded router finds the graph already stored.
+    async fn prewarm_corridor(&self, args: &Value, pin: (f64, f64)) {
+        let Some(source) = self.engine.valhalla().road_source() else { return };
+        let mut points = vec![pin];
+        for key in ["origin", "destination"] {
+            let Some(q) = args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if let Some((a, b)) = q.split_once(',')
+                && let (Ok(lat), Ok(lon)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
+            {
+                points.push((lat, lon));
+            } else if let Ok(Some(pt)) = self.osm.memory().lookup_poi_coords(q).await {
+                points.push(pt);
+            }
+        }
+        if points.len() < 2 {
+            return;
+        }
+        let fut = source.ensure_coverage(&points, 0.03);
+        match tokio::time::timeout(std::time::Duration::from_secs(60), fut).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => warn!(error = %err, "corridor road pre-warm failed"),
+            Err(_) => warn!("corridor road pre-warm timed out"),
+        }
+    }
+
+    async fn refresh_map_pois(&self, pin: (f64, f64)) {
+        let pois = self.osm.list_pois(160, Some(pin)).await;
+        self.state.lock().map_pois = pois;
+    }
+
+    // ----- Telemetry & pin --------------------------------------------------------------------
+
+    pub async fn send_telemetry(
+        &self,
+        lat: f64,
+        lon: f64,
+        speed_mps: f64,
+        heading_deg: f64,
+        accuracy_m: Option<f64>,
+        vehicle_hint: &str,
+    ) -> anyhow::Result<Value> {
+        // Pace fixes so the radar never sees physically impossible jumps (same rule as before).
+        let _g = self.telemetry_lock.lock().await;
+        let ts = {
+            let mut g = self.state.lock();
+            let mut min_gap_ms: i64 = 1000;
+            if let Some((plat, plon)) = g.last_accepted_fix {
+                let dist = haversine_m(plat, plon, lat, lon);
+                let ref_speed = if speed_mps > 1.0 { speed_mps.min(35.0) } else { 20.0 };
+                min_gap_ms = ((dist / ref_speed) * 1000.0).ceil().max(1000.0) as i64;
+            }
+            let ts = now_ms().max(g.last_telemetry_ts_ms + min_gap_ms);
+            g.last_telemetry_ts_ms = ts;
+            ts
+        };
+
+        let fix = json!({
+            "device_id": "workbench-phone",
+            "ts_unix_ms": ts,
+            "lat": lat,
+            "lon": lon,
+            "accuracy_m": accuracy_m.unwrap_or(6.0),
+            "speed_mps": speed_mps,
+            "heading_deg": heading_deg,
+            "vehicle_hint": vehicle_hint,
+        });
+        self.state.push_wire(
+            "telemetry_http",
+            "outbound",
+            format!("POST /v1/telemetry ({:.0} km/h)", speed_mps * 3.6),
+            fix.clone(),
+        );
+        let parsed: crate::types::TelemetryFix = serde_json::from_value(fix)?;
+        let accepted = self.engine.ingest_telemetry(parsed).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        if accepted {
+            self.state.lock().last_accepted_fix = Some((lat, lon));
+        }
+        Ok(json!({
+            "ok": true,
+            "accepted": usize::from(accepted),
+            "discarded": usize::from(!accepted),
+        }))
+    }
+
+    pub async fn drop_pin(
+        &self,
+        lat: f64,
+        lon: f64,
+        label: Option<String>,
+        sync_osm: bool,
+    ) -> anyhow::Result<Option<OsmSyncResult>> {
+        let pin = Pin {
+            lat,
+            lon,
+            label: label
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .unwrap_or_else(|| format!("{lat:.5}, {lon:.5}")),
+        };
+        self.state.lock().pin = pin.clone();
+        let _ = std::fs::write(&self.pin_path, serde_json::to_string(&pin)?);
+
+        self.send_telemetry(lat, lon, 0.0, 0.0, Some(5.0), "two_wheeler").await?;
+        if !sync_osm {
+            return Ok(None);
+        }
+        let sync = self.osm.sync_live_osm_around_point(lat, lon).await;
+        self.apply_sync(&sync);
+        Ok(Some(sync))
+    }
+
+    async fn snapshot(&self) -> Value {
+        self.call_tool("snapshot", json!({}), None)
+            .await
+            .get("result")
+            .cloned()
+            .unwrap_or_else(|| json!({}))
+    }
+}
+
+impl ToolExecutor for Workbench {
+    fn call_tool<'a>(
+        &'a self,
+        tool: &'a str,
+        args: Value,
+        ctx: Option<&'a Value>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move { Workbench::call_tool(self, tool, args, ctx).await })
+    }
+}
+
+// ----- HTTP layer ---------------------------------------------------------------------------
+
+type Wb = State<Arc<Workbench>>;
+
+fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "ok": false, "error": msg.into() }))).into_response()
+}
+
+async fn api_state(State(wb): Wb) -> Response {
+    let review_ctx = json!({ "authorization": "review" });
+    let ((snapshot, mem), watch) = tokio::join!(
+        async {
+            tokio::join!(
+                wb.snapshot(),
+                wb.call_tool("memory", json!({ "op": "list" }), Some(&review_ctx))
+            )
+        },
+        wb.call_tool("watch", json!({ "op": "list" }), None)
+    );
+    let arr = |v: &Value, ptr: &str| v.pointer(ptr).cloned().filter(Value::is_array).unwrap_or_else(|| json!([]));
+    let g = wb.state.lock();
+    let bind_port = wb
+        .engine
+        .config()
+        .server
+        .bind_addr
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(0);
+    Json(json!({
+        "ok": true,
+        "runtime": {
+            "locationSock": "in-process://location.sock (agent_link)",
+            "agentSock": "in-process://agent.sock",
+            "boardSock": "in-process://board.sock",
+            "httpPort": bind_port,
+            "agentOfferReceived": g.agent_offer_received,
+            "geminiConfigured": wb.agent.configured(),
+        },
+        "agentCard": g.agent_card,
+        "snapshot": snapshot,
+        "boardState": g.board_state,
+        "interactions": g.interactions,
+        "activeRoute": g.active_route,
+        "memory": arr(&mem, "/result/entries"),
+        "geofences": arr(&mem, "/result/geofences"),
+        "watches": arr(&watch, "/result/watches"),
+        "currentPin": g.pin,
+        "mapPois": g.map_pois,
+        "mapBuildings": g.map_buildings,
+        "mapDownload": g.map_download,
+        "lastOsmNote": g.last_osm_note,
+        "simulatedRain": false,
+        "wireLog": g.wire_log.iter().take(40).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+async fn api_chat(State(wb): Wb, Json(body): Json<Value>) -> Response {
+    let message = body.get("message").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    if message.is_empty() {
+        return fail(StatusCode::BAD_REQUEST, "Message is required.");
+    }
+    let ctx = body.get("context").filter(|c| c.is_object());
+    let model = body.get("model").and_then(Value::as_str);
+    let pin = wb.pin();
+    let mut snapshot = wb.snapshot().await;
+    if let Some(download) = wb.active_download() {
+        snapshot["map_download"] = download;
+    }
+    match wb
+        .agent
+        .run_turn(message, wb.as_ref(), (pin.lat, pin.lon, pin.label), &snapshot, ctx, model)
+        .await
+    {
+        Ok(turn) => {
+            let mut v = serde_json::to_value(&turn).unwrap_or_else(|_| json!({}));
+            v["ok"] = json!(true);
+            Json(v).into_response()
+        }
+        Err(err) => fail(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+async fn api_drop_pin(State(wb): Wb, Json(body): Json<Value>) -> Response {
+    let lat = body.get("lat").and_then(Value::as_f64);
+    let lon = body.get("lon").and_then(Value::as_f64);
+    let (Some(lat), Some(lon)) = (lat, lon) else {
+        return fail(StatusCode::BAD_REQUEST, "Valid latitude (-90..90) and longitude (-180..180) are required.");
+    };
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return fail(StatusCode::BAD_REQUEST, "Valid latitude (-90..90) and longitude (-180..180) are required.");
+    }
+    let label = body.get("label").and_then(Value::as_str).map(ToString::to_string);
+    let sync_osm = body.get("syncOsm").and_then(Value::as_bool) != Some(false);
+    match wb.drop_pin(lat, lon, label, sync_osm).await {
+        Ok(sync) => {
+            let snapshot = wb.snapshot().await;
+            Json(json!({ "ok": true, "currentPin": wb.pin(), "sync": sync, "snapshot": snapshot })).into_response()
+        }
+        Err(err) => fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn api_telemetry(State(wb): Wb, Json(body): Json<Value>) -> Response {
+    let f = |k: &str, d: f64| body.get(k).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(d);
+    let (Some(lat), Some(lon)) = (
+        body.get("lat").and_then(Value::as_f64).filter(|v| v.is_finite()),
+        body.get("lon").and_then(Value::as_f64).filter(|v| v.is_finite()),
+    ) else {
+        return fail(StatusCode::BAD_REQUEST, "Valid lat/lon required for telemetry.");
+    };
+    let vehicle = body.get("vehicle_hint").and_then(Value::as_str).unwrap_or("two_wheeler");
+    match wb.send_telemetry(lat, lon, f("speed_mps", 0.0), f("heading_deg", 0.0), None, vehicle).await {
+        Ok(ingest) => {
+            // Give the radar actor a brief tick to evaluate turns/corridors/board updates.
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let snapshot = wb.snapshot().await;
+            let g = wb.state.lock();
+            Json(json!({
+                "ok": true,
+                "ingest": ingest,
+                "snapshot": snapshot,
+                "interactions": g.interactions,
+                "boardState": g.board_state,
+            }))
+            .into_response()
+        }
+        Err(err) => fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn api_tool(State(wb): Wb, Json(body): Json<Value>) -> Response {
+    let tool = body.get("tool").and_then(Value::as_str).unwrap_or("");
+    if !["execute", "memory", "watch", "snapshot", "resolve_alert"].contains(&tool) {
+        return fail(StatusCode::BAD_REQUEST, "Invalid tool name.");
+    }
+    let args = body.get("args").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
+    let ctx = body.get("context").filter(|c| c.is_object());
+    Json(wb.call_tool(tool, args, ctx).await).into_response()
+}
+
+async fn api_resolve_alert(State(wb): Wb, Path(alert_id): Path<String>, Json(body): Json<Value>) -> Response {
+    let outcome = body.get("outcome").and_then(Value::as_str).unwrap_or("");
+    if !["approved", "rejected", "ignored", "expired"].contains(&outcome) {
+        return fail(StatusCode::BAD_REQUEST, "Invalid outcome.");
+    }
+    let mut args = Map::new();
+    args.insert("alert_id".into(), json!(alert_id));
+    args.insert("outcome".into(), json!(outcome));
+    if let Some(t) = body.get("user_text").and_then(Value::as_str) {
+        args.insert("user_text".into(), json!(t));
+    }
+    Json(wb.call_tool("resolve_alert", Value::Object(args), None).await).into_response()
+}
+
+async fn api_reset(State(wb): Wb) -> Response {
+    wb.agent.reset().await;
+    {
+        let mut g = wb.state.lock();
+        g.active_route = None;
+        g.interactions.clear();
+        g.wire_log.clear();
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+/// `/api/*` routes plus the static frontend (SPA fallback to `index.html`).
+pub fn build_workbench_router(wb: Arc<Workbench>) -> Router {
+    let static_dir = wb.cfg.static_dir.trim().to_string();
+    let guard = Arc::new(auth::ApiGuard {
+        token: wb.engine.config().server.bearer_token.clone(),
+        chat: auth::RateLimiter::new(wb.cfg.chat_rate_per_min),
+    });
+    let mut router = Router::new()
+        .route("/api/state", get(api_state))
+        .route("/api/chat", post(api_chat))
+        .route("/api/location/drop-pin", post(api_drop_pin))
+        .route("/api/telemetry", post(api_telemetry))
+        .route("/api/tool", post(api_tool))
+        .route("/api/alerts/{alert_id}/resolve", post(api_resolve_alert))
+        .route("/api/reset", post(api_reset))
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(1024 * 1024))
+        // `route_layer` guards the API routes only; the static frontend stays public.
+        .route_layer(axum::middleware::from_fn_with_state(guard, auth::require_token))
+        .with_state(wb);
+
+    if !static_dir.is_empty() {
+        let index = std::path::Path::new(&static_dir).join("index.html");
+        if index.exists() {
+            router = router.fallback_service(ServeDir::new(&static_dir).fallback(ServeFile::new(index)));
+        } else {
+            warn!(dir = %static_dir, "workbench static_dir has no index.html; serving API only");
+        }
+    }
+    router
+}

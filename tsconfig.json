@@ -13,5 +13,5 @@
     "isolatedModules": true,
     "types": ["node"]
   },
-  "include": ["server.ts", "server/**/*.ts", "ui/**/*.ts", "ui/**/*.tsx"]
+  "include": ["ui/**/*.ts", "ui/**/*.tsx"]
 }

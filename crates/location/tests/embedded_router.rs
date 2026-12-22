@@ -45,7 +45,7 @@ fn make_road(
         centroid_lon: mid.1,
         length_m: 1000.0,
         polyline6: encode_polyline6(pts).unwrap(),
-        h3_res9_mid: lat_lon_to_h3_i64(mid.0, mid.1),
+        h3_res9_mid: lat_lon_to_h3_i64(mid.0, mid.1).unwrap().0,
     }
 }
 

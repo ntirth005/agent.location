@@ -100,7 +100,11 @@ impl MemoryStore {
                     }
                 }
 
-                if cmd.op == MemoryOp::AddAvoidRule && h3_res9.is_none() && cmd.polygon.is_none() {
+                if cmd.op == MemoryOp::AddAvoidRule
+                    && h3_res9.is_none()
+                    && cmd.polygon.is_none()
+                    && inferred_rule_type != "avoid_road"
+                {
                     return Err(EngineError::BadArgs(
                         "add_avoid_rule requires either (lat, lon) or polygon".to_string(),
                     ));
@@ -379,7 +383,7 @@ impl MemoryStore {
                     "SELECT id, target_label, osm_id, rule_type, lat, lon, h3_res9, polygon_json,
                             tags_json, valid_hours, weight_delta, note, updated_at
                      FROM private_overlay
-                     WHERE rule_type IN ('avoid_point', 'avoid_polygon', 'rough_surface')",
+                     WHERE rule_type IN ('avoid_point', 'avoid_polygon', 'rough_surface', 'avoid_road')",
                 )?;
                 let rows = stmt.query_map([], map_overlay_row)?;
                 let mut out = Vec::new();
@@ -532,13 +536,13 @@ impl MemoryStore {
         let now = Utc::now().timestamp();
         match cmd.op {
             WatchOp::Set => {
+                // Callers need not invent an id; the generated one is returned for later removal.
                 let watch_id = cmd
                     .watch_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| EngineError::BadArgs("watch_id is required".to_string()))?
-                    .to_string();
+                    .map_or_else(|| format!("watch_{}", uuid::Uuid::new_v4().simple()), ToString::to_string);
                 let owner_module = cmd
                     .owner_module
                     .unwrap_or_else(|| "standalone".to_string());

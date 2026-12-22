@@ -10,10 +10,31 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --bin locationd
 
-# Run the 2D workbench (Express + Vite on port 3000)
+# Run the backend (serves /api/*; reads GEMINI_API_KEY from .env)
+cargo run --bin locationd
+
+# Frontend dev server on port 5173, proxying /api to locationd
 npm install
 npm run dev
 ```
+
+## Docker
+
+```bash
+# Local: keeps the OSM extract in MAP_DIR and downloads it only once
+MAP_DIR=/path/to/maps scripts/docker-build.sh
+docker run --rm -p 8765:8765 -e PORT=8765 --env-file .env locationd
+```
+
+On Render, deploy the `Dockerfile` as is: the build downloads the extract (Jharkhand by default,
+override with the `OSM_PBF_URL` build arg) and bakes roads and places into the image.
+Set `LOCATION_BEARER_TOKEN` (`openssl rand -hex 32`): the server will not start on a public
+interface without it, and the web page asks for it once.
+
+Asking the agent to explore another city ("explore Manhattan") moves the pin there and downloads
+about 16 km square of roads from the public Overpass servers in the background. That takes
+minutes, some squares can fail (ask again to fetch them), and on a temporary disk it repeats
+after a restart.
 
 ---
 

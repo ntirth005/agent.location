@@ -7,3 +7,9 @@
 *.db
 *.db-wal
 *.db-shm
+.env
+node_modules
+dist
+
+# machine-local
+.cargo/

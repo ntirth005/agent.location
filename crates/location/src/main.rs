@@ -1,17 +1,39 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use location::{
     AgentLinkServer, AppConfig, CompositeSink, EventBufferSink, LocationEngine, MemoryStore,
     SaiyEventSink, build_router, resolve_runtime_dir,
+    workbench::{Workbench, build_workbench_router},
 };
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+/// Loads `KEY=VALUE` lines from a local `.env` (development convenience); never overrides
+/// variables that are already set, so real deployment environments always win.
+fn load_dotenv() {
+    let Ok(raw) = std::fs::read_to_string(".env") else { return };
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            if !k.is_empty() && std::env::var_os(k).is_none() {
+                // SAFETY: runs single-threaded at process start, before the runtime is created.
+                unsafe { std::env::set_var(k, v) };
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    load_dotenv();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -37,10 +59,17 @@ fn main() -> Result<()> {
     }
 
     let cfg = AppConfig::load(config_path.as_deref())?;
+    require_real_token(&cfg)?;
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(cfg.runtime.worker_threads.max(1))
         .enable_all()
         .build()?;
+
+    // First boot of a container: start from the road/POI database baked into the image.
+    if let Ok(seed) = std::env::var("LOCATION_SEED_DB") {
+        seed_database(Path::new(&seed), Path::new(&cfg.runtime.db_path))?;
+    }
 
     rt.block_on(async move {
         let store = MemoryStore::open(&cfg.runtime.db_path)?;
@@ -87,11 +116,13 @@ fn main() -> Result<()> {
             Some(cfg.events.webhook_url.clone())
         };
 
-        let sink = Arc::new(CompositeSink::with_saiy(
-            Arc::clone(&buffer),
-            webhook_url,
-            saiy_sink.clone(),
-        ));
+        let workbench_cfg = cfg.workbench.clone();
+        let wb_state = Workbench::state_handle(&workbench_cfg);
+        let mut composite = CompositeSink::with_saiy(Arc::clone(&buffer), webhook_url, saiy_sink.clone());
+        if workbench_cfg.enabled {
+            composite = composite.with_observer(wb_state.clone());
+        }
+        let sink = Arc::new(composite);
         let bind_addr = cfg.server.bind_addr.clone();
         let worker_threads = cfg.runtime.worker_threads;
         let engine = Arc::new(LocationEngine::new(cfg, store, sink));
@@ -129,7 +160,12 @@ fn main() -> Result<()> {
             None
         };
 
-        let router = build_router(engine, buffer);
+        let mut router = build_router(Arc::clone(&engine), buffer);
+        if workbench_cfg.enabled {
+            let wb = Workbench::new(Arc::clone(&engine), wb_state, workbench_cfg);
+            wb.start().await.context("workbench startup failed")?;
+            router = router.merge(build_workbench_router(wb));
+        }
         let listener = TcpListener::bind(&bind_addr)
             .await
             .with_context(|| format!("failed to bind locationd on {bind_addr}"))?;
@@ -187,4 +223,38 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     info!("locationd received shutdown signal");
+}
+
+/// Copies `seed` to `db` when `db` does not exist yet; an existing database is never touched.
+fn seed_database(seed: &Path, db: &Path) -> Result<()> {
+    if db.exists() || !seed.is_file() {
+        return Ok(());
+    }
+    if let Some(dir) = db.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Copy then rename, so an interrupted boot cannot leave a truncated database behind.
+    let tmp = db.with_extension("seeding");
+    std::fs::copy(seed, &tmp)?;
+    std::fs::rename(&tmp, db)?;
+    info!(seed = %seed.display(), db = %db.display(), "seeded database");
+    Ok(())
+}
+
+/// Refuses to expose the API on a network interface without a real secret: an empty token or the
+/// placeholder shipped in this repository would let anyone in.
+fn require_real_token(cfg: &AppConfig) -> Result<()> {
+    let token = cfg.server.bearer_token.trim();
+    let loopback = cfg
+        .server
+        .bind_addr
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|a| a.ip().is_loopback());
+    if !loopback && (token.is_empty() || token.starts_with("CHANGE_ME")) {
+        anyhow::bail!(
+            "set LOCATION_BEARER_TOKEN to a secret (e.g. `openssl rand -hex 32`) before binding {}",
+            cfg.server.bind_addr
+        );
+    }
+    Ok(())
 }

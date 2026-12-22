@@ -395,3 +395,104 @@ fn map_poi_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OsmPoi> {
         h3_res10: r.get(7)?,
     })
 }
+
+/// Lightweight lookups used by the workbench OSM hydration layer (replaces the former
+/// TypeScript sidecar that opened `location.db` directly).
+impl MemoryStore {
+    /// Lists up to `limit` POIs, nearest-first (squared-degree distance) when `near` is given.
+    pub async fn list_pois_near(
+        &self,
+        limit: usize,
+        near: Option<(f64, f64)>,
+    ) -> Result<Vec<OsmPoi>, EngineError> {
+        let lim = limit.clamp(1, 2000) as i64;
+        self.read_async(move |conn| {
+            let mut out = Vec::new();
+            if let Some((lat, lon)) = near {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT osm_id, name, category, raw_tags_json, lat, lon, h3_res9, h3_res10
+                     FROM osm_pois
+                     ORDER BY ((lat - ?1) * (lat - ?1) + (lon - ?2) * (lon - ?2)) ASC
+                     LIMIT ?3",
+                )?;
+                for row in stmt.query_map(params![lat, lon, lim], map_poi_row)? {
+                    out.push(row?);
+                }
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT osm_id, name, category, raw_tags_json, lat, lon, h3_res9, h3_res10
+                     FROM osm_pois LIMIT ?1",
+                )?;
+                for row in stmt.query_map(params![lim], map_poi_row)? {
+                    out.push(row?);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// True when a POI whose name contains `name` (case-insensitive) exists, optionally only
+    /// within `±box_deg` of `near`.
+    pub async fn poi_name_exists(
+        &self,
+        name: &str,
+        near: Option<(f64, f64, f64)>,
+    ) -> Result<bool, EngineError> {
+        let pattern = format!("%{}%", name.trim().to_lowercase());
+        self.read_async(move |conn| {
+            let found: Option<i64> = if let Some((lat, lon, deg)) = near {
+                conn.query_row(
+                    "SELECT 1 FROM osm_pois
+                     WHERE lower(name) LIKE ?1
+                       AND abs(lat - ?2) < ?4 AND abs(lon - ?3) < ?4
+                     LIMIT 1",
+                    params![pattern, lat, lon, deg],
+                    |r| r.get(0),
+                )
+                .optional()?
+            } else {
+                conn.query_row(
+                    "SELECT 1 FROM osm_pois WHERE lower(name) LIKE ?1 LIMIT 1",
+                    params![pattern],
+                    |r| r.get(0),
+                )
+                .optional()?
+            };
+            Ok(found.is_some())
+        })
+        .await
+    }
+
+    /// True when a personal-overlay entry has exactly this label (case-insensitive).
+    pub async fn overlay_label_exists(&self, label: &str) -> Result<bool, EngineError> {
+        let label = label.trim().to_lowercase();
+        self.read_async(move |conn| {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM private_overlay WHERE lower(target_label) = ?1 LIMIT 1",
+                    params![label],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        })
+        .await
+    }
+
+    /// Coordinates of the shortest-named POI whose name contains `query`.
+    pub async fn lookup_poi_coords(&self, query: &str) -> Result<Option<(f64, f64)>, EngineError> {
+        let pattern = format!("%{}%", query.trim().to_lowercase());
+        self.read_async(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT lat, lon FROM osm_pois WHERE lower(name) LIKE ?1
+                     ORDER BY length(name) ASC LIMIT 1",
+                    params![pattern],
+                    |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)),
+                )
+                .optional()?)
+        })
+        .await
+    }
+}

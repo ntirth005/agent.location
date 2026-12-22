@@ -99,7 +99,7 @@ impl MemoryStore {
         max_lon: f64,
         limit: usize,
     ) -> Result<Vec<OsmRoad>, EngineError> {
-        let lim = limit.clamp(1, 1000) as i64;
+        let lim = limit.clamp(1, 20_000) as i64;
         self.read_async(move |conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT r.way_id, r.name, r.name_norm, r.ref_code, r.highway_class, r.locality,

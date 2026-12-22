@@ -5,6 +5,7 @@ use crate::types::{
 use crate::valhalla::{ValhallaRouteOption, decode_polyline6};
 
 use super::LocationEngine;
+use super::road_match::{expand_local_alias, names_road, plausibly_named, segment_key, way_exclusion};
 use super::normalize::{
     distinctive_road_tokens, extract_highway_ref, extract_road_number, fuzzy_token_matches,
     normalize_road_name, split_via_chain,
@@ -21,6 +22,8 @@ pub struct AvoidTarget {
     pub norm_tokens: Vec<String>,
     pub road_number: Option<String>,
     pub sampled_points: Vec<(f64, f64)>,
+    /// Every segment of the avoided road (embedded router only).
+    pub segments: std::collections::HashSet<[(i64, i64); 2]>,
 }
 
 #[derive(Debug, Default)]
@@ -52,7 +55,8 @@ impl<S: EventSink> LocationEngine<S> {
         let mut want_bridges = route_prefs.contains(&RoutePreference::NoFlyovers);
 
         for raw in avoid_places {
-            for item in split_via_chain(raw) {
+            for item in split_via_chain(&raw.replace(" or ", " and ")) {
+                let item = expand_local_alias(&item, mid);
                 let norm = normalize_road_name(&item);
                 if norm.is_empty() {
                     continue;
@@ -69,7 +73,7 @@ impl<S: EventSink> LocationEngine<S> {
 
                 let mut road_cands = self
                     .memory
-                    .search_roads_fts(&norm, Some(bbox), 80)
+                    .search_roads_fts(&norm, Some(bbox), 200)
                     .await?;
                 if road_cands.is_empty() {
                     road_cands = self
@@ -86,6 +90,7 @@ impl<S: EventSink> LocationEngine<S> {
 
                 let mut matched_roads: Vec<(i64, OsmRoad)> = road_cands
                     .into_iter()
+                    .filter(|r| names_road(r, &item))
                     .filter_map(|r| {
                         score_osm_road_match(&r, &norm, &q_tokens, &req_num, &req_ref)
                             .map(|sc| (sc, r))
@@ -100,12 +105,24 @@ impl<S: EventSink> LocationEngine<S> {
                         let db = haversine_m(mid.0, mid.1, b.1.centroid_lat, b.1.centroid_lon);
                         da.total_cmp(&db)
                     });
-                    // Cap to 6 closest segments per avoided road so we stay compact for Valhalla.
-                    matched_roads.truncate(6);
+                    // The embedded router excludes the whole road by way id, which still lets
+                    // routes cross it. Valhalla only takes geometry, capped to stay compact.
+                    let embedded = self.valhalla.is_embedded();
+                    let mut segments = std::collections::HashSet::new();
+                    if embedded {
+                        for (_, road) in &matched_roads {
+                            plan.exclude_polygons.extend(way_exclusion(&road.way_id));
+                            if let Ok(pts) = decode_polyline6(&road.polyline6) {
+                                segments.extend(pts.windows(2).map(|w| segment_key(w[0], w[1])));
+                            }
+                        }
+                    } else {
+                        matched_roads.truncate(6);
+                    }
 
                     let display_label = matched_roads[0].1.name.clone();
                     let mut all_samples: Vec<(f64, f64)> = Vec::new();
-                    for (_, road) in &matched_roads {
+                    for (_, road) in matched_roads.iter().filter(|_| !embedded) {
                         let pts = decode_polyline6(&road.polyline6)
                             .ok()
                             .filter(|p| !p.is_empty())
@@ -132,6 +149,7 @@ impl<S: EventSink> LocationEngine<S> {
                         norm_tokens: distinctive_road_tokens(&display_label),
                         road_number: extract_road_number(&display_label),
                         sampled_points: all_samples,
+                        segments,
                     });
                     plan.avoided_labels.push(format!("{display_label} (one-trip avoid)"));
                     continue;
@@ -141,6 +159,7 @@ impl<S: EventSink> LocationEngine<S> {
                 if let Ok(place) = self
                     .resolve_place_text(&norm, Some(mid), allow_web_lookup)
                     .await
+                    && plausibly_named(&place.label, &item)
                 {
                     if haversine_m(place.lat, place.lon, origin.0, origin.1) > 80.0
                         && haversine_m(place.lat, place.lon, dest.0, dest.1) > 80.0
@@ -154,6 +173,7 @@ impl<S: EventSink> LocationEngine<S> {
                             norm_tokens: distinctive_road_tokens(&place.label),
                             road_number: extract_road_number(&place.label),
                             sampled_points: vec![(place.lat, place.lon)],
+                            segments: Default::default(),
                         });
                         plan.avoided_labels
                             .push(format!("{} (one-trip avoid)", place.label));
@@ -209,6 +229,21 @@ pub fn find_avoid_violations(
     for target in targets {
         // Check 1: Maneuver street names
         let mut hit_coord: Option<(f64, f64)> = None;
+        if !target.segments.is_empty() {
+            let on_road: Vec<&[(f64, f64)]> = route
+                .points
+                .windows(2)
+                .filter(|w| target.segments.contains(&segment_key(w[0], w[1])))
+                .collect();
+            let metres: f64 = on_road
+                .iter()
+                .map(|w| haversine_m(w[0].0, w[0].1, w[1].0, w[1].1))
+                .sum();
+            if metres > 30.0 {
+                violations.push((target.label.clone(), on_road[0][0]));
+            }
+            continue;
+        }
         for m in &route.rich_maneuvers {
             let Some(ref street) = m.street_name else {
                 continue;
