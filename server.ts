@@ -4,7 +4,7 @@ import { createServer as createViteServer } from 'vite';
 import { GeminiConversationAgent } from './server/gemini_agent';
 import { SaiyUdsHost, type CallContextWire } from './server/uds_host';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 async function main() {
   const app = express();

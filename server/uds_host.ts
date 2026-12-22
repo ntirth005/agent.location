@@ -209,8 +209,13 @@ queue_capacity = 1000
 
     // 4. Spawn the compiled Rust locationd binary when available; otherwise boot the
     //    embedded TypeScript locationd daemon over the same real Unix domain sockets.
-    const binPath = path.resolve(process.cwd(), 'target/debug/locationd');
-    if (fs.existsSync(binPath)) {
+    const candidateBins = [
+      process.env.LOCATIOND_BIN?.trim(),
+      path.resolve(process.cwd(), 'target/release/locationd'),
+      path.resolve(process.cwd(), 'target/debug/locationd'),
+    ].filter((p): p is string => Boolean(p));
+    const binPath = candidateBins.find((p) => fs.existsSync(p));
+    if (binPath) {
       this.locationdProc = spawn(binPath, ['--config', configPath], {
         env: { ...process.env, RUST_LOG: 'info' },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -229,7 +234,7 @@ queue_capacity = 1000
       await this.waitForSocket(this.locationSockPath, 10_000);
     } else {
       console.log(
-        `[SaiyUdsHost] Rust binary not found at ${binPath}; starting embedded TypeScript locationd over UDS`,
+        `[SaiyUdsHost] Rust binary not found (checked: ${candidateBins.join(', ')}); starting embedded TypeScript locationd over UDS`,
       );
       this.embeddedDaemon = new EmbeddedLocationDaemon({
         dbPath: this.dbPath,

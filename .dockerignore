@@ -1,0 +1,9 @@
+.git
+node_modules
+target
+dist
+*.db
+*.db-wal
+*.db-shm
+valhalla_data
+.env
