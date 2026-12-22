@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { Shield, Trash2 } from 'lucide-react';
+import { Bell, Eye, MapPinOff, Shield, Trash2 } from 'lucide-react';
 import type { ActiveWatch, AuthPreset, GeofenceRule, OverlayEntry } from '../types';
+import { CARD, INPUT, PageHeader, PRIMARY_BUTTON, Segmented } from './page';
 
 type ActionTab = 'memory' | 'watch' | 'route';
 
@@ -27,7 +28,7 @@ export function MemoryWatchesPanel({
   onCallTool,
 }: MemoryWatchesPanelProps) {
   const [actionTab, setActionTab] = useState<ActionTab>('memory');
-  const [targetLabel, setTargetLabel] = useState('Andheri Subway');
+  const [targetLabel, setTargetLabel] = useState('Harmu Road');
   const [ruleType, setRuleType] = useState<'add_avoid_rule' | 'upsert_note'>('add_avoid_rule');
   const [tagsInput, setTagsInput] = useState('waterlogged_rain');
   const [noteInput, setNoteInput] = useState(
@@ -35,7 +36,7 @@ export function MemoryWatchesPanel({
   );
   const [watchCategories, setWatchCategories] = useState('supermarket, pharmacy');
   const [watchDetourM, setWatchDetourM] = useState(350);
-  const [routeDest, setRouteDest] = useState('Bandra West');
+  const [routeDest, setRouteDest] = useState('Ranchi Railway Station');
   const [routeVehicle, setRouteVehicle] = useState<'two_wheeler' | 'car' | 'walk'>('two_wheeler');
   const [statusMessage, setStatusMessage] = useState<{
     ok: boolean;
@@ -83,7 +84,7 @@ export function MemoryWatchesPanel({
         note: noteInput.trim(),
         weight_delta: ruleType === 'add_avoid_rule' ? -10 : 3,
       },
-      `Saved ${ruleType} for "${targetLabel.trim()}"`,
+      `Saved "${targetLabel.trim()}"`,
     );
   };
 
@@ -121,38 +122,89 @@ export function MemoryWatchesPanel({
     );
   };
 
-  return (
-    <div className="space-y-8">
-      {/* Editorial Header Row */}
-      <div className="flex flex-wrap items-end justify-between gap-4 pb-6 border-b border-[var(--border-hairline)]">
-        <div className="space-y-1.5">
-          <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
-            Spatial memory &amp; watches
-          </h1>
-          <p className="text-sm text-[var(--text-muted)] max-w-[60ch]">
-            Manage private SQLite overlay rules, passive corridor watches, and direct tool calls.
-            Writes require <span className="font-mono text-[var(--text-primary)]">owner_typed + preapproved</span>.
-          </p>
-        </div>
+  const remove = (
+    args: Record<string, unknown>,
+    tool: 'memory' | 'watch',
+    label: string,
+    done: string,
+  ) => (
+    <button
+      type="button"
+      disabled={busy}
+      onClick={() => void runTool(tool, args, done)}
+      aria-label={label}
+      className="text-[var(--text-muted)] hover:text-red-700 dark:hover:text-red-400 p-1 shrink-0 disabled:opacity-40"
+    >
+      <Trash2 className="w-4 h-4" />
+    </button>
+  );
 
-        <label className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
-          <Shield className="w-3.5 h-3.5 shrink-0" />
-          <select
-            aria-label="Caller Policy"
-            value={authPreset}
-            onChange={(e) => onAuthPresetChange(e.target.value as AuthPreset)}
-            className="px-3 py-2 text-xs font-medium bg-[var(--surface)] border border-[var(--border-hairline)] rounded-lg text-[var(--text-primary)]"
-          >
-            <option value="owner_preapproved">Owner · Preapproved</option>
-            <option value="owner_review">Owner · Review (blocks writes)</option>
-            <option value="guest_untrusted">Guest · Read Only</option>
-          </select>
-        </label>
-      </div>
+  const lists = [
+    {
+      icon: MapPinOff,
+      title: 'Places and roads to avoid',
+      empty: 'Nothing saved yet. Try "always avoid Harmu Road" in the chat, or use the form.',
+      rows: memory.map((entry) => ({
+        key: entry.id,
+        name: entry.target_label,
+        detail: [entry.rule_type === 'upsert_note' ? 'Saved place' : 'Avoid', entry.note]
+          .filter(Boolean)
+          .join(' · '),
+        action: remove({ op: 'delete', target: entry.target_label }, 'memory', `Delete ${entry.target_label}`, `Deleted ${entry.target_label}`),
+      })),
+    },
+    {
+      icon: Eye,
+      title: 'Shops to watch for',
+      empty: 'No watches yet. A watch tells you when a matching shop is coming up on your way.',
+      rows: watches.map((w) => ({
+        key: w.watch_id,
+        name: w.categories.join(', '),
+        detail: `Within a ${w.max_detour_m} m detour`,
+        action: remove({ op: 'remove', watch_id: w.watch_id }, 'watch', `Remove watch for ${w.categories.join(', ')}`, `Stopped watching for ${w.categories.join(', ')}`),
+      })),
+    },
+    {
+      icon: Bell,
+      title: 'Arrival reminders',
+      empty: 'No reminders yet. One fires when you are a set number of minutes from a place.',
+      rows: geofences.map((g) => ({
+        key: g.rule_id,
+        name: g.target_label,
+        detail: `${g.eta_threshold_min} min before arrival · ${g.webhook_action}`,
+        action: null,
+      })),
+    },
+  ];
+
+  return (
+    <div className="space-y-10 pb-12">
+      <PageHeader
+        title="What the map remembers for you."
+        aside={
+          <label className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+            <Shield className="w-4 h-4 shrink-0" />
+            <span>Acting as</span>
+            <select
+              value={authPreset}
+              onChange={(e) => onAuthPresetChange(e.target.value as AuthPreset)}
+              className={INPUT}
+            >
+              <option value="owner_preapproved">Owner (can save)</option>
+              <option value="owner_review">Owner, review (saving blocked)</option>
+              <option value="guest_untrusted">Guest (read only)</option>
+            </select>
+          </label>
+        }
+      >
+        Save a road to avoid or a shop to watch for, and every future route takes it into account.
+        This list is shared by everyone who uses this server.
+      </PageHeader>
 
       {statusMessage && (
         <div
-          className={`px-4 py-3 rounded-lg border text-xs font-medium ${
+          role="status"
+          className={`px-4 py-3 rounded-lg border text-sm ${
             statusMessage.ok
               ? 'bg-teal-50 border-teal-200 text-teal-950 dark:bg-teal-950/50 dark:border-teal-800 dark:text-teal-100'
               : 'bg-red-50 border-red-200 text-red-950 dark:bg-red-950/50 dark:border-red-900 dark:text-red-200'
@@ -162,112 +214,57 @@ export function MemoryWatchesPanel({
         </div>
       )}
 
-      {/* Clean Asymmetric 2-Column Workspace: Left Form Rail + Right Ledger */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
-        {/* Left: Single Focused Segmented Composer */}
-        <div className="lg:col-span-4 space-y-5 lg:sticky lg:top-20">
-          <div className="flex items-center gap-1 p-1 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-hairline)]">
-            {(
-              [
-                { id: 'memory', label: 'Rule' },
-                { id: 'watch', label: 'Watch' },
-                { id: 'route', label: 'Route' },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActionTab(tab.id)}
-                className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                  actionTab === tab.id
-                    ? 'bg-[var(--surface)] text-[var(--text-primary)] shadow-sm'
-                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+        <div className={`lg:col-span-5 p-6 space-y-5 ${CARD}`}>
+          <Segmented
+            value={actionTab}
+            onChange={setActionTab}
+            options={[
+              { id: 'memory', label: 'Avoid or save' },
+              { id: 'watch', label: 'Watch' },
+              { id: 'route', label: 'Test a route' },
+            ]}
+          />
 
           {actionTab === 'memory' && (
             <form onSubmit={handleSaveMemory} className="space-y-4">
-              <div className="space-y-1">
-                <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                  Add private overlay rule
-                </h2>
-                <p className="text-xs text-[var(--text-muted)] tabular-nums">
-                  Anchored at {currentPin.lat.toFixed(4)}, {currentPin.lon.toFixed(4)}
-                </p>
-              </div>
-              <label className="block space-y-1.5 text-xs text-[var(--text-muted)]">
-                <span>Target label</span>
-                <input
-                  type="text"
-                  value={targetLabel}
-                  onChange={(e) => setTargetLabel(e.target.value)}
-                  className="w-full px-3 py-2 text-sm bg-[var(--surface)] border border-[var(--border-hairline)] rounded-lg text-[var(--text-primary)]"
-                />
+              <label className="block space-y-1.5 text-xs font-medium text-[var(--text-muted)]">
+                <span>Road or place name</span>
+                <input type="text" value={targetLabel} onChange={(e) => setTargetLabel(e.target.value)} className={INPUT} />
               </label>
-              <label className="block space-y-1.5 text-xs text-[var(--text-muted)]">
-                <span>Action</span>
+              <label className="block space-y-1.5 text-xs font-medium text-[var(--text-muted)]">
+                <span>What to do</span>
                 <select
                   value={ruleType}
                   onChange={(e) => setRuleType(e.target.value as 'add_avoid_rule' | 'upsert_note')}
-                  className="w-full px-3 py-2 text-sm bg-[var(--surface)] border border-[var(--border-hairline)] rounded-lg text-[var(--text-primary)]"
+                  className={INPUT}
                 >
-                  <option value="add_avoid_rule">Avoid rule</option>
-                  <option value="upsert_note">Saved place note</option>
+                  <option value="add_avoid_rule">Always avoid it</option>
+                  <option value="upsert_note">Save it as a place (at the current pin)</option>
                 </select>
               </label>
-              <label className="block space-y-1.5 text-xs text-[var(--text-muted)]">
-                <span>Condition tags</span>
-                <input
-                  type="text"
-                  value={tagsInput}
-                  onChange={(e) => setTagsInput(e.target.value)}
-                  className="w-full px-3 py-2 text-xs font-mono bg-[var(--surface)] border border-[var(--border-hairline)] rounded-lg text-[var(--text-primary)]"
-                />
+              <label className="block space-y-1.5 text-xs font-medium text-[var(--text-muted)]">
+                <span>Only when (optional tag)</span>
+                <input type="text" value={tagsInput} onChange={(e) => setTagsInput(e.target.value)} className={INPUT} />
               </label>
-              <label className="block space-y-1.5 text-xs text-[var(--text-muted)]">
+              <label className="block space-y-1.5 text-xs font-medium text-[var(--text-muted)]">
                 <span>Note</span>
-                <input
-                  type="text"
-                  value={noteInput}
-                  onChange={(e) => setNoteInput(e.target.value)}
-                  className="w-full px-3 py-2 text-sm bg-[var(--surface)] border border-[var(--border-hairline)] rounded-lg text-[var(--text-primary)]"
-                />
+                <input type="text" value={noteInput} onChange={(e) => setNoteInput(e.target.value)} className={INPUT} />
               </label>
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full py-2.5 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400 disabled:opacity-50 transition-colors"
-              >
-                Save rule
+              <button type="submit" disabled={busy} className={`w-full ${PRIMARY_BUTTON}`}>
+                Save
               </button>
             </form>
           )}
 
           {actionTab === 'watch' && (
             <form onSubmit={handleAddWatch} className="space-y-4">
-              <div className="space-y-1">
-                <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                  Register corridor watch
-                </h2>
-                <p className="text-xs text-[var(--text-muted)]">
-                  Alerts proactively when open matching POIs lie along your path.
-                </p>
-              </div>
-              <label className="block space-y-1.5 text-xs text-[var(--text-muted)]">
-                <span>OSM categories</span>
-                <input
-                  type="text"
-                  value={watchCategories}
-                  onChange={(e) => setWatchCategories(e.target.value)}
-                  className="w-full px-3 py-2 text-xs font-mono bg-[var(--surface)] border border-[var(--border-hairline)] rounded-lg text-[var(--text-primary)]"
-                />
+              <label className="block space-y-1.5 text-xs font-medium text-[var(--text-muted)]">
+                <span>Kinds of shop, separated by commas</span>
+                <input type="text" value={watchCategories} onChange={(e) => setWatchCategories(e.target.value)} className={INPUT} />
               </label>
-              <label className="block space-y-1.5 text-xs text-[var(--text-muted)]">
-                <span>Max detour (meters)</span>
+              <label className="block space-y-1.5 text-xs font-medium text-[var(--text-muted)]">
+                <span>Longest detour in metres</span>
                 <input
                   type="number"
                   min={50}
@@ -275,194 +272,68 @@ export function MemoryWatchesPanel({
                   step={50}
                   value={watchDetourM}
                   onChange={(e) => setWatchDetourM(Number(e.target.value))}
-                  className="w-full px-3 py-2 text-xs font-mono bg-[var(--surface)] border border-[var(--border-hairline)] rounded-lg text-[var(--text-primary)]"
+                  className={INPUT}
                 />
               </label>
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full py-2.5 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400 disabled:opacity-50 transition-colors"
-              >
-                Activate watch
+              <button type="submit" disabled={busy} className={`w-full ${PRIMARY_BUTTON}`}>
+                Start watching
               </button>
             </form>
           )}
 
           {actionTab === 'route' && (
             <form onSubmit={handleDirectRoute} className="space-y-4">
-              <div className="space-y-1">
-                <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                  Direct route call
-                </h2>
-                <p className="text-xs text-[var(--text-muted)]">
-                  Bypasses the LLM and invokes <span className="font-mono">execute</span> directly.
-                </p>
-              </div>
-              <label className="block space-y-1.5 text-xs text-[var(--text-muted)]">
+              <p className="text-xs text-[var(--text-muted)]">
+                Asks the routing engine directly, without the chat model.
+              </p>
+              <label className="block space-y-1.5 text-xs font-medium text-[var(--text-muted)]">
                 <span>Destination</span>
-                <input
-                  type="text"
-                  value={routeDest}
-                  onChange={(e) => setRouteDest(e.target.value)}
-                  className="w-full px-3 py-2 text-sm bg-[var(--surface)] border border-[var(--border-hairline)] rounded-lg text-[var(--text-primary)]"
-                />
+                <input type="text" value={routeDest} onChange={(e) => setRouteDest(e.target.value)} className={INPUT} />
               </label>
-              <label className="block space-y-1.5 text-xs text-[var(--text-muted)]">
+              <label className="block space-y-1.5 text-xs font-medium text-[var(--text-muted)]">
                 <span>Vehicle</span>
                 <select
                   value={routeVehicle}
-                  onChange={(e) =>
-                    setRouteVehicle(e.target.value as 'two_wheeler' | 'car' | 'walk')
-                  }
-                  className="w-full px-3 py-2 text-sm bg-[var(--surface)] border border-[var(--border-hairline)] rounded-lg text-[var(--text-primary)]"
+                  onChange={(e) => setRouteVehicle(e.target.value as 'two_wheeler' | 'car' | 'walk')}
+                  className={INPUT}
                 >
-                  <option value="two_wheeler">Two-Wheeler</option>
+                  <option value="two_wheeler">Two-wheeler</option>
                   <option value="car">Car</option>
                   <option value="walk">Walk</option>
                 </select>
               </label>
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full py-2.5 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400 disabled:opacity-50 transition-colors"
-              >
-                Compute route
+              <button type="submit" disabled={busy} className={`w-full ${PRIMARY_BUTTON}`}>
+                Plan route
               </button>
             </form>
           )}
         </div>
 
-        {/* Right: Clean Hairline Ledgers (zero card boxing!) */}
-        <div className="lg:col-span-8 space-y-10">
-          <section className="space-y-3">
-            <div className="flex items-baseline justify-between">
-              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                Overlay entries
-              </h2>
-              <span className="text-xs font-mono text-[var(--text-muted)] tabular-nums">
-                {memory.length} stored
-              </span>
-            </div>
-            {memory.length === 0 ? (
-              <p className="py-8 text-xs text-[var(--text-muted)] border-t border-b border-[var(--border-hairline)]">
-                No saved places or avoid rules yet. Use the form on the left to add your first entry.
-              </p>
-            ) : (
-              <div className="border-t border-[var(--border-hairline)] divide-y divide-[var(--border-hairline)]">
-                {memory.map((entry) => (
-                  <div
-                    key={entry.id}
-                    className="py-3.5 flex items-start justify-between gap-4 text-xs"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-baseline gap-2">
-                        <span className="font-semibold text-sm text-[var(--text-primary)]">
-                          {entry.target_label}
-                        </span>
-                        <span className="font-mono text-[11px] text-teal-700 dark:text-teal-400">
-                          {entry.rule_type}
-                        </span>
-                        {entry.tags.length > 0 && (
-                          <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                            {entry.tags.join(' · ')}
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[var(--text-muted)] leading-relaxed">{entry.note}</p>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() =>
-                        void runTool(
-                          'memory',
-                          { op: 'delete', target: entry.target_label },
-                          `Deleted "${entry.target_label}"`,
-                        )
-                      }
-                      aria-label={`Delete ${entry.target_label}`}
-                      className="text-[var(--text-muted)] hover:text-red-700 dark:hover:text-red-400 p-1 shrink-0 disabled:opacity-40"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
+        <div className="lg:col-span-7 space-y-4">
+          {lists.map(({ icon: Icon, title, empty, rows }) => (
+            <section key={title} className={`p-6 ${CARD}`}>
+              <div className="flex items-center gap-3">
+                <Icon className="w-5 h-5 text-teal-700 dark:text-teal-400 shrink-0" />
+                <h2 className="flex-1 text-base font-semibold text-[var(--text-primary)]">{title}</h2>
+                <span className="text-xs text-[var(--text-muted)] tabular-nums">{rows.length}</span>
               </div>
-            )}
-          </section>
-
-          <section className="space-y-3">
-            <div className="flex items-baseline justify-between">
-              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                Corridor watches
-              </h2>
-              <span className="text-xs font-mono text-[var(--text-muted)] tabular-nums">
-                {watches.length} active
-              </span>
-            </div>
-            {watches.length === 0 ? (
-              <p className="py-6 text-xs text-[var(--text-muted)] border-t border-b border-[var(--border-hairline)]">
-                No passive corridor watches registered.
-              </p>
-            ) : (
-              <div className="border-t border-[var(--border-hairline)] divide-y divide-[var(--border-hairline)]">
-                {watches.map((w) => (
-                  <div
-                    key={w.watch_id}
-                    className="py-3 flex items-center justify-between gap-4 text-xs"
-                  >
-                    <div>
-                      <div className="font-mono font-medium text-[var(--text-primary)]">
-                        {w.categories.join(', ')}
+              {rows.length === 0 ? (
+                <p className="mt-3 text-sm text-[var(--text-muted)] leading-relaxed">{empty}</p>
+              ) : (
+                <ul className="mt-3 divide-y divide-[var(--border-hairline)]">
+                  {rows.map((row) => (
+                    <li key={row.key} className="py-3 flex items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-[var(--text-primary)] break-words">{row.name}</div>
+                        <div className="text-xs text-[var(--text-muted)]">{row.detail}</div>
                       </div>
-                      <div className="text-[var(--text-muted)] mt-0.5 tabular-nums">
-                        Max detour {w.max_detour_m} m · owner {w.owner_module}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() =>
-                        void runTool(
-                          'watch',
-                          { op: 'remove', watch_id: w.watch_id },
-                          `Removed watch ${w.watch_id}`,
-                        )
-                      }
-                      className="text-red-700 dark:text-red-400 hover:underline"
-                    >
-                      Remove
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          <section className="space-y-3">
-            <div className="flex items-baseline justify-between">
-              <h2 className="text-sm font-semibold text-[var(--text-primary)]">ETA geofences</h2>
-              <span className="text-xs font-mono text-[var(--text-muted)] tabular-nums">
-                {geofences.length} configured
-              </span>
-            </div>
-            {geofences.length === 0 ? (
-              <p className="py-6 text-xs text-[var(--text-muted)] border-t border-b border-[var(--border-hairline)]">
-                No predictive ETA geofences configured yet.
-              </p>
-            ) : (
-              <div className="border-t border-[var(--border-hairline)] divide-y divide-[var(--border-hairline)]">
-                {geofences.map((g) => (
-                  <div key={g.rule_id} className="py-3 text-xs">
-                    <div className="font-medium text-[var(--text-primary)]">{g.target_label}</div>
-                    <div className="font-mono text-[var(--text-muted)] mt-0.5 tabular-nums">
-                      ETA &le; {g.eta_threshold_min} min · action {g.webhook_action}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
+                      {row.action}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          ))}
         </div>
       </div>
     </div>

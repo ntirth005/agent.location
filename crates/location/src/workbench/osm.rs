@@ -75,6 +75,8 @@ pub struct OsmHydrator {
     osm_api_url: String,
     min_interval: Duration,
     last_call: Mutex<Option<Instant>>,
+    /// Nearby lookups answered recently, so repeat searches skip the throttled public server.
+    recent_queries: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
     enabled: bool,
 }
 
@@ -295,6 +297,9 @@ fn road_query_variants(trimmed: &str, hw_ref: Option<&str>) -> Vec<String> {
     variants
 }
 
+/// How long a nearby lookup is trusted before asking the public server again.
+const QUERY_REUSE: Duration = Duration::from_secs(60 * 60);
+
 impl OsmHydrator {
     pub fn new(
         memory: MemoryStore,
@@ -314,6 +319,7 @@ impl OsmHydrator {
             osm_api_url: osm_api_url.trim_end_matches('/').to_string(),
             min_interval: Duration::from_millis(min_interval_ms),
             last_call: Mutex::new(None),
+            recent_queries: std::sync::Mutex::default(),
             enabled,
         }
     }
@@ -1238,6 +1244,16 @@ impl OsmHydrator {
             .map(|c| c.trim().to_lowercase())
             .filter(|c| !c.is_empty());
 
+        // Results are stored in SQLite, so the same search from about the same spot (~1 km) needs
+        // no new request for a while.
+        let key = format!("{}|{lat:.2}|{lon:.2}", terms.join("|"));
+        let seen = |map: &std::collections::HashMap<String, Instant>| {
+            map.get(&key).is_some_and(|at| at.elapsed() < QUERY_REUSE)
+        };
+        if seen(&self.recent_queries.lock().unwrap_or_else(|e| e.into_inner())) {
+            return 0;
+        }
+
         let mut all: Vec<MapPoi> = Vec::new();
         for (label, deg) in [("60km", 0.55_f64), ("180km", 1.65_f64)] {
             // The wider band only matters when the near band came back (nearly) empty.
@@ -1295,6 +1311,12 @@ impl OsmHydrator {
                     });
                 }
             }
+        }
+        // An empty answer may just be a failed request, so only successful ones are remembered.
+        if !all.is_empty() {
+            let mut recent = self.recent_queries.lock().unwrap_or_else(|e| e.into_inner());
+            recent.retain(|_, at| at.elapsed() < QUERY_REUSE);
+            recent.insert(key, Instant::now());
         }
         self.upsert_pois(&all).await
     }

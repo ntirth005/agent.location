@@ -318,22 +318,22 @@ export function App() {
       className={`${isMapView ? 'h-screen overflow-hidden' : 'min-h-screen'} bg-[var(--canvas)] text-[var(--text-primary)] flex flex-col`}
     >
       {/* Ultra-Clean 3-Zone Top Bar */}
-      <header className="sticky top-0 z-30 h-14 bg-[var(--surface)] border-b border-[var(--border-hairline)] px-4 lg:px-6 shrink-0">
-        <div className="h-full max-w-[1600px] mx-auto flex items-center justify-between gap-8">
+      <header className="sticky top-0 z-30 md:h-14 bg-[var(--surface)] border-b border-[var(--border-hairline)] px-4 lg:px-6 shrink-0">
+        <div className="h-full max-w-[1600px] mx-auto flex flex-wrap md:flex-nowrap items-center justify-between gap-x-8">
           <a
             href="#map"
             onClick={(e) => {
               e.preventDefault();
               handleNavigateTab('map');
             }}
-            className="font-display text-base font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0"
+            className="h-12 md:h-auto inline-flex items-center font-display text-base font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0"
           >
             agent.location
           </a>
 
           <nav
             aria-label="Primary sections"
-            className="flex items-center gap-5 lg:gap-7 h-full overflow-x-auto"
+            className="order-last md:order-none w-full md:w-auto h-10 md:h-full flex items-center justify-between md:justify-start gap-3 md:gap-5 lg:gap-7 overflow-x-auto"
           >
             {NAV_TABS.map((tab) => {
               const active = activeTab === tab.id;
@@ -342,7 +342,7 @@ export function App() {
                   key={tab.id}
                   type="button"
                   onClick={() => handleNavigateTab(tab.id)}
-                  className={`relative h-full inline-flex items-center text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`relative h-full inline-flex items-center text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
                     active
                       ? 'text-[var(--text-primary)]'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'

@@ -1,6 +1,19 @@
-# Saiy Spatial Engine (`locationd`) & 2D Spatial Workbench
+# agent.location
 
-Standalone TypeScript + React 2D spatial workbench wrapping the compiled Rust spatial engine `locationd` (`/crates/location/`) over Saiy's real Unix domain socket protocols (`location.sock`, `agent.sock`, `board.sock`).
+A map assistant you talk to: "take me to the airport, skip Kadru Road, pick up medicines on the
+way". A **Rust** engine (`locationd`) does the routing, search, alerts and memory over
+OpenStreetMap data; a **React/TypeScript** page shows the map and chat; Gemini turns plain
+language into engine calls. It ships as one Docker container.
+
+| Tab | What it shows |
+| --- | --- |
+| Map & Agent | The live map and chat |
+| Architecture | How it works, in pictures |
+| Memory | Saved avoids, shop watches and arrival reminders |
+| Protocols | Live messages between the assistant and the engine |
+| Prompts | Example requests you can run |
+
+Code: the engine is in `crates/location/src/`, the web page in `ui/`.
 
 ## Quick Start
 
@@ -57,7 +70,7 @@ Default evaluation anchor (Ranchi):
 
 ### Copy-Paste Workbench Stress-Test Prompts (Ranchi · `23.3463, 85.2841`)
 
-Drop the pin near **Pundag Road / Argora (`23.3463, 85.2841`)** and paste any of these straight into the workbench (or launch them one-click from the **Beyond Google Maps** tab) to stress-test multiple upgrade layers at once:
+Drop the pin near **Pundag Road / Argora (`23.3463, 85.2841`)** and paste any of these straight into the workbench (or launch them one-click from the **Prompts** tab) to stress-test multiple upgrade layers at once:
 
 1. **Chained Roads + Abbreviation + Strict Road Number + Ephemeral Avoid**
    > `"Take me to Birsa Munda Airport via Argora Chwk -> Ashok Ngr Rd 1, just don't take Kadru Road today."`

@@ -6,10 +6,14 @@ import {
   ChevronDown,
   ChevronRight,
   Compass,
-  Lock,
+  MessageSquare,
+  Navigation,
+  Bell,
   Radio,
+  ShieldCheck,
 } from 'lucide-react';
 import type { AmbientContext, SpatialResult, WireFrame, WorkbenchState } from '../types';
+import { CARD, Details, PageHeader, SectionTitle, Segmented } from './page';
 
 interface ProtocolInspectorPanelProps {
   runtime: WorkbenchState['runtime'];
@@ -267,7 +271,6 @@ export function ProtocolInspectorPanel({
   const [hidePolls, setHidePolls] = useState(true);
   const [expandedFrameId, setExpandedFrameId] = useState<string | null>(null);
   const [selectedToolName, setSelectedToolName] = useState<string>('execute');
-  const [showEndpoints, setShowEndpoints] = useState(false);
 
   const parsedTools = useMemo<ParsedTool[]>(() => {
     const rawTools = Array.isArray(agentCard?.tools)
@@ -329,8 +332,9 @@ export function ProtocolInspectorPanel({
     };
     let polls = 0;
     for (const f of wireLog) {
-      out[f.channel] = (out[f.channel] ?? 0) + 1;
+      // The page's own status polling is counted apart, so it does not look like real traffic.
       if (isPollingFrame(f)) polls += 1;
+      else out[f.channel] = (out[f.channel] ?? 0) + 1;
     }
     return { ...out, polls };
   }, [wireLog]);
@@ -395,62 +399,195 @@ export function ProtocolInspectorPanel({
     );
   };
 
+  const CHANNEL_CARDS = [
+    {
+      icon: MessageSquare,
+      title: 'Ask and answer',
+      text: 'You or the assistant ask for a route, a shop or a saved place.',
+      channel: 'location.sock',
+      count: counts['location.sock'],
+    },
+    {
+      icon: Bell,
+      title: 'Heads-up alerts',
+      text: 'The engine warns about turns, hazards and shops coming up.',
+      channel: 'agent.sock',
+      count: counts['agent.sock'],
+    },
+    {
+      icon: Navigation,
+      title: 'Quiet background numbers',
+      text: 'Speed, arrival time and rain flag, with no text attached.',
+      channel: 'board.sock',
+      count: counts['board.sock'],
+    },
+  ];
+
   return (
-    <div className="space-y-10">
-      {/* Header */}
-      <section className="flex flex-wrap items-end justify-between gap-4 pb-6 border-b border-[var(--border-hairline)]">
-        <div className="space-y-1.5">
-          <div className="flex items-center gap-3">
-            <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
-              Live links
-            </h1>
-            <span className="inline-flex items-center gap-1.5 text-xs font-mono text-[var(--text-muted)]">
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  runtime.agentOfferReceived ? 'bg-teal-600 dark:bg-teal-400' : 'bg-amber-500'
-                }`}
-              />
-              {runtime.agentOfferReceived ? 'Connected' : 'Awaiting handshake'}
-            </span>
+    <div className="space-y-10 pb-12">
+      <PageHeader
+        title="See the engine talk, live."
+        aside={
+          <span className={`inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-[var(--text-primary)] ${CARD}`}>
+            <span
+              className={`w-2 h-2 rounded-full ${
+                runtime.agentOfferReceived ? 'bg-teal-600 dark:bg-teal-400' : 'bg-amber-500'
+              }`}
+            />
+            {runtime.agentOfferReceived ? 'Connected' : 'Connecting…'}
+          </span>
+        }
+      >
+        Every request and reply between the assistant and the Rust engine shows up here. In this web
+        version the three channels run inside one server; on a local device they are Unix sockets.
+      </PageHeader>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {CHANNEL_CARDS.map(({ icon: Icon, title, text, channel, count }) => (
+          <div key={channel} className={`p-5 space-y-3 ${CARD}`}>
+            <div className="flex items-center justify-between">
+              <Icon className="w-5 h-5 text-teal-700 dark:text-teal-400" />
+              <span className="text-2xl font-semibold tabular-nums text-[var(--text-primary)]">{count}</span>
+            </div>
+            <div>
+              <h2 className="text-base font-semibold text-[var(--text-primary)]">{title}</h2>
+              <p className="text-sm text-[var(--text-muted)] leading-relaxed mt-1">{text}</p>
+            </div>
+            <div className="font-mono text-[11px] text-[var(--text-muted)]">{channel}</div>
           </div>
-          <p className="text-sm text-[var(--text-muted)] max-w-[68ch]">
-            Active Unix socket channels, blackboard context, discovered AgentCard workflows, and
-            live protocol frames.
-          </p>
+        ))}
+      </div>
+
+      {/* Clear Activity Log (Polling separated from real events) */}
+      <section className="space-y-5">
+        <SectionTitle title="Recent messages">Newest first. Select a row to see exactly what was sent.</SectionTitle>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <Segmented
+            value={channelFilter}
+            onChange={setChannelFilter}
+            options={[
+              { id: 'all', label: 'All' },
+              { id: 'location.sock', label: 'Requests' },
+              { id: 'agent.sock', label: 'Alerts' },
+              { id: 'board.sock', label: 'Background' },
+              { id: 'telemetry_http', label: 'GPS' },
+            ]}
+          />
+
+          <label className="inline-flex items-center gap-2 text-xs text-[var(--text-muted)] cursor-pointer whitespace-nowrap shrink-0">
+            <input
+              type="checkbox"
+              checked={hidePolls}
+              onChange={(e) => setHidePolls(e.target.checked)}
+              className="accent-teal-700 dark:accent-teal-500"
+            />
+            <span>
+              Hide background polls{' '}
+              <span className="font-mono tabular-nums">({counts.polls})</span>
+            </span>
+          </label>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowEndpoints((v) => !v)}
-          className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
-        >
-          <Lock className="w-3.5 h-3.5" />
-          {showEndpoints ? 'Hide socket paths' : 'Socket paths'}
-        </button>
+        {visibleFrames.length === 0 ? (
+          <div className="py-10 px-6 rounded-lg border border-dashed border-[var(--border-hairline)] text-center space-y-2">
+            <Radio className="w-4 h-4 mx-auto text-[var(--text-muted)]" />
+            <div className="text-sm font-medium text-[var(--text-primary)]">
+              Nothing here yet
+            </div>
+            <p className="text-xs text-[var(--text-muted)] max-w-md mx-auto">
+              Plan a route on Map &amp; Agent, then come back to watch the messages.
+            </p>
+          </div>
+        ) : (
+          <div className="rounded-xl border border-[var(--border-hairline)] divide-y divide-[var(--border-hairline)] bg-[var(--surface)] max-h-[460px] overflow-y-auto">
+            {visibleFrames.map((frame) => {
+              const info = formatEventDetails(frame);
+              const isOpen = expandedFrameId === frame.id;
+              return (
+                <div key={frame.id}>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedFrameId(isOpen ? null : frame.id)}
+                    className="w-full px-4 py-3 grid grid-cols-12 gap-3 items-center text-left hover:bg-[var(--surface-subtle)]/60 transition-colors text-xs"
+                  >
+                    <span className="col-span-3 sm:col-span-2 flex items-center gap-1.5 font-mono text-[11px] tabular-nums text-[var(--text-muted)] whitespace-nowrap">
+                      {isOpen ? (
+                        <ChevronDown className="w-3 h-3 shrink-0" />
+                      ) : (
+                        <ChevronRight className="w-3 h-3 shrink-0" />
+                      )}
+                      {formatClockTime(frame.ts)}
+                    </span>
+
+                    <span className="col-span-3 sm:col-span-2 font-mono text-[11px] text-[var(--text-muted)] truncate">
+                      {frame.channel}
+                    </span>
+
+                    <span className="hidden sm:inline-flex col-span-2 items-center gap-1 text-[11px] text-[var(--text-muted)] whitespace-nowrap">
+                      {frame.direction === 'outbound' ? (
+                        <>
+                          <span>Host</span>
+                          <ArrowRight className="w-3 h-3 shrink-0" />
+                          <span>Engine</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>Engine</span>
+                          <ArrowLeft className="w-3 h-3 shrink-0" />
+                          <span>Host</span>
+                        </>
+                      )}
+                    </span>
+
+                    <span className="col-span-4 sm:col-span-4 min-w-0">
+                      <span className="block font-medium text-[var(--text-primary)] truncate">
+                        {info.title}
+                      </span>
+                      <span className="block text-[11px] text-[var(--text-muted)] truncate">
+                        {info.detail}
+                      </span>
+                    </span>
+
+                    <span
+                      className={`col-span-2 text-right font-mono text-[11px] truncate ${
+                        info.isError
+                          ? 'text-red-700 dark:text-red-400'
+                          : 'text-teal-700 dark:text-teal-400'
+                      }`}
+                    >
+                      {info.status}
+                    </span>
+                  </button>
+
+                  {isOpen && (
+                    <pre className="px-6 py-4 bg-[var(--surface-subtle)] border-t border-[var(--border-hairline)] font-mono text-[11px] text-[var(--text-primary)] overflow-x-auto">
+                      {JSON.stringify(frame.payload, null, 2)}
+                    </pre>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </section>
 
-      {showEndpoints && (
-        <dl className="grid grid-cols-1 md:grid-cols-3 gap-6 p-4 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-xs">
-          <div>
-            <dt className="font-medium text-[var(--text-muted)]">location.sock (mode 0600)</dt>
-            <dd className="font-mono text-[var(--text-primary)] mt-1 break-all">
-              {runtime.locationSock}
-            </dd>
-          </div>
-          <div>
-            <dt className="font-medium text-[var(--text-muted)]">agent.sock (mode 0600)</dt>
-            <dd className="font-mono text-[var(--text-primary)] mt-1 break-all">
-              {runtime.agentSock}
-            </dd>
-          </div>
-          <div>
-            <dt className="font-medium text-[var(--text-muted)]">board.sock (mode 0600)</dt>
-            <dd className="font-mono text-[var(--text-primary)] mt-1 break-all">
-              {runtime.boardSock}
-            </dd>
-          </div>
+      <Details
+        icon={ShieldCheck}
+        title="For engineers: channels, live state and tools"
+        summary="Socket contract, blackboard values and the AgentCard tool list."
+      >
+        <dl className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+          {[
+            ['location.sock', runtime.locationSock],
+            ['agent.sock', runtime.agentSock],
+            ['board.sock', runtime.boardSock],
+          ].map(([name, path]) => (
+            <div key={name}>
+              <dt className="font-medium text-[var(--text-muted)]">{name}</dt>
+              <dd className="font-mono text-[var(--text-primary)] mt-1 break-all">{path}</dd>
+            </div>
+          ))}
         </dl>
-      )}
 
       {/* Clean Structured Channel Matrix (Replaces cramped horizontal SVG) */}
       <section className="space-y-3">
@@ -461,7 +598,7 @@ export function ProtocolInspectorPanel({
           </span>
         </div>
 
-        <div className="border-t border-b border-[var(--border-hairline)] divide-y divide-[var(--border-hairline)] bg-[var(--surface)]">
+        <div className="rounded-lg border border-[var(--border-hairline)] overflow-hidden divide-y divide-[var(--border-hairline)] bg-[var(--surface)]">
           {CHANNEL_ROWS.map((ch) => {
             const active = channelFilter === ch.key;
             const count = counts[ch.key];
@@ -519,7 +656,7 @@ export function ProtocolInspectorPanel({
             Live blackboard state
           </h2>
           <span className="font-mono text-[11px] text-[var(--text-muted)]">
-            board.sock currently publishes {boardEntries.length} scalar keys
+            {boardEntries.length === 0 ? 'defaults shown until the first update' : `${boardEntries.length} values published`}
           </span>
         </div>
 
@@ -763,137 +900,7 @@ export function ProtocolInspectorPanel({
         )}
       </section>
 
-      {/* Clear Activity Log (Polling separated from real events) */}
-      <section className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-3">
-          <div className="flex items-center gap-5 overflow-x-auto">
-            {(['all', 'location.sock', 'agent.sock', 'board.sock', 'telemetry_http'] as const).map(
-              (ch) => {
-                const active = channelFilter === ch;
-                return (
-                  <button
-                    key={ch}
-                    type="button"
-                    onClick={() => setChannelFilter(ch)}
-                    className={`relative pb-3 -mb-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                      active
-                        ? 'text-[var(--text-primary)]'
-                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                    }`}
-                  >
-                    <span className={ch !== 'all' ? 'font-mono' : ''}>
-                      {ch === 'all' ? 'All channels' : ch}
-                    </span>
-                    {active && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute bottom-0 left-0 right-0 h-[2px] bg-teal-700 dark:bg-teal-400"
-                      />
-                    )}
-                  </button>
-                );
-              },
-            )}
-          </div>
-
-          <label className="inline-flex items-center gap-2 text-xs text-[var(--text-muted)] cursor-pointer whitespace-nowrap shrink-0">
-            <input
-              type="checkbox"
-              checked={hidePolls}
-              onChange={(e) => setHidePolls(e.target.checked)}
-              className="accent-teal-700 dark:accent-teal-500"
-            />
-            <span>
-              Hide background polls{' '}
-              <span className="font-mono tabular-nums">({counts.polls})</span>
-            </span>
-          </label>
-        </div>
-
-        {visibleFrames.length === 0 ? (
-          <div className="py-10 px-6 rounded-lg border border-dashed border-[var(--border-hairline)] text-center space-y-2">
-            <Radio className="w-4 h-4 mx-auto text-[var(--text-muted)]" />
-            <div className="text-sm font-medium text-[var(--text-primary)]">
-              No user or engine events captured yet
-            </div>
-            <p className="text-xs text-[var(--text-muted)] max-w-md mx-auto">
-              Only periodic status sync polls have run so far ({counts.polls} hidden). Drop a pin,
-              send a route prompt, or uncheck &ldquo;Hide background polls&rdquo; to inspect raw
-              sync traffic.
-            </p>
-          </div>
-        ) : (
-          <div className="border-t border-b border-[var(--border-hairline)] divide-y divide-[var(--border-hairline)] bg-[var(--surface)] max-h-[460px] overflow-y-auto">
-            {visibleFrames.map((frame) => {
-              const info = formatEventDetails(frame);
-              const isOpen = expandedFrameId === frame.id;
-              return (
-                <div key={frame.id}>
-                  <button
-                    type="button"
-                    onClick={() => setExpandedFrameId(isOpen ? null : frame.id)}
-                    className="w-full px-4 py-3 grid grid-cols-12 gap-3 items-center text-left hover:bg-[var(--surface-subtle)]/60 transition-colors text-xs"
-                  >
-                    <span className="col-span-3 sm:col-span-2 flex items-center gap-1.5 font-mono text-[11px] tabular-nums text-[var(--text-muted)] whitespace-nowrap">
-                      {isOpen ? (
-                        <ChevronDown className="w-3 h-3 shrink-0" />
-                      ) : (
-                        <ChevronRight className="w-3 h-3 shrink-0" />
-                      )}
-                      {formatClockTime(frame.ts)}
-                    </span>
-
-                    <span className="col-span-3 sm:col-span-2 font-mono text-[11px] text-[var(--text-muted)] truncate">
-                      {frame.channel}
-                    </span>
-
-                    <span className="hidden sm:inline-flex col-span-2 items-center gap-1 text-[11px] text-[var(--text-muted)] whitespace-nowrap">
-                      {frame.direction === 'outbound' ? (
-                        <>
-                          <span>Host</span>
-                          <ArrowRight className="w-3 h-3 shrink-0" />
-                          <span>Engine</span>
-                        </>
-                      ) : (
-                        <>
-                          <span>Engine</span>
-                          <ArrowLeft className="w-3 h-3 shrink-0" />
-                          <span>Host</span>
-                        </>
-                      )}
-                    </span>
-
-                    <span className="col-span-4 sm:col-span-4 min-w-0">
-                      <span className="block font-medium text-[var(--text-primary)] truncate">
-                        {info.title}
-                      </span>
-                      <span className="block text-[11px] text-[var(--text-muted)] truncate">
-                        {info.detail}
-                      </span>
-                    </span>
-
-                    <span
-                      className={`col-span-2 text-right font-mono text-[11px] truncate ${
-                        info.isError
-                          ? 'text-red-700 dark:text-red-400'
-                          : 'text-teal-700 dark:text-teal-400'
-                      }`}
-                    >
-                      {info.status}
-                    </span>
-                  </button>
-
-                  {isOpen && (
-                    <pre className="px-6 py-4 bg-[var(--surface-subtle)] border-t border-[var(--border-hairline)] font-mono text-[11px] text-[var(--text-primary)] overflow-x-auto">
-                      {JSON.stringify(frame.payload, null, 2)}
-                    </pre>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
+      </Details>
     </div>
   );
 }
