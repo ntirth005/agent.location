@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { RotateCcw } from 'lucide-react';
+import { Moon, RotateCcw, Sun } from 'lucide-react';
 import { AdvancedQuestionsPanel } from './components/AdvancedQuestionsPanel';
 import { AgentChatPanel } from './components/AgentChatPanel';
+import { ArchitecturePanel } from './components/ArchitecturePanel';
 import { MemoryWatchesPanel } from './components/MemoryWatchesPanel';
 import { ProtocolInspectorPanel } from './components/ProtocolInspectorPanel';
-import { SpatialMap } from './components/SpatialMap';
+import { SpatialMap, type CustomLocation } from './components/SpatialMap';
 import { haversineMeters, RANCHI_ANCHOR_PIN } from './lib/polyline';
 import {
   authPresetToContext,
@@ -13,17 +14,52 @@ import {
   type WorkbenchState,
 } from './types';
 
-type ActiveTab = 'map' | 'memory' | 'protocol' | 'questions';
+type ActiveTab = 'map' | 'architecture' | 'memory' | 'protocols' | 'prompts';
+type ThemeMode = 'light' | 'dark';
 
 const NAV_TABS: Array<{ id: ActiveTab; label: string }> = [
   { id: 'map', label: 'Map & Agent' },
-  { id: 'memory', label: 'Memory & Watches' },
-  { id: 'protocol', label: 'Protocol Inspector' },
-  { id: 'questions', label: 'Beyond Google Maps' },
+  { id: 'architecture', label: 'Architecture' },
+  { id: 'memory', label: 'Memory' },
+  { id: 'protocols', label: 'Protocols' },
+  { id: 'prompts', label: 'Prompts' },
 ];
+
+const THEME_STORAGE_KEY = 'agent-location-theme';
+const CUSTOM_PINS_SESSION_KEY = 'agent-location-custom-pins';
+
+function readInitialTheme(): ThemeMode {
+  try {
+    return localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light';
+  } catch {
+    return 'light';
+  }
+}
+
+function readSessionCustomLocations(): CustomLocation[] {
+  try {
+    const raw = sessionStorage.getItem(CUSTOM_PINS_SESSION_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is CustomLocation =>
+        Boolean(item) &&
+        typeof item.id === 'string' &&
+        typeof item.label === 'string' &&
+        typeof item.lat === 'number' &&
+        Number.isFinite(item.lat) &&
+        typeof item.lon === 'number' &&
+        Number.isFinite(item.lon),
+    );
+  } catch {
+    return [];
+  }
+}
 
 export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('map');
+  const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [state, setState] = useState<WorkbenchState | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [authPreset, setAuthPreset] = useState<AuthPreset>('owner_preapproved');
@@ -31,8 +67,55 @@ export function App() {
     'gemini-3.1-flash-lite',
   );
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [customLocations, setCustomLocations] = useState<CustomLocation[]>(readSessionCustomLocations);
   const [isSending, setIsSending] = useState(false);
   const [isSyncingPin, setIsSyncingPin] = useState(false);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(CUSTOM_PINS_SESSION_KEY, JSON.stringify(customLocations));
+    } catch {
+      // Ignore storage failures in restricted contexts.
+    }
+  }, [customLocations]);
+
+  const handleAddCustomLocation = useCallback((loc: CustomLocation) => {
+    setCustomLocations((prev) => {
+      const exists = prev.some(
+        (item) => Math.abs(item.lat - loc.lat) < 1e-6 && Math.abs(item.lon - loc.lon) < 1e-6,
+      );
+      if (exists) {
+        return prev.map((item) =>
+          Math.abs(item.lat - loc.lat) < 1e-6 && Math.abs(item.lon - loc.lon) < 1e-6
+            ? { ...item, label: loc.label }
+            : item,
+        );
+      }
+      return [loc, ...prev];
+    });
+  }, []);
+
+  const handleRemoveCustomLocation = useCallback((id: string) => {
+    setCustomLocations((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage failures in restricted contexts.
+    }
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
 
   const fetchState = useCallback(async () => {
     try {
@@ -138,7 +221,7 @@ export function App() {
           id: `e-${Date.now()}`,
           role: 'error',
           text: isAbort
-            ? 'Request timed out after 35s. Please try again or switch model in the header.'
+            ? 'Request timed out after 35s. Please try again or switch model.'
             : err instanceof Error
               ? err.message
               : String(err),
@@ -220,154 +303,189 @@ export function App() {
     );
   }, [handleDropPin]);
 
-  const snap = state?.snapshot;
+  const handleNavigateTab = useCallback((tab: ActiveTab) => {
+    setActiveTab(tab);
+    if (tab !== 'map') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
+
+  const isMapView = activeTab === 'map';
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Clean 3-Zone Top Bar */}
-      <header className="sticky top-0 z-30 h-14 bg-white border-b border-slate-200 px-4 lg:px-6 flex items-center justify-between gap-4">
-        <div className="flex items-center gap-2.5 shrink-0">
-          <div className="w-7 h-7 rounded-md bg-teal-700 text-white flex items-center justify-center font-mono text-xs font-semibold">
-            SL
-          </div>
-          <span className="text-sm font-semibold tracking-tight text-slate-900 whitespace-nowrap">
-            Saiy Location Workbench
-          </span>
+    <div
+      className={`${isMapView ? 'h-screen overflow-hidden' : 'min-h-screen'} bg-[var(--canvas)] text-[var(--text-primary)] flex flex-col`}
+    >
+      {/* Ultra-Clean 3-Zone Top Bar */}
+      <header className="sticky top-0 z-30 h-14 bg-[var(--surface)] border-b border-[var(--border-hairline)] px-4 lg:px-6 shrink-0">
+        <div className="h-full max-w-[1600px] mx-auto flex items-center justify-between gap-8">
+          <a
+            href="#map"
+            onClick={(e) => {
+              e.preventDefault();
+              handleNavigateTab('map');
+            }}
+            className="font-display text-base font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0"
+          >
+            agent.location
+          </a>
+
+          <nav
+            aria-label="Primary sections"
+            className="flex items-center gap-5 lg:gap-7 h-full overflow-x-auto"
+          >
+            {NAV_TABS.map((tab) => {
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => handleNavigateTab(tab.id)}
+                  className={`relative h-full inline-flex items-center text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'text-[var(--text-primary)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {tab.label}
+                  {active && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute bottom-0 left-0 right-0 h-[2px] bg-teal-700 dark:bg-teal-400"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          <button
+            type="button"
+            onClick={() => void handleReset()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] rounded-md transition-colors whitespace-nowrap shrink-0"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Reset
+          </button>
         </div>
-
-        <nav aria-label="Primary sections" className="flex items-center gap-1 overflow-x-auto">
-          {NAV_TABS.map((tab) => {
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  active
-                    ? 'bg-slate-900 text-white'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                }`}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
-        </nav>
-
-        <button
-          type="button"
-          onClick={() => void handleReset()}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 whitespace-nowrap shrink-0"
-        >
-          <RotateCcw className="w-3.5 h-3.5" />
-          Reset Session
-        </button>
       </header>
 
-      {/* Compact Unboxed Ambient Strip */}
-      {snap && (
-        <div className="bg-white border-b border-slate-200 px-4 lg:px-6 py-2">
-          <div className="max-w-[1440px] mx-auto flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-slate-600">
-            <div>
-              <span className="text-slate-400">State </span>
-              <span className="font-mono font-medium text-slate-900">{snap.motion_state}</span>
-            </div>
-            <div>
-              <span className="text-slate-400">Speed </span>
-              <span className="font-mono tabular-nums font-medium text-slate-900">
-                {Math.round(snap.speed_kph)} km/h
-              </span>
-            </div>
-            <div>
-              <span className="text-slate-400">Pin </span>
-              <span className="font-medium text-slate-900">
-                {snap.locality || state.currentPin.label}
-              </span>
-            </div>
-            {snap.destination_label && (
-              <div>
-                <span className="text-slate-400">Destination </span>
-                <span className="font-medium text-slate-900">
-                  {snap.destination_label}
-                  {typeof snap.eta_min === 'number' ? ` (${Math.round(snap.eta_min)} min)` : ''}
-                </span>
-              </div>
-            )}
-            <div className="ml-auto font-mono text-[11px] text-slate-500">
-              hands_free={String(snap.hands_free_recommended)} · rain={String(snap.rain_hazard_active)}
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Main Content */}
-      <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 lg:px-6 py-5">
-        {loadError && !state ? (
-          <div className="bg-white border border-red-200 rounded-lg p-6 text-sm text-red-900">
-            Failed to connect to TypeScript Saiy testbench: {loadError}
-          </div>
-        ) : !state ? (
-          <div className="bg-white border border-slate-200 rounded-lg p-6 text-sm text-slate-600">
-            Starting Rust <span className="font-mono">locationd</span> and connecting over Unix
-            domain sockets...
-          </div>
-        ) : activeTab === 'map' ? (
-          <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-            <div className="xl:col-span-7">
-              <SpatialMap
-                currentPin={state.currentPin}
-                snapshot={state.snapshot}
-                activeRoute={state.activeRoute}
-                mapPois={state.mapPois}
-                mapBuildings={state.mapBuildings}
-                memory={state.memory}
-                lastOsmNote={state.lastOsmNote}
-                isSyncingPin={isSyncingPin}
-                onDropPin={handleDropPin}
-                onSendTelemetry={handleSendTelemetry}
-              />
+      {isMapView ? (
+        <main className="flex-1 min-h-0 flex flex-col lg:flex-row">
+          {loadError && !state ? (
+            <div className="m-6 p-6 bg-[var(--surface)] border border-red-300 dark:border-red-900 rounded-lg text-sm text-red-900 dark:text-red-200">
+              Failed to connect to the local location engine: {loadError}
             </div>
-            <div className="xl:col-span-5">
-              <AgentChatPanel
-                messages={messages}
-                isSending={isSending}
-                geminiConfigured={state.runtime.geminiConfigured}
-                agentModel={agentModel}
-                onAgentModelChange={setAgentModel}
-                authPreset={authPreset}
-                onAuthPresetChange={setAuthPreset}
-                interactions={state.interactions}
-                activeRoute={state.activeRoute}
-                onSendMessage={handleSendMessage}
-                onResolveAlert={handleResolveAlert}
-              />
+          ) : !state ? (
+            <div className="flex-1 flex items-center justify-center text-sm text-[var(--text-muted)]">
+              Connecting to local <span className="font-mono mx-1.5">locationd</span>…
             </div>
+          ) : (
+            <>
+              <div className="flex-1 min-w-0 min-h-[460px] lg:min-h-0">
+                <SpatialMap
+                  theme={theme}
+                  onToggleTheme={toggleTheme}
+                  currentPin={state.currentPin}
+                  customLocations={customLocations}
+                  onAddCustomLocation={handleAddCustomLocation}
+                  onRemoveCustomLocation={handleRemoveCustomLocation}
+                  snapshot={state.snapshot}
+                  activeRoute={state.activeRoute}
+                  mapPois={state.mapPois}
+                  mapBuildings={state.mapBuildings}
+                  memory={state.memory}
+                  lastOsmNote={state.lastOsmNote}
+                  isSyncingPin={isSyncingPin}
+                  onDropPin={handleDropPin}
+                  onSendTelemetry={handleSendTelemetry}
+                />
+              </div>
+              <div className="w-full lg:w-[400px] xl:w-[430px] shrink-0 h-[440px] lg:h-full">
+                <AgentChatPanel
+                  messages={messages}
+                  isSending={isSending}
+                  geminiConfigured={state.runtime.geminiConfigured}
+                  agentModel={agentModel}
+                  onAgentModelChange={setAgentModel}
+                  authPreset={authPreset}
+                  onAuthPresetChange={setAuthPreset}
+                  interactions={state.interactions}
+                  activeRoute={state.activeRoute}
+                  onSendMessage={handleSendMessage}
+                  onOpenPrompts={() => handleNavigateTab('prompts')}
+                  onOpenArchitecture={() => handleNavigateTab('architecture')}
+                  onResolveAlert={handleResolveAlert}
+                />
+              </div>
+            </>
+          )}
+        </main>
+      ) : (
+        <main className="flex-1 w-full max-w-[1280px] mx-auto px-5 lg:px-8 py-8 space-y-6">
+          {/* Quiet Theme Toggle inside Page Canvas (keeps header strictly 3 zones) */}
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to black theme'}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[var(--border-hairline)] bg-[var(--surface)] text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] transition-colors whitespace-nowrap"
+            >
+              {theme === 'dark' ? (
+                <>
+                  <Sun className="w-3.5 h-3.5" />
+                  Light theme
+                </>
+              ) : (
+                <>
+                  <Moon className="w-3.5 h-3.5" />
+                  Black theme
+                </>
+              )}
+            </button>
           </div>
-        ) : activeTab === 'memory' ? (
-          <MemoryWatchesPanel
-            memory={state.memory}
-            geofences={state.geofences}
-            watches={state.watches}
-            currentPin={state.currentPin}
-            authPreset={authPreset}
-            onAuthPresetChange={setAuthPreset}
-            onCallTool={handleCallTool}
-          />
-        ) : activeTab === 'protocol' ? (
-          <ProtocolInspectorPanel
-            runtime={state.runtime}
-            agentCard={state.agentCard}
-            boardState={state.boardState}
-            wireLog={state.wireLog}
-          />
-        ) : (
-          <AdvancedQuestionsPanel
-            onAskQuestion={(prompt, pin) => void handleAskAdvancedQuestion(prompt, pin)}
-            onDropRanchiPin={handleDropRanchiPin}
-          />
-        )}
-      </main>
+
+          {activeTab === 'architecture' ? (
+            <ArchitecturePanel
+              onNavigateTab={handleNavigateTab}
+              onTryPrompt={(prompt, pin) => void handleAskAdvancedQuestion(prompt, pin)}
+            />
+          ) : activeTab === 'prompts' ? (
+            <AdvancedQuestionsPanel
+              onAskQuestion={(prompt, pin) => void handleAskAdvancedQuestion(prompt, pin)}
+              onDropRanchiPin={handleDropRanchiPin}
+            />
+          ) : loadError && !state ? (
+            <div className="bg-[var(--surface)] border border-red-300 dark:border-red-900 rounded-lg p-6 text-sm text-red-900 dark:text-red-200">
+              Failed to connect to the local location engine: {loadError}
+            </div>
+          ) : !state ? (
+            <div className="text-sm text-[var(--text-muted)]">
+              Connecting to local <span className="font-mono">locationd</span>…
+            </div>
+          ) : activeTab === 'memory' ? (
+            <MemoryWatchesPanel
+              memory={state.memory}
+              geofences={state.geofences}
+              watches={state.watches}
+              currentPin={state.currentPin}
+              authPreset={authPreset}
+              onAuthPresetChange={setAuthPreset}
+              onCallTool={handleCallTool}
+            />
+          ) : (
+            <ProtocolInspectorPanel
+              runtime={state.runtime}
+              agentCard={state.agentCard}
+              boardState={state.boardState}
+              snapshot={state.snapshot}
+              activeRoute={state.activeRoute}
+              wireLog={state.wireLog}
+            />
+          )}
+        </main>
+      )}
     </div>
   );
 }

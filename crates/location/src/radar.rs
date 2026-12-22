@@ -22,7 +22,7 @@ use crate::types::{
     TelemetryFix, TripLogEntry, VehicleProfile, haversine_m, point_to_polyline_distance_m,
     project_point, signed_along_track_m,
 };
-use crate::valhalla::{RouteRequest, ValhallaClient, sample_polyline_h3_res9};
+use crate::valhalla::{RouteRequest, RoutingClient, sample_polyline_h3_res9};
 
 const RADAR_CHANNEL_CAPACITY: usize = 64;
 const FREE_ROAM_MIN_MOVING_MS: i64 = 30_000;
@@ -74,7 +74,7 @@ impl RadarHandle {
 pub(crate) struct RadarContext<S: EventSink> {
     pub config: AppConfig,
     pub memory: MemoryStore,
-    pub valhalla: ValhallaClient,
+    pub valhalla: RoutingClient,
     pub sink: Arc<S>,
     pub runtime: Arc<RwLock<EngineRuntimeState>>,
     pub traffic: Arc<CachedTrafficService>,

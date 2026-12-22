@@ -1,6 +1,7 @@
 [runtime]
 worker_threads = 2
 db_path = "./data/location.db"
+routing_backend = "valhalla"               # "valhalla" | "embedded" (pure-Rust in-process osm_roads router)
 valhalla_url = "http://127.0.0.1:8002"
 valhalla_timeout_ms = 1500
 default_vehicle = "two_wheeler"

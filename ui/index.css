@@ -1,20 +1,66 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 @import "leaflet/dist/leaflet.css";
 
+:root {
+  --canvas: #f7f8fa;
+  --surface: #ffffff;
+  --surface-subtle: #f1f5f9;
+  --border-hairline: #e2e8f0;
+  --text-primary: #0f172a;
+  --text-muted: #475569;
+  --accent: #0f766e;
+  --map-bg: #eef2f6;
+}
+
+.dark {
+  --canvas: #090b0e;
+  --surface: #111419;
+  --surface-subtle: #171b22;
+  --border-hairline: #242a33;
+  --text-primary: #f1f5f9;
+  --text-muted: #94a3b8;
+  --accent: #14b8a6;
+  --map-bg: #0c0f14;
+}
+
 @layer base {
+  html {
+    background-color: var(--canvas);
+    color: var(--text-primary);
+    scroll-behavior: smooth;
+  }
+
   body {
     font-family: 'DM Sans', system-ui, -apple-system, sans-serif;
-    background-color: #f8fafc;
-    color: #0f172a;
+    background-color: var(--canvas);
+    color: var(--text-primary);
+    overflow-x: hidden;
   }
 
-  h1, h2, h3, h4, .font-display {
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-display {
     font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    text-wrap: balance;
   }
 
-  code, pre, .font-mono {
+  code,
+  pre,
+  .font-mono {
     font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
     font-variant-numeric: tabular-nums;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 }
 
@@ -24,5 +70,99 @@
 
 .leaflet-container {
   font-family: 'DM Sans', system-ui, -apple-system, sans-serif;
-  background-color: #eef2f6;
+  background-color: var(--map-bg);
+}
+
+.dark .leaflet-popup-content-wrapper,
+.dark .leaflet-popup-tip {
+  background-color: #171b22;
+  color: #f1f5f9;
+  border: 1px solid #242a33;
+}
+
+.dark .leaflet-control-zoom a {
+  background-color: #111419;
+  color: #f1f5f9;
+  border-color: #242a33;
+}
+
+.dark .leaflet-control-zoom a:hover {
+  background-color: #171b22;
+}
+
+.dark .leaflet-control-attribution {
+  background-color: rgba(9, 11, 14, 0.8);
+  color: #94a3b8;
+}
+
+.dark .leaflet-control-attribution a {
+  color: #5eead4;
+}
+
+@keyframes packet-flow {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes packet-flow-reverse {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: 36;
+  }
+}
+
+@keyframes soft-radar {
+  0%, 100% {
+    opacity: 0.18;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes route-dot-move {
+  0% {
+    offset-distance: 0%;
+  }
+  100% {
+    offset-distance: 100%;
+  }
+}
+
+.diagram-flow {
+  stroke-dasharray: 6 12;
+  animation: packet-flow 1.8s linear infinite;
+}
+
+.diagram-flow-reverse {
+  stroke-dasharray: 6 12;
+  animation: packet-flow-reverse 1.8s linear infinite;
+}
+
+.diagram-radar-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: soft-radar 2.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

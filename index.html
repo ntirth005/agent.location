@@ -3,15 +3,15 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Saiy Location Engine Workbench</title>
+    <title>agent.location — Deterministic Spatial Engine &amp; Agent Workbench</title>
     <meta
       name="description"
-      content="Interactive Gemini agent and spatial HUD testbench connected live to the pure-Rust locationd daemon over Saiy Unix domain sockets."
+      content="Local-first pure-Rust spatial routing, lookahead radar, and Unix domain socket protocol engine with an interactive map and tool-calling agent workbench."
     />
-    <meta property="og:title" content="Saiy Location Engine Workbench" />
+    <meta property="og:title" content="agent.location — Deterministic Spatial Engine" />
     <meta
       property="og:description"
-      content="Interactive Gemini agent and spatial HUD testbench connected live to the pure-Rust locationd daemon over Saiy Unix domain sockets."
+      content="Local-first pure-Rust spatial routing, lookahead radar, and Unix domain socket protocol engine with an interactive map and tool-calling agent workbench."
     />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -19,8 +19,17 @@
       href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap"
       rel="stylesheet"
     />
+    <script>
+      (function () {
+        try {
+          if (localStorage.getItem('agent-location-theme') === 'dark') {
+            document.documentElement.classList.add('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="bg-slate-50 text-slate-900 antialiased">
+  <body class="antialiased">
     <div id="root"></div>
     <script type="module" src="/ui/main.tsx"></script>
   </body>

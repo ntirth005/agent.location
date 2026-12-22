@@ -27,6 +27,7 @@ pub struct AppConfig {
 pub struct RuntimeConfig {
     pub worker_threads: usize,
     pub db_path: String,
+    pub routing_backend: String,
     pub valhalla_url: String,
     pub valhalla_timeout_ms: u64,
     pub default_vehicle: VehicleProfile,
@@ -37,6 +38,7 @@ impl Default for RuntimeConfig {
         Self {
             worker_threads: 2,
             db_path: "./data/location.db".to_string(),
+            routing_backend: "valhalla".to_string(),
             valhalla_url: "http://127.0.0.1:8002".to_string(),
             valhalla_timeout_ms: 1500,
             default_vehicle: VehicleProfile::TwoWheeler,
@@ -285,6 +287,9 @@ impl AppConfig {
 
         if let Ok(db_path) = std::env::var("LOCATION_DB_PATH") {
             cfg.runtime.db_path = db_path;
+        }
+        if let Ok(backend) = std::env::var("LOCATION_ROUTING_BACKEND") {
+            cfg.runtime.routing_backend = backend;
         }
         if let Ok(valhalla_url) = std::env::var("LOCATION_VALHALLA_URL") {
             cfg.runtime.valhalla_url = valhalla_url;

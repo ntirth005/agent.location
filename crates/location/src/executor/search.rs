@@ -12,7 +12,7 @@ use crate::types::{
     IntentAction, OsmPoi, SelectedStop, SpatialIntent, SpatialResult, StopConstraint,
     VehicleProfile, haversine_m, point_to_polyline_distance_m,
 };
-use crate::valhalla::{ValhallaClient, ValhallaRouteOption, sample_polyline_h3_res9};
+use crate::valhalla::{RoutingClient, ValhallaRouteOption, sample_polyline_h3_res9};
 use crate::vrp::{geojson_isochrone_to_h3_res9, point_in_any_polygon};
 
 use super::normalize::{
@@ -917,7 +917,7 @@ async fn resolve_open_statuses_batch(
 #[allow(clippy::too_many_arguments)]
 async fn search_corridor_candidates_detached(
     memory: &MemoryStore,
-    valhalla: &ValhallaClient,
+    valhalla: &RoutingClient,
     enrichment: &Arc<LazyWebEnrichmentService>,
     origin: &ResolvedPlace,
     dest: &ResolvedPlace,

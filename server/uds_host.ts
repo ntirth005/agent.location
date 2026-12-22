@@ -160,10 +160,15 @@ export class SaiyUdsHost {
 
     // 3. Write standalone config.toml with [saiy] enabled = true for the real Rust locationd binary.
     const configPath = path.join(this.runtimeDir, 'config.toml');
+    const routingBackend =
+      process.env.LOCATION_ROUTING_BACKEND?.trim().toLowerCase() === 'embedded'
+        ? 'embedded'
+        : 'valhalla';
     const configToml = `
 [runtime]
 worker_threads = 2
 db_path = "${this.dbPath.replace(/\\/g, '\\\\')}"
+routing_backend = "${routingBackend}"
 valhalla_url = "${this.valhalla.url}"
 valhalla_timeout_ms = 4500
 default_vehicle = "two_wheeler"
@@ -209,13 +214,8 @@ queue_capacity = 1000
 
     // 4. Spawn the compiled Rust locationd binary when available; otherwise boot the
     //    embedded TypeScript locationd daemon over the same real Unix domain sockets.
-    const candidateBins = [
-      process.env.LOCATIOND_BIN?.trim(),
-      path.resolve(process.cwd(), 'target/release/locationd'),
-      path.resolve(process.cwd(), 'target/debug/locationd'),
-    ].filter((p): p is string => Boolean(p));
-    const binPath = candidateBins.find((p) => fs.existsSync(p));
-    if (binPath) {
+    const binPath = path.resolve(process.cwd(), 'target/debug/locationd');
+    if (fs.existsSync(binPath)) {
       this.locationdProc = spawn(binPath, ['--config', configPath], {
         env: { ...process.env, RUST_LOG: 'info' },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -234,7 +234,7 @@ queue_capacity = 1000
       await this.waitForSocket(this.locationSockPath, 10_000);
     } else {
       console.log(
-        `[SaiyUdsHost] Rust binary not found (checked: ${candidateBins.join(', ')}); starting embedded TypeScript locationd over UDS`,
+        `[SaiyUdsHost] Rust binary not found at ${binPath}; starting embedded TypeScript locationd over UDS`,
       );
       this.embeddedDaemon = new EmbeddedLocationDaemon({
         dbPath: this.dbPath,

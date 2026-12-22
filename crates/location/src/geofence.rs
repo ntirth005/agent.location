@@ -12,7 +12,7 @@ use crate::types::{
     AlertEventType, AlertUrgency, GeofenceRule, SpatialAlert, TelemetryFix, VehicleProfile,
     haversine_m,
 };
-use crate::valhalla::ValhallaClient;
+use crate::valhalla::RoutingClient;
 
 /// Minimum cooldown between consecutive fires of the same geofence rule (1 hour).
 pub const GEOFENCE_COOLDOWN_S: i64 = 3600;
@@ -40,7 +40,7 @@ fn webhook_client() -> &'static reqwest::Client {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate_geofences<S: EventSink>(
     memory: &MemoryStore,
-    valhalla: &ValhallaClient,
+    valhalla: &RoutingClient,
     sink: &Arc<S>,
     runtime: &Arc<RwLock<EngineRuntimeState>>,
     trip_id: &str,

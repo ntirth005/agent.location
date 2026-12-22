@@ -2,14 +2,24 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
   CheckCircle2,
+  ChevronDown,
   Crosshair,
   Flag,
+  Layers,
+  LocateFixed,
   MapPin,
+  Maximize2,
+  Moon,
   Navigation,
   Pause,
   Play,
+  Plus,
   RefreshCw,
+  SlidersHorizontal,
   StepForward,
+  Sun,
+  Trash2,
+  X,
 } from 'lucide-react';
 import { decodePolyline6, haversineMeters, sampleAlongPolyline } from '../lib/polyline';
 import type {
@@ -20,8 +30,20 @@ import type {
   SpatialResult,
 } from '../types';
 
+export interface CustomLocation {
+  id: string;
+  label: string;
+  lat: number;
+  lon: number;
+}
+
 interface SpatialMapProps {
+  theme: 'light' | 'dark';
+  onToggleTheme: () => void;
   currentPin: { lat: number; lon: number; label: string };
+  customLocations: CustomLocation[];
+  onAddCustomLocation: (location: CustomLocation) => void;
+  onRemoveCustomLocation: (id: string) => void;
   snapshot: AmbientContext;
   activeRoute: SpatialResult | null;
   mapPois: MapPoi[];
@@ -39,14 +61,19 @@ interface SpatialMapProps {
   }) => Promise<void>;
 }
 
+const LIGHT_TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+const LIGHT_TILE_ATTR = '&copy; OpenStreetMap contributors';
+const DARK_TILE_URL = 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
+const DARK_TILE_ATTR = '&copy; OpenStreetMap &copy; CARTO';
+
 const QUICK_LOCATIONS = [
   { label: 'Ranchi · Argora', lat: 23.3463, lon: 85.2841 },
   { label: 'Mumbai · Dadar', lat: 19.0178, lon: 72.8478 },
   { label: 'Mumbai · Bandra', lat: 19.0596, lon: 72.8295 },
-  { label: 'Delhi · CP', lat: 28.6315, lon: 77.2167 },
-  { label: 'Bengaluru · MG Rd', lat: 12.9716, lon: 77.5946 },
-  { label: 'Hyderabad · HITEC', lat: 17.4435, lon: 78.3772 },
-  { label: 'Pune · Koregaon', lat: 18.5362, lon: 73.894 },
+  { label: 'Delhi · Connaught Place', lat: 28.6315, lon: 77.2167 },
+  { label: 'Bengaluru · MG Road', lat: 12.9716, lon: 77.5946 },
+  { label: 'Hyderabad · HITEC City', lat: 17.4435, lon: 78.3772 },
+  { label: 'Pune · Koregaon Park', lat: 18.5362, lon: 73.894 },
 ];
 
 const CATEGORY_COLORS: Record<string, string> = {
@@ -66,11 +93,14 @@ const CATEGORY_COLORS: Record<string, string> = {
   landmark: '#334155',
 };
 
-function createPinIcon(headingDeg: number, isMoving: boolean) {
+function createPinIcon(headingDeg: number, isMoving: boolean, isDark: boolean) {
+  const bg = isDark ? '#f1f5f9' : '#0f172a';
+  const border = isDark ? '#090b0e' : '#ffffff';
+  const arrow = isMoving ? '#14b8a6' : isDark ? '#0f172a' : '#f8fafc';
   return L.divIcon({
     className: 'custom-rider-pin',
-    html: `<div style="width:28px;height:28px;border-radius:9999px;background:#0f172a;border:3px solid #ffffff;box-shadow:0 2px 8px rgba(15,23,42,0.35);display:flex;align-items:center;justify-content:center;transform:rotate(${headingDeg}deg);">
-      <div style="width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:10px solid ${isMoving ? '#14b8a6' : '#f8fafc'};transform:translateY(-1px);"></div>
+    html: `<div style="width:28px;height:28px;border-radius:9999px;background:${bg};border:3px solid ${border};box-shadow:0 3px 12px rgba(0,0,0,0.32);display:flex;align-items:center;justify-content:center;transform:rotate(${headingDeg}deg);">
+      <div style="width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:10px solid ${arrow};transform:translateY(-1px);"></div>
     </div>`,
     iconSize: [28, 28],
     iconAnchor: [14, 14],
@@ -83,19 +113,22 @@ function createStopPinIcon(
   category: string,
   color: string,
   isArriving: boolean,
+  isDark: boolean,
   labelSide: 'right' | 'left' = 'right',
 ) {
   const shortName = name.length > 22 ? `${name.slice(0, 21)}…` : name;
   const ring = isArriving
-    ? `box-shadow:0 0 0 5px ${color}40,0 3px 10px rgba(15,23,42,0.35);`
-    : 'box-shadow:0 3px 10px rgba(15,23,42,0.32);';
-  const badgeHtml = `<div style="width:30px;height:30px;border-radius:9999px;background:${color};color:#ffffff;border:2.5px solid #ffffff;${ring}display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;font-family:ui-sans-serif,system-ui,sans-serif;flex-shrink:0;">${order}</div>`;
+    ? `box-shadow:0 0 0 5px ${color}40,0 3px 10px rgba(0,0,0,0.35);`
+    : 'box-shadow:0 3px 10px rgba(0,0,0,0.3);';
+  const badgeHtml = `<div style="width:30px;height:30px;border-radius:9999px;background:${color};color:#ffffff;border:2.5px solid ${isDark ? '#111419' : '#ffffff'};${ring}display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;font-family:ui-sans-serif,system-ui,sans-serif;flex-shrink:0;">${order}</div>`;
   const labelPos =
     labelSide === 'left'
       ? 'right:36px;top:50%;transform:translateY(-50%);'
       : 'left:36px;top:50%;transform:translateY(-50%);';
-  const labelHtml = `<div style="position:absolute;${labelPos}background:#ffffff;color:#0f172a;border:1.5px solid ${color};border-radius:6px;padding:2px 7px;box-shadow:0 2px 8px rgba(15,23,42,0.18);white-space:nowrap;font-family:ui-sans-serif,system-ui,sans-serif;line-height:1.2;">
-        <div style="font-size:11px;font-weight:700;color:#0f172a;">${escapeHtml(shortName)}</div>
+  const cardBg = isDark ? '#111419' : '#ffffff';
+  const cardText = isDark ? '#f1f5f9' : '#0f172a';
+  const labelHtml = `<div style="position:absolute;${labelPos}background:${cardBg};color:${cardText};border:1.5px solid ${color};border-radius:8px;padding:3px 8px;box-shadow:0 4px 12px rgba(0,0,0,0.18);white-space:nowrap;font-family:ui-sans-serif,system-ui,sans-serif;line-height:1.2;">
+        <div style="font-size:11px;font-weight:700;color:${cardText};">${escapeHtml(shortName)}</div>
         <div style="font-size:9px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;color:${color};">${escapeHtml(category)}</div>
       </div>`;
   return L.divIcon({
@@ -111,8 +144,8 @@ function createDestinationPinIcon(label: string) {
   return L.divIcon({
     className: 'custom-dest-pin',
     html: `<div style="position:relative;display:inline-flex;align-items:center;gap:6px;transform:translate(-14px,-14px);pointer-events:auto;">
-      <div style="width:28px;height:28px;border-radius:9999px;background:#15803d;color:#ffffff;border:2.5px solid #ffffff;box-shadow:0 3px 10px rgba(15,23,42,0.32);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;font-family:ui-sans-serif,system-ui,sans-serif;flex-shrink:0;">B</div>
-      <div style="background:#0f172a;color:#ffffff;border:1.5px solid #15803d;border-radius:6px;padding:2px 7px;box-shadow:0 2px 8px rgba(15,23,42,0.22);white-space:nowrap;font-family:ui-sans-serif,system-ui,sans-serif;font-size:11px;font-weight:600;">${escapeHtml(shortLabel)}</div>
+      <div style="width:28px;height:28px;border-radius:9999px;background:#15803d;color:#ffffff;border:2.5px solid #ffffff;box-shadow:0 3px 10px rgba(0,0,0,0.32);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;font-family:ui-sans-serif,system-ui,sans-serif;flex-shrink:0;">B</div>
+      <div style="background:#0f172a;color:#ffffff;border:1.5px solid #15803d;border-radius:8px;padding:3px 8px;box-shadow:0 4px 12px rgba(0,0,0,0.22);white-space:nowrap;font-family:ui-sans-serif,system-ui,sans-serif;font-size:11px;font-weight:600;">${escapeHtml(shortLabel)}</div>
     </div>`,
     iconSize: [28, 28],
     iconAnchor: [0, 0],
@@ -125,7 +158,12 @@ function formatDistanceLabel(meters: number): string {
 }
 
 export function SpatialMap({
+  theme,
+  onToggleTheme,
   currentPin,
+  customLocations,
+  onAddCustomLocation,
+  onRemoveCustomLocation,
   snapshot,
   activeRoute,
   mapPois,
@@ -136,8 +174,10 @@ export function SpatialMap({
   onDropPin,
   onSendTelemetry,
 }: SpatialMapProps) {
+  const isDark = theme === 'dark';
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
+  const tileLayerRef = useRef<L.TileLayer | null>(null);
   const layersRef = useRef<{
     buildings: L.LayerGroup;
     pois: L.LayerGroup;
@@ -146,13 +186,20 @@ export function SpatialMap({
     rider: L.LayerGroup;
   } | null>(null);
 
+  const [customNameInput, setCustomNameInput] = useState('');
   const [latInput, setLatInput] = useState(currentPin.lat.toFixed(6));
   const [lonInput, setLonInput] = useState(currentPin.lon.toFixed(6));
+  const [customFormOpen, setCustomFormOpen] = useState(false);
+  const [customFormError, setCustomFormError] = useState<string | null>(null);
   const [pinDropMode, setPinDropMode] = useState(false);
   const [showBuildings, setShowBuildings] = useState(true);
   const [showPois, setShowPois] = useState(true);
 
-  // Live ride simulator state along the active decoded polyline.
+  // Floating popover state (keeps map unobstructed by default!)
+  const [locationMenuOpen, setLocationMenuOpen] = useState(false);
+  const [layersPopoverOpen, setLayersPopoverOpen] = useState(false);
+  const [speedPopoverOpen, setSpeedPopoverOpen] = useState(false);
+
   const [simSpeedKph, setSimSpeedKph] = useState(52);
   const [simDistanceM, setSimDistanceM] = useState(0);
   const [isPlayingRide, setIsPlayingRide] = useState(false);
@@ -208,28 +255,30 @@ export function SpatialMap({
     setLonInput(currentPin.lon.toFixed(6));
   }, [currentPin.lat, currentPin.lon]);
 
-  // Reset simulator distance when route polyline changes.
   useEffect(() => {
     setSimDistanceM(0);
     setIsPlayingRide(false);
     setSimPos(null);
   }, [activeRoute?.encoded_polyline6]);
 
-  // Initialize Leaflet 2D map once.
   useEffect(() => {
-    if (!mapContainerRef.current || mapRef.current) return;
+    const el = mapContainerRef.current;
+    if (!el || mapRef.current) return;
 
-    const map = L.map(mapContainerRef.current, {
+    const map = L.map(el, {
       center: [currentPin.lat, currentPin.lon],
       zoom: 15,
-      zoomControl: true,
+      zoomControl: false,
       preferCanvas: false,
     });
 
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    L.control.zoom({ position: 'bottomright' }).addTo(map);
+
+    const tile = L.tileLayer(isDark ? DARK_TILE_URL : LIGHT_TILE_URL, {
       maxZoom: 19,
-      attribution: '&copy; OpenStreetMap contributors',
+      attribution: isDark ? DARK_TILE_ATTR : LIGHT_TILE_ATTR,
     }).addTo(map);
+    tileLayerRef.current = tile;
 
     const buildings = L.layerGroup().addTo(map);
     const pois = L.layerGroup().addTo(map);
@@ -238,7 +287,12 @@ export function SpatialMap({
     const rider = L.layerGroup().addTo(map);
 
     map.on('click', (ev: L.LeafletMouseEvent) => {
-      if (!pinDropModeRef.current) return;
+      if (!pinDropModeRef.current) {
+        setLocationMenuOpen(false);
+        setLayersPopoverOpen(false);
+        setSpeedPopoverOpen(false);
+        return;
+      }
       const { lat, lng } = ev.latlng;
       setPinDropMode(false);
       void onDropPinRef.current(lat, lng, `Dropped Pin (${lat.toFixed(4)}, ${lng.toFixed(4)})`, true);
@@ -247,19 +301,41 @@ export function SpatialMap({
     mapRef.current = map;
     layersRef.current = { buildings, pois, memory: memoryLayer, route, rider };
 
+    const ro = new ResizeObserver(() => {
+      map.invalidateSize({ animate: false });
+    });
+    ro.observe(el);
+
+    const timer = window.setTimeout(() => map.invalidateSize({ animate: false }), 120);
+
     return () => {
+      window.clearTimeout(timer);
+      ro.disconnect();
       map.remove();
       mapRef.current = null;
+      tileLayerRef.current = null;
       layersRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (tileLayerRef.current) {
+      map.removeLayer(tileLayerRef.current);
+    }
+    tileLayerRef.current = L.tileLayer(isDark ? DARK_TILE_URL : LIGHT_TILE_URL, {
+      maxZoom: 19,
+      attribution: isDark ? DARK_TILE_ATTR : LIGHT_TILE_ATTR,
+    }).addTo(map);
+    tileLayerRef.current.bringToBack();
+  }, [isDark]);
 
   const prevPinRef = useRef<{ lat: number; lon: number }>({
     lat: currentPin.lat,
     lon: currentPin.lon,
   });
 
-  // Recenter map only when drop-in pin actually moves (never clobbering initial route fitBounds).
   useEffect(() => {
     const map = mapRef.current;
     const prev = prevPinRef.current;
@@ -272,7 +348,6 @@ export function SpatialMap({
     });
   }, [currentPin.lat, currentPin.lon, isPlayingRide]);
 
-  // Render 2D OSM building footprints.
   useEffect(() => {
     const layers = layersRef.current;
     if (!layers) return;
@@ -281,10 +356,10 @@ export function SpatialMap({
 
     for (const b of mapBuildings) {
       const poly = L.polygon(b.coordinates, {
-        color: '#475569',
+        color: isDark ? '#475569' : '#64748b',
         weight: 1,
-        fillColor: '#94a3b8',
-        fillOpacity: 0.32,
+        fillColor: isDark ? '#334155' : '#94a3b8',
+        fillOpacity: isDark ? 0.35 : 0.25,
       });
       const meta = [
         b.buildingType && b.buildingType !== 'yes' ? `Type: ${b.buildingType}` : null,
@@ -298,9 +373,8 @@ export function SpatialMap({
       );
       poly.addTo(layers.buildings);
     }
-  }, [mapBuildings, showBuildings]);
+  }, [mapBuildings, showBuildings, isDark]);
 
-  // Render nearby OSM POIs ingested into locationd SQLite.
   useEffect(() => {
     const layers = layersRef.current;
     if (!layers) return;
@@ -311,10 +385,10 @@ export function SpatialMap({
       const color = CATEGORY_COLORS[poi.category] ?? '#0f766e';
       const marker = L.circleMarker([poi.lat, poi.lon], {
         radius: poi.category === 'place' ? 4 : 6,
-        color: '#ffffff',
+        color: isDark ? '#090b0e' : '#ffffff',
         weight: 1.5,
         fillColor: color,
-        fillOpacity: 0.9,
+        fillOpacity: 0.92,
       });
       const hours = poi.tags.opening_hours ? `<br/>Hours: ${escapeHtml(poi.tags.opening_hours)}` : '';
       marker.bindPopup(
@@ -322,9 +396,8 @@ export function SpatialMap({
       );
       marker.addTo(layers.pois);
     }
-  }, [mapPois, showPois]);
+  }, [mapPois, showPois, isDark]);
 
-  // Render Private Overlay entries (personal places & avoid rules).
   useEffect(() => {
     const layers = layersRef.current;
     if (!layers) return;
@@ -340,7 +413,7 @@ export function SpatialMap({
           weight: 2,
           dashArray: '4 4',
           fillColor: '#dc2626',
-          fillOpacity: 0.14,
+          fillOpacity: isDark ? 0.2 : 0.14,
         })
           .bindPopup(
             `<div style="font-size:12px"><strong>Avoid: ${escapeHtml(entry.target_label)}</strong><br/>Tags: ${escapeHtml(entry.tags.join(', ') || 'manual')}<br/>${escapeHtml(entry.note)}</div>`,
@@ -349,7 +422,7 @@ export function SpatialMap({
       } else {
         L.circleMarker([entry.lat, entry.lon], {
           radius: 7,
-          color: '#0f172a',
+          color: isDark ? '#f1f5f9' : '#0f172a',
           weight: 2,
           fillColor: '#f59e0b',
           fillOpacity: 0.95,
@@ -360,9 +433,8 @@ export function SpatialMap({
           .addTo(layers.memory);
       }
     }
-  }, [memory]);
+  }, [memory, isDark]);
 
-  // Render active decoded precision-6 route + turn maneuver points + scheduled stops + destination.
   const routePolyline = activeRoute?.encoded_polyline6 ?? '';
   const maneuversKey = useMemo(
     () =>
@@ -392,9 +464,9 @@ export function SpatialMap({
     if (decodedRoute.length >= 2) {
       const latlngs = decodedRoute.map((p) => [p.lat, p.lon] as [number, number]);
       const line = L.polyline(latlngs, {
-        color: '#0f766e',
+        color: isDark ? '#14b8a6' : '#0f766e',
         weight: 5,
-        opacity: 0.88,
+        opacity: 0.92,
       }).addTo(layers.route);
 
       for (const m of activeRoute?.maneuvers ?? []) {
@@ -404,9 +476,9 @@ export function SpatialMap({
           : '';
         L.circleMarker([m.lat, m.lon], {
           radius: 5,
-          color: '#0f172a',
+          color: isDark ? '#090b0e' : '#0f172a',
           weight: 1.5,
-          fillColor: m.direction === 'arrive' ? '#16a34a' : '#f8fafc',
+          fillColor: m.direction === 'arrive' ? '#16a34a' : isDark ? '#f1f5f9' : '#f8fafc',
           fillOpacity: 1,
         })
           .bindPopup(
@@ -417,7 +489,6 @@ export function SpatialMap({
 
       const bounds = line.getBounds();
 
-      // Render Destination marker at end of decoded polyline.
       const endPt = decodedRoute[decodedRoute.length - 1];
       L.marker([endPt.lat, endPt.lon], {
         icon: createDestinationPinIcon(destinationLabel),
@@ -428,7 +499,6 @@ export function SpatialMap({
         )
         .addTo(layers.route);
 
-      // Render numbered scheduled stop markers (e.g. Pharmacy, Flower Shop) prominently above route & POIs.
       const stopsList = activeRoute?.selected_stops ?? [];
       for (let i = 0; i < stopsList.length; i++) {
         const stop = stopsList[i];
@@ -436,7 +506,6 @@ export function SpatialMap({
         const isArriving =
           activeNextStopOrder === stop.order &&
           (activeNextStopStage === 'arrived' || (snapshot.next_stop?.distance_m ?? 999) <= 250);
-        // If another stop is within 350 m, place odd stops' labels to the left so both cards stay legible.
         const hasNearbyStop = stopsList.some(
           (other, j) =>
             j !== i &&
@@ -456,6 +525,7 @@ export function SpatialMap({
             stop.category,
             color,
             isArriving,
+            isDark,
             labelSide,
           ),
           zIndexOffset: isArriving ? 800 : 750,
@@ -470,10 +540,9 @@ export function SpatialMap({
       }
 
       routeBoundsRef.current = bounds;
-      // Only auto-fit bounds once when a brand-new route polyline arrives so user zoom/pan is never reset.
       if (routePolyline && lastFittedPolylineRef.current !== routePolyline) {
         lastFittedPolylineRef.current = routePolyline;
-        map.fitBounds(bounds, { padding: [44, 44], maxZoom: 16 });
+        map.fitBounds(bounds, { padding: [70, 70], maxZoom: 16 });
       }
     } else {
       routeBoundsRef.current = null;
@@ -487,9 +556,9 @@ export function SpatialMap({
     destinationLabel,
     activeNextStopOrder,
     activeNextStopStage,
+    isDark,
   ]);
 
-  // Render draggable current drop-in pin / live rider position.
   useEffect(() => {
     const layers = layersRef.current;
     if (!layers) return;
@@ -501,7 +570,7 @@ export function SpatialMap({
     const moving = snapshot.motion_state !== 'STATIONARY';
 
     const marker = L.marker([posLat, posLon], {
-      icon: createPinIcon(heading, moving),
+      icon: createPinIcon(heading, moving, isDark),
       draggable: !isPlayingRide,
       title: 'Current Location Pin (drag to relocate)',
     });
@@ -526,6 +595,7 @@ export function SpatialMap({
     snapshot.motion_state,
     simPos,
     isPlayingRide,
+    isDark,
   ]);
 
   const stepRideForward = async (stepMeters: number) => {
@@ -547,7 +617,6 @@ export function SpatialMap({
     }
   };
 
-  // Interval driver for live ride playback.
   useEffect(() => {
     if (!isPlayingRide || decodedRoute.length < 2) return;
     const stepPerTickM = Math.max(40, (simSpeedKph / 3.6) * 4);
@@ -577,306 +646,471 @@ export function SpatialMap({
 
   const handleCoordinateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const lat = Number(latInput);
-    const lon = Number(lonInput);
-    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
-    await onDropPin(lat, lon, `Custom (${lat.toFixed(4)}, ${lon.toFixed(4)})`, true);
+    const lat = Number(latInput.trim());
+    const lon = Number(lonInput.trim());
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+      setCustomFormError('Enter a valid latitude between -90 and 90.');
+      return;
+    }
+    if (!Number.isFinite(lon) || lon < -180 || lon > 180) {
+      setCustomFormError('Enter a valid longitude between -180 and 180.');
+      return;
+    }
+    const label = customNameInput.trim() || `Custom (${lat.toFixed(4)}, ${lon.toFixed(4)})`;
+    setCustomFormError(null);
+    onAddCustomLocation({
+      id: `custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      label,
+      lat,
+      lon,
+    });
+    setCustomNameInput('');
+    setCustomFormOpen(false);
+    setLocationMenuOpen(false);
+    await onDropPin(lat, lon, label, true);
   };
 
   const nextTurn = snapshot.next_turn;
   const nextStop = snapshot.next_stop;
   const scheduledStops = activeRoute?.selected_stops ?? [];
+  const progressPct =
+    routeTotalMeters > 0 ? Math.min(100, Math.round((simDistanceM / routeTotalMeters) * 100)) : 0;
 
   return (
     <section
-      aria-label="Interactive 2D Spatial Map and Location Controls"
-      className="flex flex-col bg-white border border-slate-200 rounded-lg overflow-hidden"
+      aria-label="Full-bleed interactive spatial map"
+      className="relative flex-1 w-full h-full min-h-[520px] overflow-hidden bg-[var(--map-bg)]"
     >
-      {/* Coordinates & Pin Drop-In Toolbar */}
-      <div className="p-4 border-b border-slate-200 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-sm font-semibold text-slate-900">
-              Live 2D OpenStreetMap View & Drop-In Location
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              {mapPois.length} local SQLite POIs · {mapBuildings.length} 2D building footprints ·{' '}
-              <span className="font-mono">{currentPin.lat.toFixed(5)}, {currentPin.lon.toFixed(5)}</span>
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setPinDropMode((v) => !v)}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                pinDropMode
-                  ? 'bg-teal-700 text-white border-teal-700'
-                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-              }`}
-            >
-              <MapPin className="w-3.5 h-3.5" />
-              {pinDropMode ? 'Click Map to Drop Pin' : 'Drop Pin on Map'}
-            </button>
-            <button
-              type="button"
-              disabled={isSyncingPin}
-              onClick={() => void onDropPin(currentPin.lat, currentPin.lon, currentPin.label, true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isSyncingPin ? 'animate-spin' : ''}`} />
-              Sync OSM Buildings
-            </button>
-          </div>
-        </div>
+      {/* Full-Bleed Map Canvas */}
+      <div
+        ref={mapContainerRef}
+        data-testid="spatial-map-canvas"
+        className={`absolute inset-0 ${pinDropMode ? 'cursor-crosshair' : ''}`}
+      />
 
-        <form onSubmit={handleCoordinateSubmit} className="flex flex-wrap items-end gap-2">
-          <label className="flex flex-col gap-1 text-xs text-slate-600">
-            <span>Latitude</span>
-            <input
-              type="text"
-              value={latInput}
-              onChange={(e) => setLatInput(e.target.value)}
-              aria-label="Latitude"
-              className="w-32 px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600"
-            />
-          </label>
-          <label className="flex flex-col gap-1 text-xs text-slate-600">
-            <span>Longitude</span>
-            <input
-              type="text"
-              value={lonInput}
-              onChange={(e) => setLonInput(e.target.value)}
-              aria-label="Longitude"
-              className="w-32 px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600"
-            />
-          </label>
-          <button
-            type="submit"
-            disabled={isSyncingPin}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
-          >
-            <Crosshair className="w-3.5 h-3.5" />
-            {isSyncingPin ? 'Syncing...' : 'Set Coordinates'}
-          </button>
-
-          <div className="flex flex-wrap items-center gap-1 ml-auto">
-            {QUICK_LOCATIONS.map((loc) => (
-              <button
-                key={loc.label}
-                type="button"
-                onClick={() => void onDropPin(loc.lat, loc.lon, loc.label, true)}
-                className="px-2 py-1 text-xs text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded transition-colors whitespace-nowrap shrink-0"
-              >
-                {loc.label}
-              </button>
-            ))}
-          </div>
-        </form>
-      </div>
-
-      {/* Turn-Ahead Speed-Adaptive Deceleration HUD Strip */}
-      {nextTurn && (
-        <div
-          className={`px-4 py-3 border-b flex flex-wrap items-center justify-between gap-3 ${
-            nextTurn.should_slow_down
-              ? 'bg-amber-50 border-amber-200 text-amber-950'
-              : 'bg-slate-900 border-slate-800 text-white'
-          }`}
-        >
-          <div className="flex items-center gap-3 min-w-0">
-            <Navigation className="w-5 h-5 shrink-0" />
-            <div className="min-w-0">
-              <div className="text-sm font-semibold truncate">
-                {nextTurn.instruction}
-                {nextTurn.then_direction ? ` · then ${nextTurn.then_direction.replace('_', ' ')}` : ''}
-              </div>
-              <div className="text-xs opacity-85 mt-0.5">
-                {nextTurn.deceleration_advisory || `Stage: ${nextTurn.stage.replace('_', ' ')}`}
-                {nextTurn.wet_road_margin ? ' · Wet-road braking margin active' : ''}
-              </div>
-            </div>
-          </div>
-          <div className="flex items-center gap-4 text-xs font-mono tabular-nums shrink-0">
-            <div>
-              <span className="opacity-70">Ahead </span>
-              <span className="font-semibold">{Math.round(nextTurn.distance_m)} m</span>
-            </div>
-            {nextTurn.recommended_speed_kph && (
-              <div>
-                <span className="opacity-70">Safe Turn </span>
-                <span className="font-semibold">{Math.round(nextTurn.recommended_speed_kph)} km/h</span>
-              </div>
-            )}
-            <div>
-              <span className="opacity-70">Brake </span>
-              <span className="font-semibold">{Math.round(nextTurn.braking_distance_m)} m</span>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Live Scheduled Stop Arrival Banner (e.g. Pharmacy, Flower Shop) */}
-      {nextStop && (
-        <div
-          data-testid="next-stop-hud"
-          className={`px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-3 ${
-            nextStop.stage === 'arrived' || nextStop.distance_m <= 65
-              ? 'bg-emerald-700 border-emerald-800 text-white'
-              : nextStop.distance_m <= 350
-                ? 'bg-rose-50 border-rose-200 text-rose-950'
-                : 'bg-teal-50/70 border-teal-200 text-teal-950'
-          }`}
-        >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <Flag className="w-4 h-4 shrink-0" />
-            <div className="min-w-0">
-              <div className="text-xs font-semibold truncate">
-                {nextStop.stage === 'arrived' || nextStop.distance_m <= 65
-                  ? `Arrived at Stop ${nextStop.order}/${nextStop.total_stops}: ${nextStop.name}`
-                  : nextStop.distance_m <= 350
-                    ? `Approaching Stop ${nextStop.order}/${nextStop.total_stops}: ${nextStop.name}`
-                    : `Next Stop (${nextStop.order}/${nextStop.total_stops}): ${nextStop.name}`}
-                <span className="ml-1.5 opacity-75 font-normal uppercase text-[10px]">
-                  {nextStop.category}
-                </span>
-              </div>
-            </div>
-          </div>
-          <div className="flex items-center gap-3 text-xs font-mono tabular-nums shrink-0">
-            <span className="font-semibold">
-              {nextStop.stage === 'arrived' || nextStop.distance_m <= 65
-                ? `Right here (${Math.round(nextStop.distance_m)} m)`
-                : `${formatDistanceLabel(nextStop.distance_m)} ahead`}
-            </span>
-            {nextStop.distance_m > 65 && (
-              <span className="opacity-75">~{Math.max(1, Math.round(nextStop.eta_s))} s</span>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Leaflet 2D Map Container */}
-      <div className="relative h-[440px] w-full">
-        <div
-          ref={mapContainerRef}
-          data-testid="spatial-map-canvas"
-          className={`h-full w-full ${pinDropMode ? 'cursor-crosshair' : ''}`}
-        />
-        <div className="absolute top-3 right-3 z-[1000] flex items-center gap-1.5">
+      {/* TOP-LEFT FLOATING LOCATION BAR (Clean, single compact dock over the map!) */}
+      <div className="absolute top-4 left-4 z-[1000] flex flex-col items-start gap-2 max-w-[calc(100%-5rem)]">
+        <div className="flex items-center gap-1 p-1 rounded-xl bg-[var(--surface)]/95 backdrop-blur-md border border-[var(--border-hairline)] shadow-[0_8px_28px_rgba(0,0,0,0.10)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.45)]">
+          {/* Active Location Switcher */}
           <button
             type="button"
             onClick={() => {
-              const map = mapRef.current;
-              if (!map) return;
-              const lat = simPos?.lat ?? snapshot.lat ?? currentPin.lat;
-              const lon = simPos?.lon ?? snapshot.lon ?? currentPin.lon;
-              map.setView([lat, lon], 16, { animate: true });
+              setLocationMenuOpen((v) => !v);
+              setLayersPopoverOpen(false);
+              setSpeedPopoverOpen(false);
             }}
-            className="px-2.5 py-1.5 text-xs font-medium bg-white/95 text-slate-800 border border-slate-300 rounded-md shadow-sm hover:bg-slate-50"
+            className="flex items-center gap-2 px-3 py-1.5 rounded-lg hover:bg-[var(--surface-subtle)] transition-colors text-left max-w-[240px]"
           >
-            Center on Me
+            <MapPin className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
+            <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
+              {snapshot.locality || currentPin.label}
+            </span>
+            <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
           </button>
-          {decodedRoute.length >= 2 && (
-            <button
-              type="button"
-              onClick={() => {
-                const map = mapRef.current;
-                if (!map || !routeBoundsRef.current) return;
-                map.fitBounds(routeBoundsRef.current, { padding: [36, 36], maxZoom: 16 });
-              }}
-              className="px-2.5 py-1.5 text-xs font-medium bg-white/95 text-slate-800 border border-slate-300 rounded-md shadow-sm hover:bg-slate-50"
-            >
-              Fit Route
-            </button>
-          )}
+
+          <div className="h-5 w-px bg-[var(--border-hairline)] mx-0.5" aria-hidden="true" />
+
+          {/* Pin Drop Mode Button */}
+          <button
+            type="button"
+            onClick={() => {
+              setPinDropMode((v) => !v);
+              setLocationMenuOpen(false);
+              setLayersPopoverOpen(false);
+            }}
+            title="Click map to place location pin"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              pinDropMode
+                ? 'bg-teal-700 text-white dark:bg-teal-500 dark:text-slate-950'
+                : 'text-[var(--text-primary)] hover:bg-[var(--surface-subtle)]'
+            }`}
+          >
+            <Crosshair className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">{pinDropMode ? 'Cancel Pin' : 'Drop Pin'}</span>
+          </button>
+
+          {/* Layers Popover Button */}
+          <button
+            type="button"
+            onClick={() => {
+              setLayersPopoverOpen((v) => !v);
+              setLocationMenuOpen(false);
+              setSpeedPopoverOpen(false);
+            }}
+            title="Map layers"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              layersPopoverOpen
+                ? 'bg-[var(--surface-subtle)] text-[var(--text-primary)]'
+                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)]'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Layers</span>
+          </button>
         </div>
-        {pinDropMode && (
-          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[1000] px-3 py-1.5 bg-slate-900 text-white text-xs font-medium rounded-md shadow-sm">
-            Click anywhere on the 2D map to drop your current location pin
+
+        {/* Location Preset & Custom Pins Dropdown */}
+        {locationMenuOpen && (
+          <div className="w-72 sm:w-80 max-h-[70vh] overflow-y-auto rounded-xl bg-[var(--surface)]/98 backdrop-blur-md border border-[var(--border-hairline)] shadow-[0_12px_32px_rgba(0,0,0,0.14)] dark:shadow-[0_12px_32px_rgba(0,0,0,0.55)] p-1.5 space-y-1">
+            {customLocations.length > 0 && (
+              <div className="space-y-0.5 pb-1 border-b border-[var(--border-hairline)]">
+                <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--text-muted)]">
+                  Custom pins (this session)
+                </div>
+                {customLocations.map((loc) => {
+                  const isActive =
+                    Math.abs(currentPin.lat - loc.lat) < 1e-4 &&
+                    Math.abs(currentPin.lon - loc.lon) < 1e-4;
+                  return (
+                    <div
+                      key={loc.id}
+                      className={`group flex items-center gap-1 rounded-lg transition-colors ${
+                        isActive ? 'bg-[var(--surface-subtle)]' : 'hover:bg-[var(--surface-subtle)]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLocationMenuOpen(false);
+                          setCustomFormOpen(false);
+                          void onDropPin(loc.lat, loc.lon, loc.label, true);
+                        }}
+                        className="flex-1 min-w-0 flex items-center justify-between gap-2 px-2.5 py-2 text-left text-xs text-[var(--text-primary)]"
+                      >
+                        <span className="font-medium truncate flex items-center gap-1.5">
+                          <MapPin className="w-3 h-3 text-teal-700 dark:text-teal-400 shrink-0" />
+                          <span className="truncate">{loc.label}</span>
+                        </span>
+                        <span className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums shrink-0">
+                          {loc.lat.toFixed(4)}, {loc.lon.toFixed(4)}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRemoveCustomLocation(loc.id);
+                        }}
+                        title={`Remove ${loc.label}`}
+                        aria-label={`Remove ${loc.label}`}
+                        className="p-1.5 mr-1 rounded-md text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 opacity-70 hover:opacity-100 transition-colors shrink-0"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="space-y-0.5">
+              <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--text-muted)]">
+                Saved cities
+              </div>
+              {QUICK_LOCATIONS.map((loc) => {
+                const isActive =
+                  Math.abs(currentPin.lat - loc.lat) < 1e-4 &&
+                  Math.abs(currentPin.lon - loc.lon) < 1e-4;
+                return (
+                  <button
+                    key={loc.label}
+                    type="button"
+                    onClick={() => {
+                      setLocationMenuOpen(false);
+                      setCustomFormOpen(false);
+                      void onDropPin(loc.lat, loc.lon, loc.label, true);
+                    }}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-xs text-[var(--text-primary)] transition-colors ${
+                      isActive ? 'bg-[var(--surface-subtle)]' : 'hover:bg-[var(--surface-subtle)]'
+                    }`}
+                  >
+                    <span className="font-medium">{loc.label}</span>
+                    <span className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                      {loc.lat.toFixed(2)}, {loc.lon.toFixed(2)}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="pt-1 border-t border-[var(--border-hairline)]">
+              {!customFormOpen ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomFormError(null);
+                    setCustomFormOpen(true);
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs font-medium text-teal-700 dark:text-teal-400 hover:bg-[var(--surface-subtle)] transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5 shrink-0" />
+                  <span>Custom location</span>
+                </button>
+              ) : (
+                <form
+                  onSubmit={handleCoordinateSubmit}
+                  className="p-2.5 space-y-2.5 bg-[var(--surface-subtle)]/70 rounded-lg"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-[var(--text-primary)]">
+                      Add custom location
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomFormOpen(false);
+                        setCustomFormError(null);
+                      }}
+                      className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      aria-label="Cancel custom location"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <label className="block space-y-1 text-[11px] text-[var(--text-muted)]">
+                    <span>Name (optional)</span>
+                    <input
+                      type="text"
+                      value={customNameInput}
+                      onChange={(e) => setCustomNameInput(e.target.value)}
+                      placeholder="e.g. Home, Office, Camp"
+                      aria-label="Custom location name"
+                      className="w-full px-2 py-1.5 text-xs bg-[var(--surface)] border border-[var(--border-hairline)] rounded-md text-[var(--text-primary)] placeholder:text-[var(--text-muted)]/70"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="space-y-1 text-[11px] text-[var(--text-muted)]">
+                      <span>Latitude</span>
+                      <input
+                        type="text"
+                        value={latInput}
+                        onChange={(e) => {
+                          setLatInput(e.target.value);
+                          setCustomFormError(null);
+                        }}
+                        aria-label="Latitude"
+                        className="w-full px-2 py-1.5 text-xs font-mono bg-[var(--surface)] border border-[var(--border-hairline)] rounded-md text-[var(--text-primary)]"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[11px] text-[var(--text-muted)]">
+                      <span>Longitude</span>
+                      <input
+                        type="text"
+                        value={lonInput}
+                        onChange={(e) => {
+                          setLonInput(e.target.value);
+                          setCustomFormError(null);
+                        }}
+                        aria-label="Longitude"
+                        className="w-full px-2 py-1.5 text-xs font-mono bg-[var(--surface)] border border-[var(--border-hairline)] rounded-md text-[var(--text-primary)]"
+                      />
+                    </label>
+                  </div>
+
+                  {customFormError && (
+                    <p className="text-[11px] text-red-700 dark:text-red-400">{customFormError}</p>
+                  )}
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={isSyncingPin}
+                      className="flex-1 py-1.5 text-xs font-medium rounded-md bg-slate-900 text-white hover:bg-slate-800 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400 disabled:opacity-50"
+                    >
+                      Add &amp; pin
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomFormOpen(false);
+                        setCustomFormError(null);
+                      }}
+                      className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--surface)] text-[var(--text-primary)] hover:bg-[var(--canvas)]"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Map Layers Popover */}
+        {layersPopoverOpen && (
+          <div className="w-64 rounded-xl bg-[var(--surface)]/98 backdrop-blur-md border border-[var(--border-hairline)] shadow-[0_12px_32px_rgba(0,0,0,0.14)] dark:shadow-[0_12px_32px_rgba(0,0,0,0.55)] p-4 space-y-3.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-[var(--text-primary)]">Map layers</span>
+              <button
+                type="button"
+                onClick={() => setLayersPopoverOpen(false)}
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                aria-label="Close layers panel"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5 text-xs">
+              <label className="flex items-center justify-between cursor-pointer text-[var(--text-primary)]">
+                <span>2D Building Footprints</span>
+                <input
+                  type="checkbox"
+                  checked={showBuildings}
+                  onChange={(e) => setShowBuildings(e.target.checked)}
+                  className="accent-teal-700 dark:accent-teal-500"
+                />
+              </label>
+              <label className="flex items-center justify-between cursor-pointer text-[var(--text-primary)]">
+                <span>Local SQLite POIs ({mapPois.length})</span>
+                <input
+                  type="checkbox"
+                  checked={showPois}
+                  onChange={(e) => setShowPois(e.target.checked)}
+                  className="accent-teal-700 dark:accent-teal-500"
+                />
+              </label>
+            </div>
+
+            <div className="pt-2.5 border-t border-[var(--border-hairline)] space-y-2">
+              <button
+                type="button"
+                disabled={isSyncingPin}
+                onClick={() =>
+                  void onDropPin(currentPin.lat, currentPin.lon, currentPin.label, true)
+                }
+                className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-primary)] hover:bg-[var(--canvas)] disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${isSyncingPin ? 'animate-spin' : ''}`} />
+                Sync nearby map data
+              </button>
+              {lastOsmNote && (
+                <p className="text-[11px] text-[var(--text-muted)] leading-snug">{lastOsmNote}</p>
+              )}
+            </div>
           </div>
         )}
       </div>
 
-      {/* Map Layer Toggles + Live Ride Simulator Controls */}
-      <div className="p-4 border-t border-slate-200 bg-slate-50/70 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
-          <div className="flex items-center gap-4">
-            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={showBuildings}
-                onChange={(e) => setShowBuildings(e.target.checked)}
-                className="rounded border-slate-300 text-teal-700"
-              />
-              <span>2D Building Footprints ({mapBuildings.length})</span>
-            </label>
-            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={showPois}
-                onChange={(e) => setShowPois(e.target.checked)}
-                className="rounded border-slate-300 text-teal-700"
-              />
-              <span>SQLite OSM POIs ({mapPois.length})</span>
-            </label>
-          </div>
-          <span className="text-slate-500 truncate max-w-md">{lastOsmNote}</span>
+      {/* Pin Drop Helper Banner */}
+      {pinDropMode && (
+        <div className="absolute top-16 left-1/2 -translate-x-1/2 z-[1000] px-4 py-2 rounded-full bg-slate-900 text-white dark:bg-teal-500 dark:text-slate-950 text-xs font-medium shadow-lg">
+          Click anywhere on the map to relocate your pin
         </div>
+      )}
 
-        {/* Live Telemetry Simulator for Active Guided Route */}
-        <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={decodedRoute.length < 2}
-              onClick={() => setIsPlayingRide((v) => !v)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-teal-700 rounded-md hover:bg-teal-800 disabled:opacity-40 whitespace-nowrap shrink-0"
+      {/* TOP-RIGHT FLOATING TURN & STOP ADVISORY (Only when active route guidance exists!) */}
+      {(nextTurn || nextStop) && (
+        <div className="absolute top-4 right-4 z-[1000] w-[300px] sm:w-[330px] max-w-[calc(100%-2rem)] space-y-2 pointer-events-none">
+          {nextTurn && (
+            <div
+              className={`rounded-xl p-3.5 shadow-[0_10px_30px_rgba(0,0,0,0.22)] border ${
+                nextTurn.should_slow_down
+                  ? 'bg-amber-500 text-slate-950 border-amber-400'
+                  : 'bg-slate-950/95 text-white border-slate-800'
+              }`}
             >
-              {isPlayingRide ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-              {isPlayingRide ? 'Pause Ride' : 'Simulate Ride'}
-            </button>
-            <button
-              type="button"
-              disabled={decodedRoute.length < 2}
-              onClick={() => void stepRideForward(140)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap shrink-0"
-            >
-              <StepForward className="w-3.5 h-3.5" />
-              Step 140 m
-            </button>
-          </div>
+              <div className="flex items-start gap-2.5">
+                <Navigation className="w-4 h-4 mt-0.5 shrink-0" />
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-semibold leading-snug">
+                    {nextTurn.instruction}
+                    {nextTurn.then_direction
+                      ? ` · then ${nextTurn.then_direction.replace('_', ' ')}`
+                      : ''}
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-2.5 text-[11px] font-mono tabular-nums opacity-85">
+                    <span>{Math.round(nextTurn.distance_m)} m</span>
+                    {nextTurn.recommended_speed_kph && (
+                      <span>Safe {Math.round(nextTurn.recommended_speed_kph)} km/h</span>
+                    )}
+                    <span>Brake {Math.round(nextTurn.braking_distance_m)} m</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
-          <div className="flex items-center gap-3 text-xs text-slate-700">
-            <label className="flex items-center gap-2">
-              <span className="whitespace-nowrap">Ride Speed</span>
-              <input
-                type="range"
-                min={15}
-                max={75}
-                step={5}
-                value={simSpeedKph}
-                onChange={(e) => setSimSpeedKph(Number(e.target.value))}
-                className="w-24 accent-teal-700"
-              />
-              <span className="font-mono font-medium w-14 tabular-nums">{simSpeedKph} km/h</span>
-            </label>
-            <span className="text-slate-400">·</span>
-            <span className="font-mono tabular-nums text-slate-600">
-              {decodedRoute.length >= 2
-                ? `${Math.round(simDistanceM)} / ${Math.round(routeTotalMeters)} m`
-                : 'Ask agent for a route to simulate turns'}
-            </span>
-          </div>
+          {nextStop && (
+            <div
+              data-testid="next-stop-hud"
+              className={`rounded-xl px-3.5 py-2.5 shadow-lg border flex items-center justify-between gap-2 text-xs ${
+                nextStop.stage === 'arrived' || nextStop.distance_m <= 65
+                  ? 'bg-emerald-700 text-white border-emerald-600'
+                  : 'bg-[var(--surface)]/95 text-[var(--text-primary)] border-[var(--border-hairline)]'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Flag className="w-3.5 h-3.5 shrink-0" />
+                <span className="font-semibold truncate">
+                  {nextStop.stage === 'arrived' || nextStop.distance_m <= 65
+                    ? `Arrived: ${nextStop.name}`
+                    : `Stop ${nextStop.order}: ${nextStop.name}`}
+                </span>
+              </div>
+              <span className="font-mono tabular-nums shrink-0 opacity-85">
+                {formatDistanceLabel(nextStop.distance_m)}
+              </span>
+            </div>
+          )}
         </div>
-        {/* Scheduled Stops Bar: click to locate on map or jump simulator near stop */}
+      )}
+
+      {/* RIGHT-EDGE FLOATING MAP UTILITIES (Center, Fit Route, Light/Black Theme) */}
+      <div className="absolute right-4 bottom-24 z-[1000] flex flex-col gap-1.5">
+        <button
+          type="button"
+          onClick={() => {
+            const map = mapRef.current;
+            if (!map) return;
+            const lat = simPos?.lat ?? snapshot.lat ?? currentPin.lat;
+            const lon = simPos?.lon ?? snapshot.lon ?? currentPin.lon;
+            map.setView([lat, lon], 16, { animate: true });
+          }}
+          title="Center map on current pin"
+          aria-label="Center map on current pin"
+          className="w-9 h-9 rounded-lg bg-[var(--surface)]/95 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] shadow-md flex items-center justify-center transition-colors"
+        >
+          <LocateFixed className="w-4 h-4" />
+        </button>
+
+        {decodedRoute.length >= 2 && (
+          <button
+            type="button"
+            onClick={() => {
+              const map = mapRef.current;
+              if (!map || !routeBoundsRef.current) return;
+              map.fitBounds(routeBoundsRef.current, { padding: [60, 60], maxZoom: 16 });
+            }}
+            title="Fit active route in view"
+            aria-label="Fit active route in view"
+            className="w-9 h-9 rounded-lg bg-[var(--surface)]/95 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] shadow-md flex items-center justify-center transition-colors"
+          >
+            <Maximize2 className="w-4 h-4" />
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          title={theme === 'dark' ? 'Switch to Light theme' : 'Switch to Black theme'}
+          aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to black theme'}
+          className="w-9 h-9 rounded-lg bg-[var(--surface)]/95 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] shadow-md flex items-center justify-center transition-colors"
+        >
+          {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+        </button>
+      </div>
+
+      {/* BOTTOM-LEFT FLOATING TELEMETRY DOCK + OPTIONAL ROUTE STOPS */}
+      <div className="absolute bottom-4 left-4 z-[1000] flex flex-col items-start gap-2 max-w-[calc(100%-5rem)]">
+        {/* Route Stops Strip (only when stops exist) */}
         {scheduledStops.length > 0 && (
           <div
             data-testid="scheduled-stops-bar"
-            className="pt-3 border-t border-slate-200 flex flex-wrap items-center gap-2"
+            className="flex flex-wrap items-center gap-1.5"
           >
-            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mr-1">
-              Route Stops
-            </span>
             {scheduledStops.map((stop) => {
               const color = CATEGORY_COLORS[stop.category] ?? '#7c3aed';
               const isCurrent = nextStop?.order === stop.order;
@@ -892,14 +1126,12 @@ export function SpatialMap({
               return (
                 <div
                   key={`${stop.order}-${stop.osm_id}`}
-                  className={`inline-flex items-center rounded-md border text-xs overflow-hidden ${
+                  className={`inline-flex items-center rounded-lg border text-xs shadow-md backdrop-blur-md overflow-hidden ${
                     isArrived
-                      ? 'bg-emerald-50 border-emerald-400 text-emerald-950'
+                      ? 'bg-emerald-700 text-white border-emerald-600'
                       : isApproaching
-                        ? 'bg-rose-50 border-rose-300 text-rose-950'
-                        : isPassed
-                          ? 'bg-slate-100 border-slate-200 text-slate-500'
-                          : 'bg-white border-slate-300 text-slate-800'
+                        ? 'bg-rose-50/95 border-rose-300 text-rose-950 dark:bg-rose-950/90 dark:border-rose-700 dark:text-rose-100'
+                        : 'bg-[var(--surface)]/95 border-[var(--border-hairline)] text-[var(--text-primary)]'
                   }`}
                 >
                   <button
@@ -910,8 +1142,7 @@ export function SpatialMap({
                       map.setView([stop.lat, stop.lon], 17, { animate: true });
                       stopMarkersRef.current.get(stop.order)?.openPopup();
                     }}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 hover:bg-slate-50/80 transition-colors"
-                    title={`Focus Stop ${stop.order}: ${stop.name} on map`}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 hover:opacity-85 transition-opacity"
                   >
                     <span
                       className="w-4 h-4 rounded-full text-[10px] font-bold text-white inline-flex items-center justify-center shrink-0"
@@ -919,27 +1150,17 @@ export function SpatialMap({
                     >
                       {isPassed ? <CheckCircle2 className="w-3 h-3" /> : stop.order}
                     </span>
-                    <span className={`font-medium ${isPassed ? 'line-through' : ''}`}>
+                    <span className={`font-medium truncate max-w-[140px] ${isPassed ? 'line-through opacity-70' : ''}`}>
                       {stop.name}
                     </span>
-                    <span className="text-[10px] text-slate-500">({stop.category})</span>
-                    {isArrived && (
-                      <span className="text-[10px] font-semibold text-emerald-700">· Arrived</span>
-                    )}
-                    {isApproaching && nextStop && (
-                      <span className="text-[10px] font-semibold text-rose-700">
-                        · {Math.round(nextStop.distance_m)} m
-                      </span>
-                    )}
                   </button>
                   {typeof alongM === 'number' && !isPassed && (
                     <button
                       type="button"
                       onClick={() => void jumpRideToDistance(Math.max(0, alongM - 180))}
-                      className="px-2 py-1 border-l border-slate-200 text-[11px] font-medium text-teal-700 hover:bg-teal-50 transition-colors whitespace-nowrap"
-                      title={`Move drive simulator 180 m before ${stop.name}`}
+                      className="px-2 py-1.5 border-l border-[var(--border-hairline)] text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:bg-[var(--surface-subtle)] transition-colors whitespace-nowrap"
                     >
-                      Test Arrival
+                      Jump
                     </button>
                   )}
                 </div>
@@ -947,6 +1168,91 @@ export function SpatialMap({
             })}
           </div>
         )}
+
+        {/* Speed Slider Popover */}
+        {speedPopoverOpen && (
+          <div className="rounded-xl bg-[var(--surface)]/98 backdrop-blur-md border border-[var(--border-hairline)] shadow-xl px-4 py-3 flex items-center gap-3 text-xs">
+            <span className="text-[var(--text-muted)] whitespace-nowrap">Telemetry speed</span>
+            <input
+              type="range"
+              min={15}
+              max={75}
+              step={5}
+              value={simSpeedKph}
+              onChange={(e) => setSimSpeedKph(Number(e.target.value))}
+              className="w-28 accent-teal-700 dark:accent-teal-500"
+            />
+            <span className="font-mono font-semibold tabular-nums text-[var(--text-primary)] w-14 text-right">
+              {simSpeedKph} km/h
+            </span>
+          </div>
+        )}
+
+        {/* Sleek Single-Row Floating Telemetry Bar */}
+        <div className="flex flex-wrap items-center gap-1.5 p-1.5 rounded-xl bg-[var(--surface)]/95 backdrop-blur-md border border-[var(--border-hairline)] shadow-[0_8px_28px_rgba(0,0,0,0.12)] dark:shadow-[0_10px_32px_rgba(0,0,0,0.5)]">
+          <button
+            type="button"
+            disabled={decodedRoute.length < 2}
+            onClick={() => setIsPlayingRide((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-teal-700 text-white hover:bg-teal-800 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+          >
+            {isPlayingRide ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+            {isPlayingRide ? 'Pause' : 'Simulate GPS'}
+          </button>
+
+          <button
+            type="button"
+            disabled={decodedRoute.length < 2}
+            onClick={() => void stepRideForward(140)}
+            title="Step forward 140 m along route"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+          >
+            <StepForward className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">140 m</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSpeedPopoverOpen((v) => !v)}
+            title="Adjust telemetry speed"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-mono tabular-nums text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] transition-colors whitespace-nowrap shrink-0"
+          >
+            <SlidersHorizontal className="w-3 h-3" />
+            {simSpeedKph} km/h
+          </button>
+
+          <div className="h-5 w-px bg-[var(--border-hairline)] mx-0.5 hidden sm:block" aria-hidden="true" />
+
+          <div className="hidden sm:flex items-center gap-2.5 px-2 text-xs text-[var(--text-muted)] tabular-nums">
+            <span className="font-mono text-[11px] text-[var(--text-primary)]">
+              {snapshot.motion_state === 'STATIONARY'
+                ? 'Idle'
+                : `${Math.round(snapshot.speed_kph)} km/h`}
+            </span>
+            {decodedRoute.length >= 2 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <div className="flex items-center gap-2">
+                  <div className="w-16 h-1.5 rounded-full bg-[var(--surface-subtle)] overflow-hidden">
+                    <div
+                      className="h-full bg-teal-700 dark:bg-teal-400 transition-transform origin-left"
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+                  <span className="font-mono text-[11px]">
+                    {Math.round(simDistanceM)}/{Math.round(routeTotalMeters)} m
+                  </span>
+                </div>
+              </>
+            )}
+            {snapshot.rain_hazard_active && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-amber-700 dark:text-amber-400 font-medium">Rain hazard</span>
+              </>
+            )}
+          </div>
+        </div>
       </div>
     </section>
   );

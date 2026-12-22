@@ -56,6 +56,10 @@ path = "crates/location/tests/path_robustness_suite.rs"
 name = "performance_and_plan_upgrades"
 path = "crates/location/tests/performance_and_plan_upgrades.rs"
 
+[[test]]
+name = "embedded_router"
+path = "crates/location/tests/embedded_router.rs"
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }

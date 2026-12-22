@@ -37,7 +37,7 @@ use crate::types::{
     SpatialIntent, SpatialResult, TelemetryFix, VehicleProfile, WatchCommand, WatchOp, WatchResult,
     haversine_m,
 };
-use crate::valhalla::{RouteRequest, ValhallaClient};
+use crate::valhalla::{RouteRequest, RoutingClient};
 
 pub(super) const MAX_VALHALLA_EXCLUDE_LOCATIONS: usize = 50;
 pub(super) const EXCLUSION_BBOX_MARGIN_DEG: f64 = 0.05;
@@ -112,7 +112,7 @@ pub(crate) struct EngineRuntimeState {
 pub struct LocationEngine<S: EventSink = CompositeSink> {
     pub(super) config: AppConfig,
     pub(super) memory: MemoryStore,
-    pub(super) valhalla: ValhallaClient,
+    pub(super) valhalla: RoutingClient,
     pub(super) sink: Arc<S>,
     pub(super) runtime: Arc<RwLock<EngineRuntimeState>>,
     pub(super) traffic: Arc<CachedTrafficService>,
@@ -148,10 +148,7 @@ impl<S: EventSink> LocationEngine<S> {
         enrichment: Arc<LazyWebEnrichmentService>,
         geocoder: Arc<CachedGeocoderService>,
     ) -> Self {
-        let valhalla = ValhallaClient::new(
-            config.runtime.valhalla_url.clone(),
-            config.runtime.valhalla_timeout_ms,
-        );
+        let valhalla = RoutingClient::from_config(&config, &memory);
         let default_ambient = AmbientContext {
             vehicle: config.runtime.default_vehicle,
             ..AmbientContext::default()
@@ -213,7 +210,7 @@ impl<S: EventSink> LocationEngine<S> {
         &self.memory
     }
 
-    pub fn valhalla(&self) -> &ValhallaClient {
+    pub fn valhalla(&self) -> &RoutingClient {
         &self.valhalla
     }
 

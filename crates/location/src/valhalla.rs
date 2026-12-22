@@ -7,8 +7,10 @@ use h3o::{LatLng, Resolution};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::memory::cell_to_i64;
+use crate::config::AppConfig;
+use crate::memory::{MemoryStore, cell_to_i64};
 use crate::ports::EngineError;
+use crate::router::EmbeddedRouter;
 use crate::types::{
     RouteManeuver, RoutePreference, RouteWaypoint, TurnDirection, VehicleProfile, haversine_m,
 };
@@ -683,6 +685,140 @@ impl RoutingBackend for ValhallaClient {
         reverse: bool,
     ) -> Result<Value, EngineError> {
         ValhallaClient::isochrone_with_direction(self, lat, lon, minutes, vehicle, reverse).await
+    }
+}
+
+/// Unified routing client supporting either external Valhalla HTTP or the pure-Rust
+/// in-process `EmbeddedRouter` (configured via `runtime.routing_backend = "embedded"`
+/// or `runtime.valhalla_url = "embedded"`).
+#[derive(Clone)]
+pub enum RoutingClient {
+    Valhalla(ValhallaClient),
+    Embedded(EmbeddedRouter),
+}
+
+impl RoutingClient {
+    pub fn from_config(config: &AppConfig, memory: &MemoryStore) -> Self {
+        let mode = config.runtime.routing_backend.trim().to_ascii_lowercase();
+        let url_lc = config.runtime.valhalla_url.trim().to_ascii_lowercase();
+        if mode == "embedded" || mode == "rust" || url_lc == "embedded" {
+            Self::Embedded(EmbeddedRouter::new(memory.clone()))
+        } else {
+            Self::Valhalla(ValhallaClient::new(
+                config.runtime.valhalla_url.clone(),
+                config.runtime.valhalla_timeout_ms,
+            ))
+        }
+    }
+
+    pub fn is_embedded(&self) -> bool {
+        matches!(self, Self::Embedded(_))
+    }
+
+    pub async fn status(&self) -> bool {
+        match self {
+            Self::Valhalla(c) => ValhallaClient::status(c).await,
+            Self::Embedded(r) => RoutingBackend::status(r).await,
+        }
+    }
+
+    pub async fn route(&self, req: &RouteRequest) -> Result<Vec<ValhallaRouteOption>, EngineError> {
+        match self {
+            Self::Valhalla(c) => ValhallaClient::route(c, req).await,
+            Self::Embedded(r) => RoutingBackend::route(r, req).await,
+        }
+    }
+
+    pub async fn trace_attributes(
+        &self,
+        points: &[(f64, f64)],
+        vehicle: VehicleProfile,
+    ) -> Result<TraceMatch, EngineError> {
+        match self {
+            Self::Valhalla(c) => ValhallaClient::trace_attributes(c, points, vehicle).await,
+            Self::Embedded(r) => RoutingBackend::trace_attributes(r, points, vehicle).await,
+        }
+    }
+
+    pub async fn sources_to_targets(
+        &self,
+        sources: &[(f64, f64)],
+        targets: &[(f64, f64)],
+        vehicle: VehicleProfile,
+    ) -> Result<Vec<Vec<MatrixCell>>, EngineError> {
+        match self {
+            Self::Valhalla(c) => ValhallaClient::sources_to_targets(c, sources, targets, vehicle).await,
+            Self::Embedded(r) => RoutingBackend::sources_to_targets(r, sources, targets, vehicle).await,
+        }
+    }
+
+    pub async fn isochrone(
+        &self,
+        lat: f64,
+        lon: f64,
+        minutes: f64,
+        vehicle: VehicleProfile,
+    ) -> Result<Value, EngineError> {
+        self.isochrone_with_direction(lat, lon, minutes, vehicle, false)
+            .await
+    }
+
+    pub async fn isochrone_with_direction(
+        &self,
+        lat: f64,
+        lon: f64,
+        minutes: f64,
+        vehicle: VehicleProfile,
+        reverse: bool,
+    ) -> Result<Value, EngineError> {
+        match self {
+            Self::Valhalla(c) => {
+                ValhallaClient::isochrone_with_direction(c, lat, lon, minutes, vehicle, reverse)
+                    .await
+            }
+            Self::Embedded(r) => {
+                RoutingBackend::isochrone_with_direction(r, lat, lon, minutes, vehicle, reverse)
+                    .await
+            }
+        }
+    }
+}
+
+impl RoutingBackend for RoutingClient {
+    async fn status(&self) -> bool {
+        RoutingClient::status(self).await
+    }
+
+    async fn route(&self, req: &RouteRequest) -> Result<Vec<ValhallaRouteOption>, EngineError> {
+        RoutingClient::route(self, req).await
+    }
+
+    async fn trace_attributes(
+        &self,
+        points: &[(f64, f64)],
+        vehicle: VehicleProfile,
+    ) -> Result<TraceMatch, EngineError> {
+        RoutingClient::trace_attributes(self, points, vehicle).await
+    }
+
+    async fn sources_to_targets(
+        &self,
+        sources: &[(f64, f64)],
+        targets: &[(f64, f64)],
+        vehicle: VehicleProfile,
+    ) -> Result<Vec<Vec<MatrixCell>>, EngineError> {
+        RoutingClient::sources_to_targets(self, sources, targets, vehicle).await
+    }
+
+    async fn isochrone_with_direction(
+        &self,
+        lat: f64,
+        lon: f64,
+        minutes: f64,
+        vehicle: VehicleProfile,
+        reverse: bool,
+    ) -> Result<Value, EngineError> {
+        RoutingClient::isochrone_with_direction(self, lat, lon, minutes, vehicle, reverse).await
     }
 }
 

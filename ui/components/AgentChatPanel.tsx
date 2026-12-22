@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
+  ArrowUp,
   Check,
   ChevronDown,
   ChevronRight,
-  CornerDownLeft,
   Loader2,
-  Send,
-  Shield,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import { ADVANCED_SPATIAL_PROMPTS } from '../lib/polyline';
@@ -29,6 +29,8 @@ interface AgentChatPanelProps {
   interactions: AgentInteractionRecord[];
   activeRoute: SpatialResult | null;
   onSendMessage: (message: string) => Promise<void>;
+  onOpenPrompts: () => void;
+  onOpenArchitecture: () => void;
   onResolveAlert: (
     alertId: string,
     outcome: 'approved' | 'rejected' | 'ignored',
@@ -36,11 +38,34 @@ interface AgentChatPanelProps {
   ) => Promise<void>;
 }
 
-const QUICK_STARTERS = [
-  ADVANCED_SPATIAL_PROMPTS[0],
-  ADVANCED_SPATIAL_PROMPTS[6],
-  ADVANCED_SPATIAL_PROMPTS[7],
+const STARTER_PROMPTS = [
+  {
+    id: ADVANCED_SPATIAL_PROMPTS[0].id,
+    title: 'Via specific roads, skipping one',
+    prompt: ADVANCED_SPATIAL_PROMPTS[0].prompt,
+  },
+  {
+    id: ADVANCED_SPATIAL_PROMPTS[1].id,
+    title: 'Stops ordered along the route',
+    prompt: ADVANCED_SPATIAL_PROMPTS[1].prompt,
+  },
+  {
+    id: ADVANCED_SPATIAL_PROMPTS[6].id,
+    title: 'Round trip with quick errands',
+    prompt: ADVANCED_SPATIAL_PROMPTS[6].prompt,
+  },
+  {
+    id: ADVANCED_SPATIAL_PROMPTS[9].id,
+    title: 'Watch for shops ahead',
+    prompt: ADVANCED_SPATIAL_PROMPTS[9].prompt,
+  },
 ];
+
+const SHORT_AUTH_LABEL: Record<AuthPreset, string> = {
+  owner_preapproved: 'Owner',
+  owner_review: 'Review',
+  guest_untrusted: 'Guest',
+};
 
 export function AgentChatPanel({
   messages,
@@ -53,9 +78,12 @@ export function AgentChatPanel({
   interactions,
   activeRoute,
   onSendMessage,
+  onOpenPrompts,
+  onOpenArchitecture,
   onResolveAlert,
 }: AgentChatPanelProps) {
   const [draft, setDraft] = useState('');
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [expandedTraceId, setExpandedTraceId] = useState<string | null>(null);
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -82,7 +110,7 @@ export function AgentChatPanel({
   );
   const recentAnnouncements = interactions
     .filter((item) => item.op === 'announce')
-    .slice(0, 3);
+    .slice(0, 2);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -106,73 +134,88 @@ export function AgentChatPanel({
   };
 
   return (
-    <section
-      aria-label="Conversation Agent and Proactive Alerts"
-      className="flex flex-col bg-white border border-slate-200 rounded-lg overflow-hidden h-full min-h-[640px]"
+    <aside
+      aria-label="Conversation Agent"
+      className="flex flex-col h-full bg-[var(--surface)] border-t lg:border-t-0 lg:border-l border-[var(--border-hairline)] relative"
     >
-      {/* Header + CallContext Auth Selector */}
-      <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-sm font-semibold text-slate-900">
-            Saiy Conversation Agent
+      {/* Minimal Rail Header */}
+      <div className="px-5 py-3.5 border-b border-[var(--border-hairline)] flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-baseline gap-2 min-w-0">
+          <h2 className="text-sm font-semibold text-[var(--text-primary)] whitespace-nowrap">
+            Agent
           </h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Gemini tool-calling over live <span className="font-mono">location.sock</span>
-          </p>
+          <span className="text-[11px] font-mono text-[var(--text-muted)] truncate">
+            {agentModel === 'gemini-3.1-flash-lite' ? 'flash-lite' : 'hydrogen'} ·{' '}
+            {SHORT_AUTH_LABEL[authPreset]}
+          </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label="Gemini Model"
-            value={agentModel}
-            onChange={(e) =>
-              onAgentModelChange(e.target.value as 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite')
-            }
-            className="px-2 py-1.5 text-xs font-mono bg-slate-50 border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600"
-          >
-            <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Fast)</option>
-            <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
-          </select>
+        <button
+          type="button"
+          onClick={() => setSettingsOpen((v) => !v)}
+          aria-label="Agent model and authorization settings"
+          className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            settingsOpen
+              ? 'bg-[var(--surface-subtle)] text-[var(--text-primary)]'
+              : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)]'
+          }`}
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5" />
+          Configure
+        </button>
+      </div>
 
-          <label className="flex items-center gap-1.5 text-xs text-slate-600">
-            <Shield className="w-3.5 h-3.5 text-slate-500" />
-            <span className="sr-only">CallContext Authorization</span>
+      {/* Collapsible Config Sheet */}
+      {settingsOpen && (
+        <div className="px-5 py-4 bg-[var(--surface-subtle)] border-b border-[var(--border-hairline)] space-y-3 shrink-0">
+          <label className="block space-y-1 text-xs text-[var(--text-muted)]">
+            <span>Model</span>
+            <select
+              aria-label="Agent Model"
+              value={agentModel}
+              onChange={(e) =>
+                onAgentModelChange(e.target.value as 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite')
+              }
+              className="w-full px-2.5 py-1.5 text-xs font-mono bg-[var(--surface)] border border-[var(--border-hairline)] rounded-md text-[var(--text-primary)]"
+            >
+              <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Fast)</option>
+              <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+            </select>
+          </label>
+          <label className="block space-y-1 text-xs text-[var(--text-muted)]">
+            <span>CallContext Authorization</span>
             <select
               aria-label="CallContext Authorization"
               value={authPreset}
               onChange={(e) => onAuthPresetChange(e.target.value as AuthPreset)}
-              className="px-2 py-1.5 text-xs font-medium bg-slate-50 border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600"
+              className="w-full px-2.5 py-1.5 text-xs font-medium bg-[var(--surface)] border border-[var(--border-hairline)] rounded-md text-[var(--text-primary)]"
             >
-              <option value="owner_preapproved">Owner · Preapproved</option>
-              <option value="owner_review">Owner · Review</option>
-              <option value="guest_untrusted">Guest · Read Only</option>
+              <option value="owner_preapproved">Owner · Preapproved (Writes allowed)</option>
+              <option value="owner_review">Owner · Review (Refuses writes)</option>
+              <option value="guest_untrusted">Guest · Read Only (Refuses writes)</option>
             </select>
           </label>
         </div>
-      </div>
+      )}
 
-      {/* Pending agent.sock Ask Interactions (Approve / Skip) */}
+      {/* Pending Proactive Ask */}
       {pendingAsks.length > 0 && (
-        <div className="p-3.5 bg-amber-50 border-b border-amber-200 space-y-2.5">
+        <div className="px-5 py-3.5 bg-amber-50 dark:bg-amber-950/50 border-b border-amber-200 dark:border-amber-800/70 space-y-2.5 shrink-0">
           {pendingAsks.map((ask) => (
             <div key={ask.interaction_id} className="space-y-2">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="text-xs font-semibold text-amber-900 uppercase tracking-wide">
-                    Proactive Ask · {ask.event}
-                  </div>
-                  <div className="text-sm font-semibold text-slate-900 mt-0.5">
-                    {ask.title}
-                  </div>
-                  <p className="text-xs text-slate-700 mt-0.5">{ask.spoken_brief || ask.summary}</p>
-                </div>
+              <div className="text-[11px] font-medium text-amber-900 dark:text-amber-300">
+                Proactive alert · {ask.event}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="text-sm font-semibold text-[var(--text-primary)]">{ask.title}</div>
+              <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+                {ask.spoken_brief || ask.summary}
+              </p>
+              <div className="flex items-center gap-2 pt-0.5">
                 <button
                   type="button"
                   disabled={resolvingId === ask.alert_id}
                   onClick={() => void handleResolve(ask.alert_id, 'approved', 'Approve')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-teal-700 rounded-md hover:bg-teal-800 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 dark:bg-teal-500 dark:text-slate-950 rounded-md disabled:opacity-50"
                 >
                   <Check className="w-3.5 h-3.5" />
                   Approve
@@ -181,7 +224,7 @@ export function AgentChatPanel({
                   type="button"
                   disabled={resolvingId === ask.alert_id}
                   onClick={() => void handleResolve(ask.alert_id, 'rejected', 'Skip')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] bg-[var(--surface)] border border-[var(--border-hairline)] hover:bg-[var(--surface-subtle)] rounded-md disabled:opacity-50"
                 >
                   <X className="w-3.5 h-3.5" />
                   Skip
@@ -192,202 +235,216 @@ export function AgentChatPanel({
         </div>
       )}
 
-      {/* Active Route Compact Summary Bar */}
-      {activeRoute && (
-        <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="font-medium text-slate-800 truncate max-w-[68%]">
-            {activeRoute.summary}
-          </div>
-          <div className="font-mono tabular-nums text-slate-600 shrink-0">
-            {activeRoute.total_distance_km.toFixed(1)} km · {Math.round(activeRoute.total_duration_min)} min
-          </div>
+      {/* Missing API Key Banner */}
+      {!geminiConfigured && (
+        <div className="mx-5 mt-4 px-3.5 py-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-950 dark:text-amber-200 flex items-start gap-2 shrink-0">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
+          <span className="leading-relaxed">
+            Set <span className="font-mono font-semibold">GEMINI_API_KEY</span> to enable live chat,
+            or run tools directly in <strong>Memory</strong>.
+          </span>
         </div>
       )}
 
-      {/* Recent Proactive Voice Announcements */}
-      {recentAnnouncements.length > 0 && (
-        <div className="px-4 py-2.5 bg-slate-50/70 border-b border-slate-200 space-y-1.5">
-          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-            Recent <span className="font-mono lowercase">agent.sock</span> Cues
+      {/* Main Scrollable Area */}
+      <div className="flex-1 overflow-y-auto px-5 py-6">
+        {messages.length === 0 ? (
+          <div className="flex flex-col gap-5">
+            <div className="space-y-1">
+              <h3 className="text-lg font-semibold tracking-tight text-[var(--text-primary)]">
+                Ask for a route
+              </h3>
+              <p className="text-xs leading-relaxed text-[var(--text-muted)]">
+                Type your request below, or click any example prompt to run it right away.
+              </p>
+            </div>
+
+            <div className="space-y-2.5">
+              {STARTER_PROMPTS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  disabled={isSending}
+                  onClick={() => void onSendMessage(item.prompt)}
+                  className="w-full p-3.5 text-left group rounded-xl border border-[var(--border-hairline)] bg-[var(--surface-subtle)]/50 hover:bg-[var(--surface-subtle)] hover:border-teal-600/50 dark:hover:border-teal-400/50 transition-colors disabled:opacity-50"
+                >
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <span className="text-[11px] font-semibold text-teal-700 dark:text-teal-400">
+                      {item.title}
+                    </span>
+                    <ArrowRight className="w-3.5 h-3.5 text-[var(--text-muted)] group-hover:text-teal-700 dark:group-hover:text-teal-400 shrink-0 transition-transform group-hover:translate-x-0.5" />
+                  </div>
+                  <p className="text-xs leading-relaxed text-[var(--text-primary)]">
+                    &ldquo;{item.prompt}&rdquo;
+                  </p>
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-between pt-2 border-t border-[var(--border-hairline)] text-xs">
+              <button
+                type="button"
+                onClick={onOpenPrompts}
+                className="font-medium text-teal-700 dark:text-teal-400 hover:underline underline-offset-4"
+              >
+                See all 15 prompts →
+              </button>
+              <button
+                type="button"
+                onClick={onOpenArchitecture}
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
+              >
+                How it works
+              </button>
+            </div>
           </div>
+        ) : (
+          <div className="space-y-6">
+            {messages.map((msg) => (
+              <div
+                key={msg.id}
+                className={msg.role === 'user' ? 'flex justify-end' : 'space-y-2'}
+              >
+                {msg.role === 'user' ? (
+                  <div className="max-w-[88%] rounded-2xl rounded-tr-sm px-4 py-2.5 text-sm leading-relaxed bg-slate-900 text-white dark:bg-teal-500 dark:text-slate-950">
+                    {msg.text}
+                  </div>
+                ) : msg.role === 'error' ? (
+                  <div className="px-3.5 py-2.5 rounded-lg text-xs text-red-900 dark:text-red-200 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900">
+                    {msg.text}
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="text-sm leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
+                      {msg.text}
+                    </div>
+                    {msg.model && (
+                      <div className="text-[11px] font-mono text-[var(--text-muted)]">
+                        {msg.model}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {msg.toolCalls && msg.toolCalls.length > 0 && (
+                  <div className="space-y-1 pt-0.5">
+                    {msg.toolCalls.map((tc, idx) => {
+                      const traceKey = `${msg.id}-${idx}`;
+                      const isOpen = expandedTraceId === traceKey;
+                      return (
+                        <div key={traceKey} className="text-xs">
+                          <button
+                            type="button"
+                            onClick={() => setExpandedTraceId(isOpen ? null : traceKey)}
+                            className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
+                          >
+                            {isOpen ? (
+                              <ChevronDown className="w-3 h-3 shrink-0" />
+                            ) : (
+                              <ChevronRight className="w-3 h-3 shrink-0" />
+                            )}
+                            <span>{tc.locationTool}</span>
+                            <span
+                              className={
+                                tc.ok
+                                  ? 'text-teal-700 dark:text-teal-400'
+                                  : 'text-red-700 dark:text-red-400'
+                              }
+                            >
+                              {tc.ok ? 'ok' : tc.errorCode || 'err'}
+                            </span>
+                            <span className="tabular-nums">· {tc.durationMs} ms</span>
+                          </button>
+                          {isOpen && (
+                            <div className="mt-2 p-3 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-hairline)] font-mono text-[11px] text-[var(--text-primary)] space-y-2 overflow-x-auto">
+                              <div>
+                                <div className="text-[var(--text-muted)] mb-0.5">args</div>
+                                <pre className="whitespace-pre-wrap break-all">
+                                  {JSON.stringify(tc.args, null, 2)}
+                                </pre>
+                              </div>
+                              <div>
+                                <div className="text-[var(--text-muted)] mb-0.5">reply</div>
+                                <pre className="whitespace-pre-wrap break-all">
+                                  {JSON.stringify(tc.reply, null, 2)}
+                                </pre>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ))}
+
+            {isSending && (
+              <div className="inline-flex items-center gap-2 text-xs text-[var(--text-muted)]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-700 dark:text-teal-400 shrink-0" />
+                <span>
+                  Running <span className="font-mono">location.sock</span>
+                  {elapsedSec > 0 ? ` (${elapsedSec}s)` : '…'}
+                </span>
+              </div>
+            )}
+            <div ref={transcriptEndRef} />
+          </div>
+        )}
+      </div>
+
+      {/* Recent Passive Cues */}
+      {recentAnnouncements.length > 0 && (
+        <div className="px-5 py-2 border-t border-[var(--border-hairline)] space-y-1 shrink-0 bg-[var(--surface-subtle)]/60">
           {recentAnnouncements.map((cue) => (
             <div
               key={cue.interaction_id}
-              className="flex items-baseline justify-between gap-2 text-xs text-slate-700"
+              className="flex items-baseline justify-between gap-2 text-[11px] text-[var(--text-muted)]"
             >
               <span className="truncate">{cue.spoken_brief || cue.summary}</span>
-              <span className="text-[11px] font-mono text-slate-500 shrink-0">
-                {cue.status === 'withdrawn' ? `withdrawn (${cue.withdraw_reason ?? 'stale'})` : cue.event}
+              <span className="font-mono shrink-0">
+                {cue.status === 'withdrawn' ? 'withdrawn' : cue.event}
               </span>
             </div>
           ))}
         </div>
       )}
 
-      {/* Missing API Key Notice (no input field per environment policy) */}
-      {!geminiConfigured && (
-        <div className="mx-4 mt-3 px-3 py-2.5 rounded-md bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
-          <span>
-            <strong className="font-semibold">GEMINI_API_KEY</strong> is not configured in server
-            environment secrets. Configure it to enable LLM chat, or test{' '}
-            <span className="font-mono">location.sock</span> tools directly in{' '}
-            <strong>Memory &amp; Watches</strong>.
+      {/* Active Route Footer Strip */}
+      {activeRoute && (
+        <div className="px-5 py-2 border-t border-[var(--border-hairline)] flex items-center justify-between gap-2 text-xs bg-[var(--surface-subtle)] shrink-0">
+          <span className="truncate text-[var(--text-primary)] font-medium">
+            {activeRoute.summary}
+          </span>
+          <span className="font-mono tabular-nums text-teal-700 dark:text-teal-400 shrink-0">
+            {activeRoute.total_distance_km.toFixed(1)} km ·{' '}
+            {Math.round(activeRoute.total_duration_min)} min
           </span>
         </div>
       )}
 
-      {/* Conversation Transcript */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-4">
-        {messages.length === 0 ? (
-          <div className="space-y-4 py-4">
-            <div className="space-y-1">
-              <p className="text-sm font-medium text-slate-900">
-                Test live spatial reasoning over your dropped pin
-              </p>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Ask for multi-stop errand routing, nearby local SQLite OSM POIs, rain-flood
-                avoidance memory, passive corridor watches, or live turn-by-turn deceleration status.
-              </p>
-            </div>
-
-            <div className="space-y-2">
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                Quick Test Prompts
-              </div>
-              {QUICK_STARTERS.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  disabled={isSending}
-                  onClick={() => void onSendMessage(item.prompt)}
-                  className="w-full text-left p-3 rounded-md border border-slate-200 bg-slate-50/70 hover:bg-slate-100/80 transition-colors disabled:opacity-50"
-                >
-                  <div className="text-xs font-semibold text-slate-900">{item.label}</div>
-                  <div className="text-xs text-slate-600 mt-0.5 line-clamp-2">{item.prompt}</div>
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : (
-          messages.map((msg) => (
-            <div
-              key={msg.id}
-              className={`flex flex-col ${
-                msg.role === 'user' ? 'items-end' : 'items-start'
-              }`}
-            >
-              <div
-                className={`max-w-[92%] rounded-lg px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap ${
-                  msg.role === 'user'
-                    ? 'bg-slate-900 text-white'
-                    : msg.role === 'error'
-                      ? 'bg-red-50 text-red-900 border border-red-200'
-                      : 'bg-slate-100 text-slate-900 border border-slate-200/80'
-                }`}
-              >
-                {msg.text}
-                {msg.model && (
-                  <div className="mt-1.5 text-[10px] font-mono text-slate-400">
-                    served by {msg.model}
-                  </div>
-                )}
-              </div>
-
-              {msg.toolCalls && msg.toolCalls.length > 0 && (
-                <div className="mt-1.5 w-full max-w-[92%] space-y-1">
-                  {msg.toolCalls.map((tc, idx) => {
-                    const traceKey = `${msg.id}-${idx}`;
-                    const isOpen = expandedTraceId === traceKey;
-                    return (
-                      <div
-                        key={traceKey}
-                        className="border border-slate-200 rounded-md bg-white text-xs overflow-hidden"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setExpandedTraceId(isOpen ? null : traceKey)}
-                          className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-slate-50"
-                        >
-                          <span className="inline-flex items-center gap-1.5 font-mono text-slate-800 truncate">
-                            {isOpen ? (
-                              <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                            ) : (
-                              <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                            )}
-                            <span>{tc.tool}</span>
-                            <span className="text-slate-400">&rarr;</span>
-                            <span className="text-teal-700">{tc.locationTool}</span>
-                          </span>
-                          <span className="font-mono tabular-nums text-[11px] shrink-0">
-                            <span className={tc.ok ? 'text-teal-700' : 'text-red-700'}>
-                              {tc.ok ? 'ok' : tc.errorCode || 'error'}
-                            </span>
-                            <span className="text-slate-400"> · {tc.durationMs} ms</span>
-                          </span>
-                        </button>
-                        {isOpen && (
-                          <div className="px-2.5 py-2 border-t border-slate-200 bg-slate-50 space-y-2 font-mono text-[11px] text-slate-700 overflow-x-auto">
-                            <div>
-                              <div className="text-slate-500 mb-0.5">args</div>
-                              <pre className="whitespace-pre-wrap break-all">
-                                {JSON.stringify(tc.args, null, 2)}
-                              </pre>
-                            </div>
-                            <div>
-                              <div className="text-slate-500 mb-0.5">location.sock reply</div>
-                              <pre className="whitespace-pre-wrap break-all">
-                                {JSON.stringify(tc.reply, null, 2)}
-                              </pre>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          ))
-        )}
-
-        {isSending && (
-          <div className="inline-flex items-center gap-2 px-3 py-2 rounded-md bg-slate-100 border border-slate-200 text-xs text-slate-700 font-medium">
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-teal-700 shrink-0" />
-            <span>
-              Querying <span className="font-mono">{agentModel}</span> &amp;{' '}
-              <span className="font-mono">location.sock</span>
-              {elapsedSec > 0 ? ` (${elapsedSec}s)` : '...'}
-            </span>
-          </div>
-        )}
-        <div ref={transcriptEndRef} />
-      </div>
-
-      {/* Chat Composer */}
-      <form
-        onSubmit={handleSubmit}
-        className="p-3.5 border-t border-slate-200 bg-slate-50/70 flex items-center gap-2"
-      >
-        <input
-          type="text"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          placeholder="Ask for a route, nearby POIs, memory rule, or turn status..."
-          aria-label="Ask the Saiy location agent"
-          disabled={isSending}
-          className="flex-1 px-3 py-2 text-sm bg-white border border-slate-300 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-teal-600 disabled:opacity-50"
-        />
-        <button
-          type="submit"
-          disabled={isSending || !draft.trim()}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-white bg-teal-700 rounded-md hover:bg-teal-800 disabled:opacity-40 whitespace-nowrap shrink-0"
-        >
-          <Send className="w-3.5 h-3.5" />
-          Ask
-          <CornerDownLeft className="w-3 h-3 opacity-70" />
-        </button>
+      {/* Clean Elevated Composer */}
+      <form onSubmit={handleSubmit} className="p-4 border-t border-[var(--border-hairline)] shrink-0">
+        <div className="flex items-center gap-2 pl-4 pr-2 py-2 rounded-xl bg-[var(--surface-subtle)] border border-[var(--border-hairline)] focus-within:border-teal-600 dark:focus-within:border-teal-400 transition-colors">
+          <input
+            type="text"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder="Ask for a route, stop, or memory rule..."
+            aria-label="Ask the location conversation agent"
+            disabled={isSending}
+            className="flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-50"
+          />
+          <button
+            type="submit"
+            disabled={isSending || !draft.trim()}
+            aria-label="Send message"
+            className="w-8 h-8 rounded-lg flex items-center justify-center bg-slate-900 text-white hover:bg-slate-800 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400 disabled:opacity-30 transition-colors shrink-0"
+          >
+            <ArrowUp className="w-4 h-4" />
+          </button>
+        </div>
       </form>
-    </section>
+    </aside>
   );
 }
