@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { apiFetch } from './lib/api';
 import { Moon, RotateCcw, Sun } from 'lucide-react';
 import { AdvancedQuestionsPanel } from './components/AdvancedQuestionsPanel';
 import { AgentChatPanel } from './components/AgentChatPanel';
@@ -119,7 +120,7 @@ export function App() {
 
   const fetchState = useCallback(async () => {
     try {
-      const res = await fetch('/api/state');
+      const res = await apiFetch('/api/state');
       const data = await res.json();
       if (!res.ok || !data.ok) {
         throw new Error(data.error || `HTTP ${res.status}`);
@@ -143,7 +144,7 @@ export function App() {
     async (lat: number, lon: number, label?: string, syncOsm = true) => {
       setIsSyncingPin(true);
       try {
-        const res = await fetch('/api/location/drop-pin', {
+        const res = await apiFetch('/api/location/drop-pin', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ lat, lon, label, syncOsm }),
@@ -168,7 +169,7 @@ export function App() {
       heading_deg: number;
       vehicle_hint: string;
     }) => {
-      await fetch('/api/telemetry', {
+      await apiFetch('/api/telemetry', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(fix),
@@ -191,7 +192,7 @@ export function App() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 35_000);
       try {
-        const res = await fetch('/api/chat', {
+        const res = await apiFetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
@@ -241,7 +242,7 @@ export function App() {
       tool: 'execute' | 'memory' | 'watch' | 'snapshot',
       args: Record<string, unknown>,
     ): Promise<Record<string, unknown>> => {
-      const res = await fetch('/api/tool', {
+      const res = await apiFetch('/api/tool', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -263,7 +264,7 @@ export function App() {
       outcome: 'approved' | 'rejected' | 'ignored',
       userText?: string,
     ) => {
-      await fetch(`/api/alerts/${encodeURIComponent(alertId)}/resolve`, {
+      await apiFetch(`/api/alerts/${encodeURIComponent(alertId)}/resolve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ outcome, user_text: userText }),
@@ -274,7 +275,7 @@ export function App() {
   );
 
   const handleReset = useCallback(async () => {
-    await fetch('/api/reset', { method: 'POST' });
+    await apiFetch('/api/reset', { method: 'POST' });
     setMessages([]);
     await fetchState();
   }, [fetchState]);

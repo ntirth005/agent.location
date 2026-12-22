@@ -1,0 +1,51 @@
+# Production config for the single-container deployment. Environment overrides:
+#   PORT, LOCATION_BIND_ADDR, LOCATION_DB_PATH, LOCATION_BEARER_TOKEN, LOCATION_STATIC_DIR,
+#   LOCATION_ROAD_HYDRATION, GEMINI_API_KEY
+[runtime]
+worker_threads = 2
+db_path = "/data/location.db"
+routing_backend = "embedded"      # pure-Rust router; no external Valhalla
+road_hydration = "off"            # roads are baked into the image (see Dockerfile OSM_PBF_URL)
+default_vehicle = "two_wheeler"
+
+[server]
+bind_addr = "0.0.0.0:8765"
+bearer_token = "CHANGE_ME_STRONG_SECRET"   # override with LOCATION_BEARER_TOKEN
+
+[workbench]
+enabled = true
+static_dir = "/app/dist"
+# Start inside the baked map region (keep in step with the Dockerfile OSM_PBF_URL).
+default_pin_lat = 23.3463
+default_pin_lon = 85.2841
+default_pin_label = "Argora, Ranchi"
+
+[radar]
+max_gps_accuracy_m = 75.0
+corridor_lookahead_m = 1500.0
+corridor_width_m = 150.0
+free_roam_cone_deg = 30.0
+free_roam_lookahead_m = 1000.0
+habit_confidence_threshold = 0.75
+poi_cooldown_min = 45
+fuel_range_km = 250.0
+fuel_reserve_km = 40.0
+off_route_threshold_m = 75.0
+off_route_consecutive_ticks = 2
+
+[events]
+ring_buffer_capacity = 100
+webhook_url = ""
+
+[feeds]
+traffic_provider = "noop"
+weather_aqi_enabled = false
+
+[enrichment]
+provider = "noop"
+
+[geocoding]
+provider = "noop"
+
+[saiy]
+enabled = false

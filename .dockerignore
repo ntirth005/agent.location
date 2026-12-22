@@ -5,5 +5,5 @@ dist
 *.db
 *.db-wal
 *.db-shm
-valhalla_data
 .env
+.cargo

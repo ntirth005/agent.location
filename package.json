@@ -1,19 +1,17 @@
 {
-  "name": "saiy-location-workbench",
+  "name": "agent-location-frontend",
   "private": true,
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "vite",
     "build": "vite build",
-    "start": "NODE_ENV=production tsx server.ts",
-    "lint": "tsc --noEmit"
+    "preview": "vite preview",
+    "lint": "tsc --noEmit",
+    "test": "tsx --test ui/lib/polyline.test.ts"
   },
   "dependencies": {
-    "@google/genai": "latest",
     "@types/leaflet": "^1.9.23",
-    "express": "^4.21.2",
-    "h3-js": "^4.5.0",
     "leaflet": "^1.9.4",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
@@ -21,7 +19,6 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.4",
-    "@types/express": "^5.0.1",
     "@types/node": "^22.15.3",
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",

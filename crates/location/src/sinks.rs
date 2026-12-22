@@ -213,6 +213,16 @@ pub struct CompositeSink {
     buffer: Arc<EventBufferSink>,
     log_webhook: LogWebhookSink,
     saiy: Option<Arc<crate::saiy_sink::SaiyEventSink>>,
+    observer: Option<Arc<dyn EventObserver>>,
+}
+
+/// Synchronous in-process tap on every alert / withdrawal / ambient update.
+/// Used by the workbench API to mirror what Saiy would receive on `agent.sock` and `board.sock`
+/// without needing Unix sockets (e.g. inside a single Docker container on Render).
+pub trait EventObserver: Send + Sync + 'static {
+    fn on_alert(&self, alert: &SpatialAlert);
+    fn on_withdraw(&self, alert_id: &str, reason: &str);
+    fn on_ambient(&self, ctx: &AmbientContext);
 }
 
 impl CompositeSink {
@@ -221,7 +231,14 @@ impl CompositeSink {
             buffer,
             log_webhook: LogWebhookSink::new(webhook_url),
             saiy: None,
+            observer: None,
         }
+    }
+
+    /// Attaches an in-process observer that sees every alert, withdrawal and ambient update.
+    pub fn with_observer(mut self, observer: Arc<dyn EventObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     pub fn with_saiy(
@@ -233,6 +250,7 @@ impl CompositeSink {
             buffer,
             log_webhook: LogWebhookSink::new(webhook_url),
             saiy,
+            observer: None,
         }
     }
 
@@ -248,6 +266,9 @@ impl CompositeSink {
 impl EventSink for CompositeSink {
     async fn emit_alert(&self, alert: SpatialAlert) {
         self.buffer.emit_alert(alert.clone()).await;
+        if let Some(ref obs) = self.observer {
+            obs.on_alert(&alert);
+        }
         if let Some(ref saiy) = self.saiy {
             saiy.emit_alert(alert.clone()).await;
         }
@@ -256,6 +277,9 @@ impl EventSink for CompositeSink {
 
     async fn withdraw_alert(&self, alert_id: &str, reason: &str) {
         self.buffer.withdraw_alert(alert_id, reason).await;
+        if let Some(ref obs) = self.observer {
+            obs.on_withdraw(alert_id, reason);
+        }
         if let Some(ref saiy) = self.saiy {
             saiy.withdraw_alert(alert_id, reason).await;
         }
@@ -264,6 +288,9 @@ impl EventSink for CompositeSink {
 
     async fn publish_ambient(&self, ctx: AmbientContext) {
         self.buffer.publish_ambient(ctx.clone()).await;
+        if let Some(ref obs) = self.observer {
+            obs.on_ambient(&ctx);
+        }
         if let Some(ref saiy) = self.saiy {
             saiy.publish_ambient(ctx.clone()).await;
         }

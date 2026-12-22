@@ -8,6 +8,7 @@ use crate::types::{
 use crate::valhalla::decode_polyline6;
 
 use super::LocationEngine;
+use super::road_match::{expand_local_alias, names_road, plausibly_named};
 use super::normalize::{
     distinctive_road_tokens, extract_highway_ref, extract_road_number, extract_search_tokens,
     fuzzy_token_matches, is_junction_query, normalize_road_name, parse_landmark_road_phrase,
@@ -175,6 +176,8 @@ impl<S: EventSink> LocationEngine<S> {
         dest: (f64, f64),
         allow_web_lookup: bool,
     ) -> Result<Option<ResolvedVia>, EngineError> {
+        let alias = expand_local_alias(road_query, origin);
+        let road_query = alias.as_str();
         let mid = ((origin.0 + dest.0) * 0.5, (origin.1 + dest.1) * 0.5);
 
         // Case A: Landmark-anchored road phrase ("road beside Ashok Nagar Park", "behind Firayalal").
@@ -256,6 +259,7 @@ impl<S: EventSink> LocationEngine<S> {
                     .search_pois_fts(road_query, None, Some(mid), 15)
                     .await?;
             }
+            poi_hits.retain(|p| plausibly_named(&p.name, road_query));
             if let Some(best_poi) = pick_best_junction_poi(road_query, poi_hits, origin, dest) {
                 return Ok(Some(ResolvedVia {
                     query: road_query.to_string(),
@@ -305,6 +309,7 @@ impl<S: EventSink> LocationEngine<S> {
         if let Ok(place) = self
             .resolve_place_text(&norm_q, Some(mid), allow_web_lookup)
             .await
+            && plausibly_named(&place.label, road_query)
         {
             // Enforce strict numeric lock even on fallback so Road 9 never resolves to Road 1/2 or an unnumbered POI.
             if let Some(req_num) = extract_road_number(road_query)
@@ -356,7 +361,7 @@ impl<S: EventSink> LocationEngine<S> {
         }
 
         let mut scored: Vec<(i64, f64, OsmRoad)> = Vec::new();
-        for road in candidates {
+        for road in candidates.into_iter().filter(|r| names_road(r, road_query)) {
             if let Some(score) = score_osm_road_match(&road, &norm_q, &q_tokens, &req_num, &req_ref)
             {
                 let corridor_cost = corridor_detour_cost_m(&road, origin, dest);

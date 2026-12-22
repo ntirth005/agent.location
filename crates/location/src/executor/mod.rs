@@ -1,4 +1,5 @@
 mod avoid;
+pub(crate) mod road_match;
 mod loops;
 pub mod normalize;
 mod plan_cache;
@@ -351,9 +352,37 @@ impl<S: EventSink> LocationEngine<S> {
     /// Enforces `allow_persistent_writes == false` -> `EngineError::Refused`.
     pub async fn mutate_memory(
         &self,
-        cmd: MemoryMutation,
+        mut cmd: MemoryMutation,
         allow_persistent_writes: bool,
     ) -> Result<MemoryResult, EngineError> {
+        // "Always avoid <road name>": with no spot or area given, remember the road itself.
+        if cmd.op == MemoryOp::AddAvoidRule
+            && cmd.lat.is_none()
+            && cmd.lon.is_none()
+            && cmd.polygon.is_none()
+            && let Some(target) = cmd.target.clone()
+        {
+            let near = self
+                .runtime
+                .read()
+                .ok()
+                .and_then(|rt| rt.ambient.lat.zip(rt.ambient.lon))
+                .unwrap_or_default();
+            let name = road_match::expand_local_alias(&target, near);
+            let found = self
+                .memory
+                .search_roads_fts(&normalize::normalize_road_name(&name), None, 20)
+                .await?
+                .iter()
+                .any(|r| road_match::plausibly_named(&r.name, &name));
+            if !found {
+                return Err(EngineError::NotFound(format!(
+                    "no road named '{target}' is known; drop a pin on the spot to avoid it instead"
+                )));
+            }
+            cmd.target = Some(name);
+            cmd.rule_type = Some("avoid_road".to_string());
+        }
         let op = cmd.op;
         let res = self
             .memory
@@ -1257,6 +1286,9 @@ impl<S: EventSink> LocationEngine<S> {
             });
         }
 
+        let alias = bias.map(|near| road_match::expand_local_alias(text, near));
+        let text = alias.as_deref().unwrap_or(text);
+
         // Priority 1: Private Overlay ALWAYS overrides public OSM!
         if let Some(overlay) = self.memory.find_overlay_by_label(text).await?
             && let (Some(lat), Some(lon)) = (overlay.lat, overlay.lon)
@@ -1272,7 +1304,10 @@ impl<S: EventSink> LocationEngine<S> {
 
         // Priority 2: Local SQLite FTS5 over osm_pois
         let fts_hits = self.memory.search_pois_fts(text, None, bias, 5).await?;
-        if let Some(best) = fts_hits.into_iter().next() {
+        if let Some(best) = fts_hits
+            .into_iter()
+            .find(|p| road_match::plausibly_named(&p.name, text))
+        {
             let note = self
                 .memory
                 .find_overlay_by_osm_ids(vec![best.osm_id.clone()])
@@ -1293,8 +1328,16 @@ impl<S: EventSink> LocationEngine<S> {
         // Priority 3: Local SQLite FTS5 over osm_roads (e.g., if user asks to route to a named road)
         let norm_road = normalize::normalize_road_name(text);
         if !norm_road.is_empty() {
-            let road_hits = self.memory.search_roads_fts(&norm_road, None, 5).await?;
-            if let Some(best_road) = road_hits.into_iter().next() {
+            // Many towns share road names, so take the matching road nearest to the user.
+            let road_hits = self.memory.search_roads_fts(&norm_road, None, 200).await?;
+            let away = |r: &crate::types::OsmRoad| {
+                bias.map_or(0.0, |(lat, lon)| haversine_m(lat, lon, r.centroid_lat, r.centroid_lon))
+            };
+            if let Some(best_road) = road_hits
+                .into_iter()
+                .filter(|r| road_match::plausibly_named(&r.name, text))
+                .min_by(|a, b| away(a).total_cmp(&away(b)))
+            {
                 return Ok(ResolvedPlace {
                     label: best_road.name,
                     lat: best_road.centroid_lat,
@@ -1387,7 +1430,13 @@ impl<S: EventSink> LocationEngine<S> {
             return Ok(None);
         }
 
-        let hits = self.memory.search_pois_fts(text, None, bias, 6).await?;
+        // A local alias names one specific road, so there is nothing to ask about.
+        if bias.is_some_and(|near| road_match::expand_local_alias(text, near) != text) {
+            return Ok(None);
+        }
+
+        let mut hits = self.memory.search_pois_fts(text, None, bias, 6).await?;
+        hits.retain(|p| road_match::plausibly_named(&p.name, text));
         if hits.len() < 2 {
             return Ok(None);
         }
@@ -1415,10 +1464,10 @@ impl<S: EventSink> LocationEngine<S> {
         // Keep geographically distinct candidates (>= 250 m apart).
         let mut distinct: Vec<(f64, OsmPoi, Option<f64>)> = Vec::new();
         for item in scored {
-            if distinct
-                .iter()
-                .all(|(_, existing, _)| haversine_m(existing.lat, existing.lon, item.1.lat, item.1.lon) >= 250.0)
-            {
+            if distinct.iter().all(|(_, existing, _)| {
+                let apart = haversine_m(existing.lat, existing.lon, item.1.lat, item.1.lon);
+                apart >= 250.0 && !(apart < 1000.0 && is_same_place(existing, &item.1))
+            }) {
                 distinct.push(item);
                 if distinct.len() >= 3 {
                     break;
@@ -1679,4 +1728,20 @@ pub(super) fn sample_route_points(points: &[(f64, f64)], max_samples: usize) -> 
         out.push(points[idx]);
     }
     out
+}
+
+/// OSM often maps one large site twice (e.g. the airport area and its terminal) with the same
+/// words in a different order; such pairs are not worth asking the user to choose between.
+fn is_same_place(a: &OsmPoi, b: &OsmPoi) -> bool {
+    let words = |name: &str| {
+        let mut w: Vec<String> = name
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        w.sort();
+        w
+    };
+    a.category == b.category && words(&a.name) == words(&b.name)
 }
