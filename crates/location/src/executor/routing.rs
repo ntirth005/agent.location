@@ -28,6 +28,10 @@ use super::{
     ResolvedPlace, filter_and_cap_exclusions, parse_local_time_or_datetime, sample_route_points,
 };
 
+/// Smallest saving worth suggesting a different stop order for.
+const FASTER_ORDER_MIN_SAVING: f64 = 2.0;
+/// Start of that suggestion in a route summary; the workbench looks for it.
+pub(crate) const FASTER_ORDER_NOTE: &str = "a different order is about";
 impl<S: EventSink> LocationEngine<S> {
     pub(super) async fn execute_routing_intent(
         &self,
@@ -472,7 +476,7 @@ impl<S: EventSink> LocationEngine<S> {
             }
 
             if !matched_stops.is_empty() {
-                let (ordered_stops, final_waypoints, conflict) = self
+                let (ordered_stops, final_waypoints, conflict, faster_order) = self
                     .sequence_stops_and_vias(
                         (origin.lat, origin.lon),
                         (dest.lat, dest.lon),
@@ -486,6 +490,7 @@ impl<S: EventSink> LocationEngine<S> {
                     )
                     .await?;
                 selected_stops = ordered_stops;
+                positional_notes.extend(faster_order);
                 if let Some(reason) = conflict {
                     feasible = false;
                     vrp_conflict = Some(reason);
@@ -913,7 +918,8 @@ impl<S: EventSink> LocationEngine<S> {
         vehicle: VehicleProfile,
         trip_start_dt: NaiveDateTime,
         allow_web_lookup: bool,
-    ) -> Result<(Vec<SelectedStop>, Vec<RouteWaypoint>, Option<String>), EngineError> {
+    ) -> Result<(Vec<SelectedStop>, Vec<RouteWaypoint>, Option<String>, Option<String>), EngineError>
+    {
         let s_count = matched_stops.len();
         let v_count = resolved_vias.len();
         let total_nodes = s_count + v_count;
@@ -1050,7 +1056,30 @@ impl<S: EventSink> LocationEngine<S> {
             }
         }
 
+        // Only the via chain, without the `before_via` / `after_via` stop constraints.
+        let chain_masks: Vec<usize> = (0..total_nodes)
+            .map(|i| if i > s_count { (1usize << (i - 1)) & prereq_masks[i] } else { 0 })
+            .collect();
         let solution = solve_vrp_with_prereqs(&vrp_nodes, &travel_min, &prereq_masks);
+
+        // Keep the requested order, but say so when another order is clearly quicker.
+        let faster_order = if v_count > 0 && chain_masks != prereq_masks {
+            let free = solve_vrp_with_prereqs(&vrp_nodes, &travel_min, &chain_masks);
+            let saved_min = solution.total_duration_min - free.total_duration_min;
+            (free.feasible && saved_min >= FASTER_ORDER_MIN_SAVING).then(|| {
+                let order: Vec<&str> = free
+                    .ordered_indices
+                    .iter()
+                    .map(|&i| vrp_nodes[i].label.as_str())
+                    .collect();
+                format!(
+                    "{FASTER_ORDER_NOTE} {saved_min:.0} min faster: {} (offer this to the user; if they accept, send accept_offer=true)",
+                    order.join(" -> ")
+                )
+            })
+        } else {
+            None
+        };
 
         let mut ordered_stops = Vec::with_capacity(s_count);
         let mut waypoints = Vec::with_capacity(total_nodes * 2 + 2);
@@ -1075,7 +1104,7 @@ impl<S: EventSink> LocationEngine<S> {
             solution.conflict_reason
         };
 
-        Ok((ordered_stops, waypoints, conflict))
+        Ok((ordered_stops, waypoints, conflict, faster_order))
     }
 
     async fn select_preferred_alternate(

@@ -36,18 +36,18 @@ pub const MAX_SCHEMA_DEPTH: usize = 6;
 pub const MAX_SCHEMA_PROPERTIES: usize = 24;
 pub const IDEMPOTENCY_CACHE_CAPACITY: usize = 512;
 
-/// Resolves the Saiy runtime directory:
+/// Resolves the runtime directory:
 /// 1. Explicit override (if non-empty)
-/// 2. `$SAIY_RUNTIME_DIR`
-/// 3. `$XDG_RUNTIME_DIR/saiy`
-/// 4. `/tmp/saiy_uid_<uid>`
+/// 2. `$LOCATION_RUNTIME_DIR`
+/// 3. `$XDG_RUNTIME_DIR/agent.location`
+/// 4. `/tmp/agent.location-<uid>`
 pub fn resolve_runtime_dir(explicit_override: Option<&str>) -> PathBuf {
     if let Some(dir) = explicit_override
         && !dir.trim().is_empty()
     {
         return PathBuf::from(dir.trim());
     }
-    if let Ok(dir) = std::env::var("SAIY_RUNTIME_DIR")
+    if let Ok(dir) = std::env::var("LOCATION_RUNTIME_DIR")
         && !dir.trim().is_empty()
     {
         return PathBuf::from(dir.trim());
@@ -55,13 +55,13 @@ pub fn resolve_runtime_dir(explicit_override: Option<&str>) -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
         && !xdg.trim().is_empty()
     {
-        return PathBuf::from(xdg.trim()).join("saiy");
+        return PathBuf::from(xdg.trim()).join("agent.location");
     }
     #[cfg(unix)]
     let uid = crate::board::current_uid();
     #[cfg(not(unix))]
     let uid = 0u32;
-    PathBuf::from(format!("/tmp/saiy_uid_{uid}"))
+    PathBuf::from(format!("/tmp/agent.location-{uid}"))
 }
 
 /// Ensures the runtime directory exists with restrictive `0750` permissions.
@@ -167,7 +167,7 @@ pub struct CallContext {
 }
 
 impl CallContext {
-    /// Tightening-only parser matching Saiy's `CallContext.from_wire` contract.
+    /// Tightening-only parser matching the agent's `CallContext.from_wire` contract.
     ///
     /// - Unknown/unrecognized `caller` normalizes to `CallerKind::Unauthorized`.
     /// - `authorization` is `Preapproved` ONLY when `raw.authorization == "preapproved"` AND
@@ -247,7 +247,7 @@ impl CallContext {
     }
 }
 
-/// Returns the canonical Saiy `AgentCard` for `locationd`.
+/// Returns the canonical `AgentCard` for `locationd`.
 pub fn build_agent_card() -> Value {
     json!({
         "agent_id": "location",
@@ -437,7 +437,7 @@ pub fn build_agent_card() -> Value {
     })
 }
 
-/// Validates an `AgentCard` against Saiy's `card.py` framing, sanitization, and schema limits.
+/// Validates an `AgentCard` against the framing, sanitization, and schema limits.
 pub fn validate_agent_card(card: &Value) -> Result<()> {
     let bytes = serde_json::to_vec(card)?;
     if bytes.len() > MAX_CARD_BYTES {
@@ -562,7 +562,7 @@ enum ClaimSlot {
     Execute(watch::Sender<Option<Value>>),
 }
 
-/// Newline-JSON Unix-domain-socket server implementing Saiy's `agent_link` protocol
+/// Newline-JSON Unix-domain-socket server implementing the agent's `agent_link` protocol
 /// (`agent.describe`, `agent.call`) over a `0600` socket with `SO_PEERCRED` peer UID auth.
 pub struct AgentLinkServer<S: EventSink> {
     engine: Arc<LocationEngine<S>>,

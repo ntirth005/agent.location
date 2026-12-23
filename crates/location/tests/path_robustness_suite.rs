@@ -278,9 +278,9 @@ fn test_normalization_chains_and_agent_card_limits() {
     let (_, anchor) = parse_landmark_road_phrase("the road beside Ashok Nagar Park").unwrap();
     assert_eq!(anchor, "Ashok Nagar Park");
 
-    // Verify upgraded AgentCard stays strictly within Saiy's 24-property / 4 KiB limits.
+    // Verify upgraded AgentCard stays strictly within the 24-property / 4 KiB limits.
     let card = build_agent_card();
-    validate_agent_card(&card).expect("AgentCard must stay within Saiy schema limits");
+    validate_agent_card(&card).expect("AgentCard must stay within schema limits");
 }
 
 /// Category 1: Ephemeral one-trip `avoid_places` builds exclude_polygons + exclude_locations,
@@ -584,6 +584,24 @@ async fn test_cat7_cat8_before_after_via_ordering_and_fuzzy_numeric_lock() {
         assert_eq!(locs[locs.len() - 2]["type"], "break");
         assert!((locs[locs.len() - 2]["lat"].as_f64().unwrap() - 23.3300).abs() < 1e-4);
     }
+
+    assert!(!res.summary.contains("faster"), "natural order needs no suggestion: {}", res.summary);
+
+    // A stop forced before the road although it lies far past it: keep the order, suggest the other.
+    let mut backtrack = base_intent();
+    backtrack.via_roads = vec!["Ashok Nagar Road Number 1".to_string()];
+    backtrack.stops = vec![StopConstraint {
+        category: "pharmacy".to_string(),
+        before_via: Some("Ashok Nagar Road Number 1".to_string()),
+        order: StopOrder::Any,
+        ..Default::default()
+    }];
+    let back = engine.execute(backtrack.clone()).await.unwrap();
+    assert!(back.summary.contains("min faster: "), "{}", back.summary);
+    backtrack.stops[0].before_via = None;
+    let free = engine.execute(backtrack).await.unwrap();
+    assert!(!free.summary.contains("faster"), "{}", free.summary);
+    assert!(free.total_distance_km < back.total_distance_km);
 
     // Strict numeric lock: requesting "Ashok Nagar Road Number 9" must NOT silently pick Road 1 or Road 2!
     let mut bad_num = base_intent();

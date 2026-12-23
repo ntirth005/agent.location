@@ -928,7 +928,7 @@ async fn test_windowed_projection_loop_live_eta_off_route_and_reroute() {
         .alert;
     assert!(off_route_alert.requires_action);
 
-    // Verify Saiy envelope formatting for OFF_ROUTE.
+    // Verify envelope formatting for OFF_ROUTE.
     let (_iid, envelope) = build_agent_interaction_envelope(&off_route_alert);
     assert_eq!(envelope["op"], "ask");
     assert_eq!(envelope["event"], "OFF_ROUTE");

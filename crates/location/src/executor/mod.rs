@@ -3,7 +3,7 @@ pub(crate) mod road_match;
 mod loops;
 pub mod normalize;
 mod plan_cache;
-mod routing;
+pub(crate) mod routing;
 mod search;
 mod via;
 

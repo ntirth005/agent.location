@@ -47,5 +47,5 @@ provider = "noop"
 [geocoding]
 provider = "noop"
 
-[saiy]
+[agent_link]
 enabled = false

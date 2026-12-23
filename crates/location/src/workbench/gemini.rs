@@ -87,6 +87,7 @@ pub fn location_tools() -> Value {
                 "via_roads": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Specific roads, streets, lanes, highways, junctions/chowks, or landmark-anchored roads to drive THROUGH continuously (e.g. [\"Ashok Nagar, Road Number 1\"], [\"Argora Chowk\", \"Ranchi Ring Road\"], [\"road beside Ashok Nagar Park\"]). Always use via_roads (never stops) for roads/junctions." },
                 "via_areas": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Broad neighborhoods, localities, or zones to pass through (e.g. [\"Doranda\"], [\"Kanke\"]). Use via_areas instead of via_roads when the user names an area/locality rather than a specific street." },
                 "avoid_places": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Ephemeral one-trip roads, junctions, or areas to AVOID on this route only (e.g. [\"Kadru Road\"], [\"Kantatoli Chowk\"]). Never mutates personal memory unless the user explicitly says \"always avoid\". The server keeps applying these to later routes until lifted with allow_places." },
+                "accept_offer": { "type": "BOOLEAN", "description": "Set true, with action=route, when the user accepts the faster stop order on offer. The server reuses the offered request." },
                 "allow_places": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Previously refused roads or places the user now accepts again, by the names used in avoid_places." },
                 "route_prefs": { "type": "ARRAY", "items": { "type": "STRING", "enum": ["main_roads","no_flyovers","fewer_turns","shortest","avoid_highways","avoid_tolls","scenic","lit_only"] }, "description": "Route style preferences: main_roads (stay on wide arterials / skip narrow lanes), no_flyovers (stay on ground roads), fewer_turns (simplest route), shortest, avoid_highways, avoid_tolls, scenic, lit_only." },
                 "target_distance_km": { "type": "NUMBER", "description": "Target round-trip loop distance in km (e.g. 5.0 for \"5 km morning run loop\" when origin == destination or destination is \"round trip\")." },
@@ -160,7 +161,7 @@ pub fn system_instruction(pin: (f64, f64, &str), snapshot: &Value) -> String {
             .unwrap_or_else(|| d.to_string())
     };
     [
-        "You are Saiy conversation_agent connected to the deterministic Rust spatial engine (locationd) strictly via Saiy agent_link tools.".to_string(),
+        "You are the location agent, connected to the deterministic Rust spatial engine (locationd) only through its location_* tools.".to_string(),
         "Never invent distances, ETAs, coordinates, or turn directions — ALWAYS call the provided location_* tools to compute routes, nearby POIs, personal memory, watches, isochrones, or live snapshots.".to_string(),
         format!(
             "Live ambient context from locationd: pin=({:.5}, {:.5}), locality={}, motion={}, speed_kph={}, rain_hazard={}, hands_free={}.",
@@ -172,6 +173,12 @@ pub fn system_instruction(pin: (f64, f64, &str), snapshot: &Value) -> String {
         "When the user wants to explore, visit or navigate within a city other than the one around the current pin, call location_explore_area first. While its map is still downloading, report the progress and ask them to try the route again in a few minutes. Never call it for places in the current city.".into(),
         format!("Map download in progress: {}", s("map_download", "none")),
         format!("Roads refused earlier and still being avoided: {}", s("refused_roads", "none")),
+        format!(
+            "Route on the map now, with the request that made it: {}",
+            snapshot.get("map_route").map_or_else(|| "none".to_string(), ToString::to_string)
+        ),
+        "The map shows the last route computed with action=\"route\". To change anything on it, call location_execute with action=\"route\", starting from that request. Never say the route or map changed unless a tool reply in this turn shows it.".into(),
+        "If faster_order_on_offer is true and the user accepts it, in any language or wording, call location_execute with action=\"route\" and accept_offer=true.".into(),
         "When the user asks to go somewhere or navigate, call location_execute with start_guidance=true unless they only asked for a quick ETA check.".into(),
         "CRITICAL DISTINCTION — Paths vs Areas vs Landmarks vs Avoids:".into(),
         "- Use via_roads (NEVER stops) for specific roads, streets, lanes, highways, chowks/junctions, or landmark-anchored roads (e.g. [\"Ashok Nagar, Road Number 1\"], [\"Argora Chowk\", \"Ranchi Ring Road\"], [\"road beside Ashok Nagar Park\"]).".into(),
@@ -182,6 +189,7 @@ pub fn system_instruction(pin: (f64, f64, &str), snapshot: &Value) -> String {
         "- Use route_prefs for qualitative style requests (\"stick to main roads\" -> [\"main_roads\"], \"no flyovers\" -> [\"no_flyovers\"], \"simplest / fewest turns\" -> [\"fewer_turns\"], \"avoid highways\" -> [\"avoid_highways\"], \"scenic\" -> [\"scenic\"], \"well-lit\" -> [\"lit_only\"]).".into(),
         "- For round-trip running/riding loops (e.g. \"5 km loop and back here\", \"20 minute ride loop\"), set action=\"route\", destination=\"round trip\", and pass target_distance_km (or time_budget_min).".into(),
         "- Use stops ONLY for discrete places/shops/landmarks where the user stops (e.g. flowers, medicines, ATM, fuel). Use stops[].before_via, stops[].after_via, or stops[].near when the user specifies ordering or proximity relative to a junction/area.".into(),
+        "Set before_via / after_via only when the user states that order; the order of words in a sentence is not enough. Without them the engine picks the quickest order. If a reply says a different order is faster, tell the user the order and minutes saved and ask whether to switch.".into(),
         "When routing with intermediate errand stops (e.g. flowers, medicines, groceries), pass BOTH category AND query in each stop entry. If specific shop names were already found earlier in the conversation (e.g. \"Flower Shop\", \"Appolo pharmcy\"), pass those exact names in stops[].query so locationd routes directly through them.".into(),
         "When the user says they have extra time or want to include further stops (e.g. \"I have time\", \"get through those also\", \"detour is fine\"), pass a generous max_detour_min such as 30 (or 45 if shops are farther away) instead of leaving the 10-minute default.".into(),
         "When the user asks to find specific places, dishes, shops, or restaurants (e.g. \"biryani houses\", \"petrol pump\", \"hospital\"), call location_execute ONCE with action=\"search_nearby\", query=\"<the specific thing>\", radius_m=60000 (omit category when using a dish/brand/name query so matches are not filtered out; locationd automatically expands beyond 60 km up to 250 km if nothing is closer).".into(),

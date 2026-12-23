@@ -118,13 +118,13 @@ In standalone mode, wire a `CompositeSink` that writes every alert to:
 1. Structured `tracing` logs (human-readable terminal output),
 2. An in-memory bounded ring buffer (`VecDeque<SpatialAlert>`, capacity 100) queryable via `GET /v1/events`,
 3. An optional HTTP webhook URL (`config.events.webhook_url`) if configured, and
-4. When `[saiy].enabled = true`, `SaiyEventSink` (`announce`/`ask`/`withdraw_interaction` on `agent.sock` + typed ambient updates on `board.sock`).
+4. When `[agent_link].enabled = true`, `AgentEventSink` (`announce`/`ask`/`withdraw_interaction` on `agent.sock` + typed ambient updates on `board.sock`).
 
 ### 2.3 Optional UI / HUD Wrapper Boundary
 The `location` crate and `locationd` daemon are strictly **headless by design** (zero bundled UI framework, map renderer, or browser runtime). Instead, the engine exposes structured navigation state so any optional external UI/HUD wrapper (mobile screen, web HUD, handlebar display, or voice assistant) can render live guidance without modifying the Rust core:
 * **Route Geometry & Maneuvers:** `SpatialResult` returns `encoded_polyline6`, structured `maneuvers` (`direction`, `instruction`, `street_name`, `lat`/`lon`, `length_m`, `recommended_turn_speed_kph`), optional `plan_id` + `candidates` (`RouteCandidateSummary`), and optional stationary `disambiguation` prompts.
 * **Live Turn-Ahead & Stop State:** `GET /v1/snapshot` (and `EventSink::publish_ambient`) includes `next_turn` (`UpcomingTurn`) and `next_stop` (`UpcomingStop`) with live distance, dynamic remaining `eta_min`, braking distance, deceleration advisory, wet-road margin flag, and back-to-back `then_direction`.
-* **Event Stream:** `GET /v1/events` (and optional webhook / Saiy `agent.sock`) delivers timed `NAVIGATION_CUE`, `OFF_ROUTE`, `CORRIDOR_MATCH`, `HAZARD_ALERT`, and `GEOFENCE_ACTION` events with concise `spoken_brief` strings.
+* **Event Stream:** `GET /v1/events` (and optional webhook / `agent.sock`) delivers timed `NAVIGATION_CUE`, `OFF_ROUTE`, `CORRIDOR_MATCH`, `HAZARD_ALERT`, and `GEOFENCE_ACTION` events with concise `spoken_brief` strings.
 
 ---
 
@@ -157,14 +157,14 @@ All architectural choices **MUST** stay within these bounds on a 16 GB RAM, 4–
     └── location/
         ├── src/
         │   ├── lib.rs                # Public re-exports (LocationEngine, ports, types, RoutingBackend, plan_cache)
-        │   ├── main.rs               # Loads config, builds LocationEngine + CompositeSink (+ optional Saiy UDS), serves Axum
+        │   ├── main.rs               # Loads config, builds LocationEngine + CompositeSink (+ optional UDS), serves Axum
         │   ├── config.rs             # TOML + env-var configuration loader
         │   ├── ports.rs              # EventSink trait + EngineError + deterministic UUIDv5
         │   ├── types.rs              # SpatialIntent, SpatialResult, PlanCompare/Select, Disambiguation, Alerts, TelemetryFix
         │   ├── sinks.rs              # Standalone sinks: tracing logger, ring buffer, optional webhook POST
-        │   ├── agent_link.rs         # Saiy UDS agent_link server (location.sock, SO_PEERCRED, AgentCard, idempotency, compact output)
-        │   ├── saiy_sink.rs          # Saiy EventSink adapter (announce/ask/withdraw_interaction to agent.sock)
-        │   ├── board.rs              # Thin Saiy board.sock client (typed [namespaces.location] keys only)
+        │   ├── agent_link.rs         # UDS agent_link server (location.sock, SO_PEERCRED, AgentCard, idempotency, compact output)
+        │   ├── agent_sink.rs          # EventSink adapter (announce/ask/withdraw_interaction to agent.sock)
+        │   ├── board.rs              # Thin board.sock client (typed [namespaces.location] keys only)
         │   ├── http_api.rs           # Axum 0.8 local control API (/v1/execute, /v1/plan/*, /v1/memory, /v1/watches, /v1/events)
         │   ├── telemetry.rs          # Axum 0.8 mobile GPS/IMU intake (POST /v1/telemetry + WebSocket)
         │   ├── valhalla.rs           # RoutingBackend trait + Valhalla HTTP client + precision-6 polyline codec
@@ -204,7 +204,7 @@ All architectural choices **MUST** stay within these bounds on a 16 GB RAM, 4–
             ├── vrp_and_isochrone_prism.rs
             ├── sensors_aqi_and_geofences.rs
             ├── turn_by_turn_speed_guidance.rs
-            ├── saiy_agent_link_integration.rs
+            ├── agent_link_integration.rs
             ├── performance_and_plan_upgrades.rs
             └── fixtures/
                 └── sample_trace.json # Synthetic GPS trace for deterministic radar testing
@@ -265,9 +265,9 @@ user_agent = "locationd/0.1 (local-personal-assistant)"
 cache_ttl_days = 30
 request_timeout_ms = 2000
 
-[saiy]
-enabled = false                            # Enable Saiy agent_link (location.sock <-> agent.sock) + board.sock
-runtime_dir = ""                           # Override runtime dir; default: $SAIY_RUNTIME_DIR -> $XDG_RUNTIME_DIR/saiy -> /tmp/saiy_uid_<uid>
+[agent_link]
+enabled = false                            # Enable agent_link (location.sock <-> agent.sock) + board.sock
+runtime_dir = ""                           # Override runtime dir; default: $LOCATION_RUNTIME_DIR -> $XDG_RUNTIME_DIR/agent.location -> /tmp/agent.location-<uid>
 socket_name = "location.sock"
 pid_file = "location.pid"
 agent_socket = "agent.sock"
@@ -290,7 +290,7 @@ enable_rtree = true                        # Use SQLite R-Tree 2D spatial index 
 enable_trigram_fts = true                  # Use trigram FTS5 fallback for typo/substring search
 
 [agent_output]
-max_maneuvers_in_agent_brief = 8           # Cap maneuvers returned over Saiy UDS agent link
+max_maneuvers_in_agent_brief = 8           # Cap maneuvers returned over UDS agent link
 include_candidate_polylines = false        # Omit raw candidate polylines on UDS agent link
 ```
 

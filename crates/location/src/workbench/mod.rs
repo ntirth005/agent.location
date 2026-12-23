@@ -1,7 +1,7 @@
 //! Browser-facing `/api/*` layer of `locationd`.
 //!
 //! Everything the TypeScript frontend needs lives here, in Rust: workbench state, the Gemini chat
-//! agent, live OSM hydration, telemetry pacing and the in-process Saiy `agent_link` bridge.
+//! agent, live OSM hydration, telemetry pacing and the in-process `agent_link` bridge.
 //! The same binary serves the compiled frontend bundle, so one container (one `$PORT`) is enough.
 
 mod auth;
@@ -24,11 +24,12 @@ use serde_json::{Map, Value, json};
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 
+use crate::executor::routing::FASTER_ORDER_NOTE;
 use crate::road_source::RoadSource;
 use crate::agent_link::AgentLinkServer;
 use crate::config::WorkbenchConfig;
 use crate::executor::LocationEngine;
-use crate::saiy_sink::{build_agent_interaction_envelope, build_withdraw_interaction_envelope};
+use crate::agent_sink::{build_agent_interaction_envelope, build_withdraw_interaction_envelope};
 use crate::sinks::{CompositeSink, EventObserver};
 use crate::types::{AmbientContext, SpatialAlert, haversine_m};
 
@@ -92,6 +93,10 @@ struct Inner {
     interactions: Vec<AgentInteractionRecord>,
     wire_log: VecDeque<WireFrame>,
     active_route: Option<Value>,
+    /// The request that produced `active_route`, so the agent can change it.
+    route_args: Option<Value>,
+    /// The request for a faster stop order offered with `active_route`.
+    offer: Option<Value>,
     pin: Pin,
     map_pois: Vec<MapPoi>,
     map_buildings: Vec<BuildingFootprint>,
@@ -101,7 +106,7 @@ struct Inner {
     last_accepted_fix: Option<(f64, f64)>,
 }
 
-/// Mutable workbench state; also the in-process stand-in for Saiy's `agent.sock` / `board.sock`.
+/// Mutable workbench state; also the in-process stand-in for the agent's `agent.sock` / `board.sock`.
 pub struct WorkbenchState {
     inner: Mutex<Inner>,
 }
@@ -116,6 +121,8 @@ impl WorkbenchState {
                 interactions: Vec::new(),
                 wire_log: VecDeque::new(),
                 active_route: None,
+                route_args: None,
+                offer: None,
                 pin,
                 map_pois: Vec::new(),
                 map_buildings: Vec::new(),
@@ -144,7 +151,7 @@ impl WorkbenchState {
         g.wire_log.truncate(MAX_WIRE_LOG);
     }
 
-    /// Mirrors what Saiy's `agent.sock` would do with an `announce` / `ask` / `withdraw` envelope.
+    /// Mirrors what the agent's `agent.sock` would do with an `announce` / `ask` / `withdraw` envelope.
     fn handle_agent_message(&self, msg: &Value) {
         let s = |k: &str| msg.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         match s("op").as_str() {
@@ -451,6 +458,16 @@ impl Workbench {
         let pin_pt = (pin.lat, pin.lon);
 
         if tool == "execute" {
+            if args.get("accept_offer").and_then(Value::as_bool) == Some(true) {
+                let Some(offered) = self.state.lock().offer.clone() else {
+                    return json!({
+                        "ok": false,
+                        "error_code": "no_offer",
+                        "error": "No faster order is on offer; send the full route request instead.",
+                    });
+                };
+                args = offered;
+            }
             self.refused.apply(&mut args, pin_pt);
             self.hydrate_for_execute(&args, pin_pt).await;
         }
@@ -473,11 +490,15 @@ impl Workbench {
         }
         let ok = reply.get("ok").and_then(Value::as_bool) == Some(true);
 
+        // Searches and ETA checks leave the route on the map alone.
         if ok && tool == "execute"
             && let Some(result) = reply.get("result")
-            && result.get("encoded_polyline6").is_some()
+            && is_map_route(result)
         {
-            self.state.lock().active_route = Some(result.clone());
+            let mut g = self.state.lock();
+            g.active_route = Some(result.clone());
+            g.offer = offers_faster_order(result).then(|| without_stop_order(&args));
+            g.route_args = Some(args.clone());
         }
         if ok && tool == "resolve_alert" {
             let alert_id = args.get("alert_id").and_then(Value::as_str).unwrap_or("");
@@ -688,6 +709,33 @@ impl ToolExecutor for Workbench {
     }
 }
 
+/// Only a `route` result with a shape replaces what the map shows.
+fn is_map_route(result: &Value) -> bool {
+    result.get("action").and_then(Value::as_str) == Some("route")
+        && result
+            .get("encoded_polyline6")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+}
+
+fn offers_faster_order(result: &Value) -> bool {
+    result
+        .get("summary")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.contains(FASTER_ORDER_NOTE))
+}
+
+fn without_stop_order(args: &Value) -> Value {
+    let mut args = args.clone();
+    if let Some(stops) = args.get_mut("stops").and_then(Value::as_array_mut) {
+        for stop in stops.iter_mut().filter_map(Value::as_object_mut) {
+            stop.remove("before_via");
+            stop.remove("after_via");
+        }
+    }
+    args
+}
+
 // ----- HTTP layer ---------------------------------------------------------------------------
 
 fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -755,6 +803,16 @@ async fn api_chat(Session(wb): Session, Json(body): Json<Value>) -> Response {
     let model = body.get("model").and_then(Value::as_str);
     let pin = wb.pin();
     let mut snapshot = wb.snapshot().await;
+    {
+        let g = wb.state.lock();
+        if let (Some(route), Some(args)) = (&g.active_route, &g.route_args) {
+            snapshot["map_route"] = json!({
+                "summary": route.get("summary"),
+                "request": args,
+                "faster_order_on_offer": g.offer.is_some(),
+            });
+        }
+    }
     if let Some(download) = wb.active_download() {
         snapshot["map_download"] = download;
     }
@@ -855,6 +913,8 @@ async fn api_reset(Session(wb): Session) -> Response {
     {
         let mut g = wb.state.lock();
         g.active_route = None;
+        g.route_args = None;
+        g.offer = None;
         g.interactions.clear();
         g.wire_log.clear();
     }
@@ -891,4 +951,18 @@ pub fn build_workbench_router(wb: Arc<Workbench>) -> Router {
         }
     }
     router
+}
+
+#[cfg(test)]
+mod map_route_tests {
+    use super::*;
+
+    #[test]
+    fn searches_keep_the_route_and_offers_drop_the_stop_order() {
+        assert!(is_map_route(&json!({ "action": "route", "encoded_polyline6": "ab" })));
+        assert!(!is_map_route(&json!({ "action": "search_nearby", "encoded_polyline6": "" })));
+        assert!(!is_map_route(&json!({ "action": "eta", "encoded_polyline6": "ab" })));
+        let args = json!({ "stops": [{ "query": "flowers", "before_via": "x", "after_via": "y" }] });
+        assert_eq!(without_stop_order(&args), json!({ "stops": [{ "query": "flowers" }] }));
+    }
 }

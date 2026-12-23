@@ -24,12 +24,17 @@ Docker container on Render** (`$PORT`). No TS fallback anywhere. Work is on `rus
   only (a restart returns everyone to the default pin). Requests without the header, `/v1/*` and
   the local socket share a default session. Saved places, avoids, watches, geofences and trip
   history are shared on purpose.
+- A requested stop order is kept, and the reply names a quicker order when it saves 2+ minutes. If
+  the user accepts, the model sends `accept_offer=true` and the server reruns the offered request.
+- Only `action="route"` results replace the route on the map; searches and ETA checks do not.
+- The backend has no assistant name: `[agent_link]`, `LOCATION_AGENT_LINK_ENABLED`, and
+  `LOCATION_RUNTIME_DIR` (else `$XDG_RUNTIME_DIR/agent.location`, else `/tmp/agent.location-<uid>`).
 - Refused roads are remembered per session in Rust (`workbench/refused.rs`); `allow_places` or
   Reset lifts them. Reset also ends guidance.
 
 ## Verified in the Docker image (no Gemini, via `/api/tool`)
 
-78 Rust tests pass. 20 sessions used 133 MB; two long routes afterwards left it at 350 MB. Airport 8.2 km; Jamshedpur 134 km; refused roads 0 m; via, stops, loop,
+79 Rust tests pass. 20 sessions used 133 MB; two long routes afterwards left it at 350 MB. Airport 8.2 km; Jamshedpur 134 km; refused roads 0 m; via, stops, loop,
 no-flyovers, saved avoid rule, off-route and reroute work.
 Real Gemini chat worked earlier for the airport and Manhattan; it has **not** been re-run since the
 refused-road fixes. The browser token prompt has never been tried in a real browser.

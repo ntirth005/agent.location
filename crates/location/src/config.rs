@@ -15,7 +15,7 @@ pub struct AppConfig {
     pub feeds: FeedsConfig,
     pub enrichment: EnrichmentConfig,
     pub geocoding: GeocodingConfig,
-    pub saiy: SaiyConfig,
+    pub agent_link: AgentLinkConfig,
     pub routing: RoutingConfig,
     pub scoring: ScoringConfig,
     pub spatial_index: SpatialIndexConfig,
@@ -193,7 +193,7 @@ impl Default for GeocodingConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SaiyConfig {
+pub struct AgentLinkConfig {
     pub enabled: bool,
     pub runtime_dir: String,
     pub socket_name: String,
@@ -203,7 +203,7 @@ pub struct SaiyConfig {
     pub queue_capacity: usize,
 }
 
-impl Default for SaiyConfig {
+impl Default for AgentLinkConfig {
     fn default() -> Self {
         Self {
             enabled: false,
@@ -381,14 +381,14 @@ impl AppConfig {
         if let Ok(dir) = std::env::var("LOCATION_STATIC_DIR") {
             cfg.workbench.static_dir = dir;
         }
-        if let Ok(enabled) = std::env::var("LOCATION_SAIY_ENABLED") {
+        if let Ok(enabled) = std::env::var("LOCATION_AGENT_LINK_ENABLED") {
             let trimmed = enabled.trim().to_ascii_lowercase();
-            cfg.saiy.enabled = matches!(trimmed.as_str(), "1" | "true" | "yes" | "on");
+            cfg.agent_link.enabled = matches!(trimmed.as_str(), "1" | "true" | "yes" | "on");
         }
-        if let Ok(runtime_dir) = std::env::var("SAIY_RUNTIME_DIR")
+        if let Ok(runtime_dir) = std::env::var("LOCATION_RUNTIME_DIR")
             && !runtime_dir.trim().is_empty()
         {
-            cfg.saiy.runtime_dir = runtime_dir;
+            cfg.agent_link.runtime_dir = runtime_dir;
         }
         Ok(cfg)
     }

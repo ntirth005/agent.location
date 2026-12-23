@@ -31,7 +31,7 @@ struct ThrottleState {
 /// Thin Unix-domain-socket client pushing strictly typed `[namespaces.location]` keys to `board.sock`.
 ///
 /// Free-text strings (`current_road`, `locality`, `nearest_landmark`, `destination_label`,
-/// `next_turn.instruction`) are intentionally omitted to satisfy Saiy blackboard hygiene.
+/// `next_turn.instruction`) are intentionally omitted to satisfy blackboard hygiene.
 #[derive(Debug)]
 pub struct BoardClient {
     socket_path: PathBuf,

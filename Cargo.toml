@@ -33,8 +33,8 @@ name = "routing_and_intent_compiler"
 path = "crates/location/tests/routing_and_intent_compiler.rs"
 
 [[test]]
-name = "saiy_agent_link_integration"
-path = "crates/location/tests/saiy_agent_link_integration.rs"
+name = "agent_link_integration"
+path = "crates/location/tests/agent_link_integration.rs"
 
 [[test]]
 name = "sensors_aqi_and_geofences"
