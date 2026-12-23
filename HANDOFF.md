@@ -49,15 +49,14 @@ Docker container on Render** (`$PORT`). No TS fallback anywhere. Work is on `rus
 
 - Road graphs are cached per database (`router.rs` `GraphCache`), shared by sessions and dropped when
   roads change; avoided roads are a per-request overlay on the shared graph.
-- `LOCATION_PUBLIC_WEB=true` (set in `render.yaml`) opens `/api/*` without the token; `/v1/*` keeps
+- `LOCATION_PUBLIC_WEB=true` (the image default, also in `render.yaml`) opens `/api/*` without the token; `/v1/*` keeps
   it. Visitors without the token get 10 chat messages a day per address (`LOCATION_CLIENT_IP_HEADER`)
   and 200 together (`workbench/auth.rs`); counts are in memory. The token lifts the limit.
 - The chat agent answers only map and trip questions (a rule in the system prompt, `gemini.rs`);
   messages are limited to 1500 characters.
 - Live at https://agent-location.onrender.com, deployed from `main`. Work directly on `main`.
-- Feedback form: `ui/components/FeedbackButton.tsx` (header) + `cloudflare/feedback` (Worker + D1).
-  Hidden until the page is built with `VITE_FEEDBACK_URL`; setup steps are in its README. Not
-  deployed to Cloudflare yet.
+- Feedback form: `ui/components/FeedbackButton.tsx` (header) emails entries through Web3Forms. Hidden
+  when `VITE_WEB3FORMS_KEY` is empty; the Dockerfile sets it (a public key).
 - Target host: Render Free (`render.yaml`; 0.1 CPU, 512 MB, no disk, sleeps after 15 min, so saved
   data is lost). At that size: airport 0.6-1.6 s, Jamshedpur 4.5-7.4 s, repeat trip with stops
   ~5 s, first one with new names ~35 s. Route budget is 25 s for this reason.

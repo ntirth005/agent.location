@@ -1,21 +1,21 @@
 import { useRef, useState, type FormEvent } from 'react';
 import { MessageSquare, Star, X } from 'lucide-react';
 
-/** The Worker in `cloudflare/feedback`, set at build time. Without it there is no button. */
-const FEEDBACK_URL = (import.meta.env.VITE_FEEDBACK_URL ?? '').trim();
+/** Web3Forms emails each entry to the key's owner. The key is public by design; without it, set at
+ * build time, there is no button. */
+const ACCESS_KEY = (import.meta.env.VITE_WEB3FORMS_KEY ?? '').trim();
 
+const LABEL = 'block text-xs font-medium text-[var(--text-primary)] space-y-1';
 const FIELD =
-  'w-full px-3 py-2 rounded-lg text-sm bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-teal-600 dark:focus:border-teal-400';
+  'block w-full px-3 py-2 rounded-lg text-sm font-normal bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-teal-600 dark:focus:border-teal-400';
 
 export function FeedbackButton() {
   const dialog = useRef<HTMLDialogElement>(null);
   const [rating, setRating] = useState<number | null>(null);
-  const [message, setMessage] = useState('');
-  const [contact, setContact] = useState('');
   const [status, setStatus] = useState<'idle' | 'sending' | 'sent'>('idle');
   const [error, setError] = useState<string | null>(null);
 
-  if (!FEEDBACK_URL) return null;
+  if (!ACCESS_KEY) return null;
 
   const open = () => {
     if (status === 'sent') setStatus('idle');
@@ -23,22 +23,28 @@ export function FeedbackButton() {
     dialog.current?.showModal();
   };
 
-  const submit = async (e: FormEvent) => {
+  const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    const fields = Object.fromEntries(new FormData(e.currentTarget));
     setStatus('sending');
     setError(null);
     try {
-      const res = await fetch(FEEDBACK_URL, {
+      const res = await fetch('https://api.web3forms.com/submit', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rating, message, contact }),
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+          access_key: ACCESS_KEY,
+          subject: 'agent.location feedback',
+          rating: rating === null ? 'none' : `${rating} of 5`,
+          ...fields,
+        }),
       });
       const data = await res.json();
-      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (!res.ok || !data.success) {
+        throw new Error(data.message || data.body?.message || `HTTP ${res.status}`);
+      }
       setStatus('sent');
       setRating(null);
-      setMessage('');
-      setContact('');
     } catch (err) {
       setStatus('idle');
       setError(err instanceof Error ? err.message : String(err));
@@ -60,7 +66,7 @@ export function FeedbackButton() {
         aria-labelledby="feedback-title"
         className="m-auto w-[min(26rem,calc(100%-2rem))] p-5 rounded-xl bg-[var(--surface)] text-[var(--text-primary)] border border-[var(--border-hairline)] shadow-xl backdrop:bg-black/40"
       >
-        <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center justify-between">
           <h2 id="feedback-title" className="text-base font-semibold">
             Send feedback
           </h2>
@@ -69,12 +75,43 @@ export function FeedbackButton() {
           </button>
         </div>
         {status === 'sent' ? (
-          <p role="status" className="text-sm">
-            Thank you! Your feedback was sent.
+          <p role="status" className="mt-3 text-sm">
+            Thank you! Your feedback was sent. We may reply to your email.
           </p>
         ) : (
-          <form onSubmit={(e) => void submit(e)} className="space-y-3">
-            <div role="group" aria-label="Rating (optional)" className="flex gap-1">
+          <form onSubmit={(e) => void submit(e)} className="mt-1 space-y-3">
+            <p className="text-sm text-[var(--text-muted)]">
+              Tell us what worked, what went wrong, or what you would like to see.
+            </p>
+            <label className={LABEL}>
+              <span>Name</span>
+              <input name="name" type="text" required maxLength={100} autoComplete="name" className={FIELD} />
+            </label>
+            <label className={LABEL}>
+              <span>Email</span>
+              <input
+                name="email"
+                type="email"
+                required
+                maxLength={200}
+                autoComplete="email"
+                placeholder="you@example.com"
+                className={FIELD}
+              />
+            </label>
+            <label className={LABEL}>
+              <span>Description</span>
+              <textarea
+                name="message"
+                required
+                rows={4}
+                maxLength={2000}
+                placeholder="For example: the route to the airport missed my pharmacy stop."
+                className={FIELD}
+              />
+            </label>
+            <div role="group" aria-label="Rating (optional)" className="flex items-center gap-1">
+              <span className="mr-1 text-xs font-medium">Rating (optional)</span>
               {[1, 2, 3, 4, 5].map((n) => (
                 <button
                   key={n}
@@ -94,27 +131,10 @@ export function FeedbackButton() {
                 </button>
               ))}
             </div>
-            <textarea
-              required
-              rows={4}
-              maxLength={2000}
-              value={message}
-              onChange={(e) => setMessage(e.target.value)}
-              aria-label="Your feedback"
-              placeholder="What worked, and what didn't?"
-              className={FIELD}
-            />
-            <input
-              type="text"
-              maxLength={200}
-              value={contact}
-              onChange={(e) => setContact(e.target.value)}
-              aria-label="Contact (optional)"
-              placeholder="Email or phone, if you want a reply (optional)"
-              className={FIELD}
-            />
+            {/* Hidden from people; only bots tick it. */}
+            <input type="checkbox" name="botcheck" tabIndex={-1} aria-hidden="true" className="hidden" />
             <p className="text-xs text-[var(--text-muted)]">
-              Only what you type here is sent, not your chat, route or location.
+              Only what you type here is sent (through Web3Forms), not your chat, route or location.
             </p>
             {error && (
               <p role="alert" className="text-sm text-red-700 dark:text-red-300">
@@ -123,7 +143,7 @@ export function FeedbackButton() {
             )}
             <button
               type="submit"
-              disabled={status === 'sending' || !message.trim()}
+              disabled={status === 'sending'}
               className="w-full py-2 rounded-lg text-sm font-medium bg-slate-900 text-white hover:bg-slate-800 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400 disabled:opacity-40 transition-colors"
             >
               {status === 'sending' ? 'Sending…' : 'Send'}

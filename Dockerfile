@@ -7,8 +7,9 @@ COPY package.json package-lock.json ./
 RUN npm ci
 COPY tsconfig.json vite.config.ts index.html ./
 COPY ui ./ui
-# Optional: address of the Cloudflare feedback Worker (cloudflare/feedback); empty hides the button.
-ARG VITE_FEEDBACK_URL=
+# Web3Forms key for the feedback form. Public by design: it can only email its owner. Empty hides
+# the button.
+ARG VITE_WEB3FORMS_KEY=4bf3f6be-b944-4dd4-8bce-0e079da15f82
 RUN npm run build
 
 # Stage 2: build the Rust backend.
@@ -53,10 +54,13 @@ ENV RUST_LOG=info \
     LOCATION_STATIC_DIR=/app/dist \
     LOCATION_DB_PATH=/data/location.db \
     LOCATION_SEED_DB=/app/seed/location.db \
-    MALLOC_ARENA_MAX=2
+    MALLOC_ARENA_MAX=2 \
+    LOCATION_PUBLIC_WEB=true \
+    LOCATION_CLIENT_IP_HEADER=cf-connecting-ip
 # Render injects PORT; locationd binds 0.0.0.0:$PORT. Required at runtime:
-#   LOCATION_BEARER_TOKEN (required; protects /api/* and /v1/*), GEMINI_API_KEY (chat agent),
-#   LOCATION_PUBLIC_WEB (optional; true = the page works without the token),
+#   LOCATION_BEARER_TOKEN (required; protects /v1/*), GEMINI_API_KEY (chat agent),
+#   LOCATION_PUBLIC_WEB (true above: the page works without the token; false = it asks for it),
+#   LOCATION_CLIENT_IP_HEADER (above: set by Cloudflare, which Render uses; change it elsewhere),
 #   TRAFFIC_API_KEY (optional; TomTom live traffic),
 #   LOCATION_ALLOWED_ORIGINS (optional; sites allowed to call this server, if the page is elsewhere).
 EXPOSE 10000
