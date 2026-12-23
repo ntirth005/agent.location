@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use location::sinks::EventBufferSink;
 use location::types::{
-    IntentAction, OsmRoad, RoutePreference, RouteWaypoint, SpatialIntent, VehicleProfile,
+    IntentAction, OsmPoi, OsmRoad, RoutePreference, RouteWaypoint, SpatialIntent, VehicleProfile,
 };
 use location::valhalla::{RouteRequest, RoutingBackend};
 use location::{
@@ -267,4 +267,101 @@ async fn location_engine_runs_without_external_valhalla_in_embedded_mode() {
     assert!(res.ok);
     assert!(res.total_distance_km > 0.5);
     assert!(!res.encoded_polyline6.is_empty());
+}
+
+fn grid_engine(dir: &std::path::Path) -> LocationEngine<EventBufferSink> {
+    let store = MemoryStore::open(&dir.join("location.db")).unwrap();
+    seed_grid(&store);
+    let mut cfg = AppConfig::default();
+    cfg.runtime.db_path = dir.join("location.db").to_string_lossy().to_string();
+    cfg.runtime.routing_backend = "embedded".to_string();
+    cfg.feeds.weather_aqi_enabled = false;
+    LocationEngine::new(cfg, store, Arc::new(EventBufferSink::new(16)))
+}
+
+#[tokio::test]
+async fn lookup_finds_roads_and_says_when_a_name_or_feed_is_missing() {
+    let dir = tempdir().unwrap();
+    let engine = grid_engine(dir.path());
+    let ask = |v: serde_json::Value| engine.lookup(serde_json::from_value(v).unwrap());
+
+    let hit = ask(serde_json::json!({ "op": "find", "query": "North Ground Road" }))
+        .await
+        .unwrap();
+    assert_eq!(hit["found"], true);
+    assert_eq!(hit["roads"][0]["name"], "North Ground Road");
+
+    let miss = ask(serde_json::json!({ "op": "find", "query": "Zebra Crescent" }))
+        .await
+        .unwrap();
+    assert_eq!(miss["found"], false);
+
+    let near = ask(serde_json::json!({ "op": "near", "place": "23.340,85.287", "radius_m": 1500 }))
+        .await
+        .unwrap();
+    assert!(near["roads"].as_array().unwrap().len() >= 2, "{near}");
+
+    let now = ask(serde_json::json!({ "op": "conditions", "place": "23.340,85.287" }))
+        .await
+        .unwrap();
+    assert!(
+        now["weather"].is_null(),
+        "an absent feed must read as unknown: {now}"
+    );
+    assert_eq!(now["traffic"]["available"], false);
+}
+
+#[tokio::test]
+async fn trips_with_a_via_road_never_offer_an_alternative_that_skips_it() {
+    let dir = tempdir().unwrap();
+    let engine = grid_engine(dir.path());
+    let intent: SpatialIntent = serde_json::from_value(serde_json::json!({
+        "action": "route",
+        "origin": "23.340,85.280",
+        "destination": "23.340,85.294",
+        "via_roads": ["North Ground Road"],
+    }))
+    .unwrap();
+    let res = engine.execute(intent).await.unwrap();
+    assert!(!res.candidates.is_empty());
+    for c in &res.candidates {
+        assert!(
+            c.key_roads.iter().any(|r| r == "North Ground Road"),
+            "{c:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_city_name_means_the_city_not_its_airport() {
+    let dir = tempdir().unwrap();
+    let engine = grid_engine(dir.path());
+    let store = MemoryStore::open(&dir.path().join("location.db")).unwrap();
+    let place = |id: &str, name: &str, category: &str, lat: f64, lon: f64| {
+        let (h3_res9, h3_res10) = lat_lon_to_h3_i64(lat, lon).unwrap();
+        OsmPoi {
+            osm_id: id.to_string(),
+            name: name.to_string(),
+            category: category.to_string(),
+            raw_tags_json: "{}".to_string(),
+            lat,
+            lon,
+            h3_res9,
+            h3_res10,
+        }
+    };
+    store
+        .bulk_upsert_pois(vec![
+            place("node:1", "Gridville Airport", "airport", 23.345, 85.290),
+            place("node:2", "Gridville", "place", 23.340, 85.294),
+        ])
+        .await
+        .unwrap();
+    let intent: SpatialIntent = serde_json::from_value(serde_json::json!({
+        "action": "route", "origin": "23.340,85.280", "destination": "Gridville",
+    }))
+    .unwrap();
+    let res = engine.execute(intent).await.unwrap();
+    assert!(res.disambiguation.is_none(), "{}", res.summary);
+    assert!(res.summary.contains("Gridville") && !res.summary.contains("Airport"), "{}", res.summary);
 }

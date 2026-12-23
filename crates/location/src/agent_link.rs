@@ -16,6 +16,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+use crate::executor::lookup::LookupRequest;
 use crate::board::verify_peer_uid;
 use crate::executor::LocationEngine;
 use crate::ports::{EngineError, EventSink};
@@ -352,6 +353,26 @@ pub fn build_agent_card() -> Value {
                 "offered": true
             },
             {
+                "name": "lookup",
+                "description": "Read the map without changing the route. op=find: does a road or place exist, and where. op=near: roads and places around a point. op=conditions: weather, air quality and traffic now.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "op": {"type": "string", "enum": ["find", "near", "conditions"]},
+                        "query": {"type": "string"},
+                        "place": {"type": "string"},
+                        "radius_m": {"type": "number"},
+                        "limit": {"type": "integer"}
+                    },
+                    "required": ["op"]
+                },
+                "mode": "call",
+                "min_risk": "read_only",
+                "context_needs": [],
+                "task_kind": "task",
+                "offered": true
+            },
+            {
                 "name": "resolve_alert",
                 "description": "Apply a user outcome (approved, rejected, ignored, expired) to a pending spatial alert.",
                 "parameters": {
@@ -428,6 +449,7 @@ pub fn build_agent_card() -> Value {
             {"category": "location.memory", "tool": "memory"},
             {"category": "location.watch", "tool": "watch"},
             {"category": "location.snapshot", "tool": "snapshot"},
+            {"category": "location.lookup", "tool": "lookup"},
             {"category": "location.alert_resolve", "tool": "resolve_alert"},
             {"category": "location.plan_compare", "tool": "compare_candidates"},
             {"category": "location.plan_select", "tool": "select_candidate"},
@@ -633,6 +655,7 @@ impl<S: EventSink> AgentLinkServer<S> {
             ],
         );
         tool_properties.insert("snapshot", &[]);
+        tool_properties.insert("lookup", &["op", "query", "place", "radius_m", "limit"]);
         tool_properties.insert("resolve_alert", &["alert_id", "outcome", "user_text"]);
         tool_properties.insert(
             "compare_candidates",
@@ -970,6 +993,18 @@ impl<S: EventSink> AgentLinkServer<S> {
             "snapshot" => {
                 let ambient = self.engine.ambient_snapshot().await;
                 ok_reply(ambient)
+            }
+            "lookup" => {
+                let req: LookupRequest = match serde_json::from_value(args) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return error_reply("bad_args", format!("invalid lookup args: {err}"), false);
+                    }
+                };
+                match self.engine.lookup(req).await {
+                    Ok(result) => ok_reply(result),
+                    Err(err) => map_engine_error(err),
+                }
             }
             "resolve_alert" => {
                 let alert_id = args

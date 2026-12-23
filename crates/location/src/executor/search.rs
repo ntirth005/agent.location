@@ -5,6 +5,8 @@ use chrono::{Local, NaiveDateTime, Utc};
 use h3o::{LatLng, Resolution};
 use tokio::task::JoinSet;
 
+use super::lookup::distinct_places;
+use super::normalize::levenshtein_bounded;
 use crate::feeds::LazyWebEnrichmentService;
 use crate::memory::{MemoryStore, cell_to_i64};
 use crate::ports::{EngineError, EventSink};
@@ -138,10 +140,14 @@ impl<S: EventSink> LocationEngine<S> {
                         if name_l.contains(&q_lower) || tags_l.contains(&q_lower) {
                             return true;
                         }
-                        !query_tokens.is_empty()
-                            && query_tokens
-                                .iter()
-                                .any(|tok| name_l.contains(tok) || tags_l.contains(tok))
+                        if query_tokens
+                            .iter()
+                            .any(|tok| name_l.contains(tok) || tags_l.contains(tok))
+                        {
+                            return true;
+                        }
+                        // "Apollo Pharmacy" is mapped as "appolo pharmcy".
+                        misspelt_name(&q_lower, &name_l)
                     });
 
                     let mut seen: HashSet<String> =
@@ -182,6 +188,7 @@ impl<S: EventSink> LocationEngine<S> {
             let db = haversine_m(origin.lat, origin.lon, b.lat, b.lon);
             da.total_cmp(&db)
         });
+        let mut candidates = distinct_places(candidates);
         candidates.truncate(15);
 
         let overlay_map = self.load_overlay_map_for_pois(&candidates).await?;
@@ -1323,4 +1330,27 @@ pub(super) fn nearest_point_index(poly: &[(f64, f64)], target: (f64, f64)) -> Op
             da.total_cmp(&db)
         })
         .map(|(idx, _)| idx)
+}
+
+/// Every word of `query` is in `name`, allowing two typos in words of six letters or more.
+pub(super) fn misspelt_name(query: &str, name: &str) -> bool {
+    let have: Vec<&str> = name.split_whitespace().collect();
+    let mut words = query.split_whitespace().peekable();
+    words.peek().is_some()
+        && words.all(|w| {
+            let typos = if w.len() >= 6 { 2 } else { 0 };
+            have.iter().any(|h| levenshtein_bounded(w, h, typos).is_some())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::misspelt_name;
+
+    #[test]
+    fn long_words_may_be_misspelt_short_ones_may_not() {
+        assert!(misspelt_name("apollo pharmacy", "appolo pharmcy"));
+        assert!(!misspelt_name("apollo pharmacy", "apollo tyres"));
+        assert!(!misspelt_name("sbi atm", "sbm atm"));
+    }
 }

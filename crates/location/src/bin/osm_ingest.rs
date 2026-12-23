@@ -66,7 +66,9 @@ where
             "car_repair" | "motorcycle_repair" => return Some("mechanic"),
             "hardware" => return Some("hardware"),
             "mall" | "department_store" => return Some("mall"),
-            _ => {}
+            "vacant" | "no" => {}
+            // Kept as "shop"; the exact type stays searchable in the tags.
+            _ => return Some("shop"),
         }
     }
     if let Some(v) = amenity {
@@ -82,6 +84,9 @@ where
             "cinema" | "theatre" => return Some("cinema"),
             "school" | "college" | "university" => return Some("education"),
             "police" | "post_office" => return Some("civic"),
+            "toilets" => return Some("toilets"),
+            "place_of_worship" | "marketplace" => return Some("landmark"),
+            "doctors" => return Some("hospital"),
             _ => {}
         }
     }
@@ -130,7 +135,8 @@ where
     for (k, v) in tags {
         if matches!(
             k,
-            "opening_hours" | "brand" | "phone" | "contact:phone" | "cuisine" | "place"
+            "opening_hours" | "brand" | "phone" | "contact:phone" | "cuisine" | "place" | "shop"
+                | "amenity" | "alt_name" | "name:en" | "name:hi" | "operator" | "addr:street"
         ) {
             let key = if k == "contact:phone" { "phone" } else { k };
             map.entry(key.to_string())
@@ -492,18 +498,48 @@ fn main() -> Result<()> {
 }
 
 fn extract_name_and_category(tags: &[(&str, &str)]) -> Option<(String, &'static str)> {
-    let name = tags
-        .iter()
-        .find(|(k, _)| *k == "name")
-        .map(|(_, v)| v.trim())
-        .filter(|v| !v.is_empty())?;
+    let tag = |key: &str| {
+        tags.iter().find(|(k, _)| *k == key).map(|(_, v)| v.trim()).filter(|v| !v.is_empty())
+    };
     let cat = normalize_osm_category(tags.iter().copied())?;
-    Some((name.to_string(), cat))
+    if let Some(name) = ["name", "name:en", "brand", "operator"].into_iter().find_map(tag) {
+        return Some((name.to_string(), cat));
+    }
+    // Useful even without a name: an unnamed pharmacy still sells medicine.
+    let label = match cat {
+        "pharmacy" => "Unnamed pharmacy",
+        "fuel" => "Unnamed fuel station",
+        "ev_charge" => "Unnamed EV charger",
+        "atm" => "Unnamed ATM or bank",
+        "hospital" => "Unnamed clinic or hospital",
+        "supermarket" => "Unnamed grocery shop",
+        "florist" => "Unnamed flower shop",
+        "bakery" => "Unnamed bakery",
+        "mechanic" => "Unnamed repair shop",
+        "parking" => "Unnamed parking",
+        "toilets" => "Unnamed toilets",
+        _ => return None,
+    };
+    Some((label.to_string(), cat))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unnamed_useful_places_are_kept() {
+        let label = |tags: &[(&str, &str)]| extract_name_and_category(tags);
+        assert_eq!(
+            label(&[("amenity", "pharmacy")]),
+            Some(("Unnamed pharmacy".to_string(), "pharmacy"))
+        );
+        assert_eq!(
+            label(&[("shop", "clothes"), ("name", "Style")]),
+            Some(("Style".to_string(), "shop"))
+        );
+        assert_eq!(label(&[("shop", "clothes")]), None);
+    }
 
     #[test]
     fn test_normalize_everyday_categories() {

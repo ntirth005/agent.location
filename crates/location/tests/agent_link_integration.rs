@@ -250,13 +250,13 @@ async fn test_agent_card_bounds_permissions_pid_lock_and_describe() {
     assert_eq!(desc["card"]["contract"], 1);
 
     let tools = desc["card"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
     let resolve_tool = tools
         .iter()
         .find(|t| t["name"] == "resolve_alert")
         .expect("resolve_alert tool present");
     assert_eq!(resolve_tool["offered"], false);
-    assert_eq!(desc["card"]["claims"].as_array().unwrap().len(), 8);
+    assert_eq!(desc["card"]["claims"].as_array().unwrap().len(), 9);
     assert_eq!(
         desc["card"]["interactions"],
         json!(["notice", "question", "approval"])

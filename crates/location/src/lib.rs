@@ -1,3 +1,5 @@
+#![recursion_limit = "256"] // the tool declarations are one large `json!`
+
 pub mod agent_link;
 pub mod board;
 pub mod config;

@@ -39,6 +39,9 @@ use refused::RefusedRoads;
 use session::{Session, Sessions};
 
 const MAX_WIRE_LOG: usize = 80;
+/// Plans whose alternatives can still be chosen.
+const MAX_PLANS: usize = 16;
+const CONDITIONS_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 const MAX_INTERACTIONS: usize = 60;
 
 fn now_ms() -> i64 {
@@ -97,6 +100,13 @@ struct Inner {
     route_args: Option<Value>,
     /// The request for a faster stop order offered with `active_route`.
     offer: Option<Value>,
+    /// Requests behind recent plans (`plan_id`, request), so a chosen alternative keeps its request.
+    plans: VecDeque<(String, Value)>,
+    /// What happened to the route when the pin last moved.
+    route_note: Option<String>,
+    /// Weather and air at the pin, and when they were last asked for.
+    conditions: Option<Value>,
+    conditions_asked: Option<std::time::Instant>,
     pin: Pin,
     map_pois: Vec<MapPoi>,
     map_buildings: Vec<BuildingFootprint>,
@@ -123,6 +133,10 @@ impl WorkbenchState {
                 active_route: None,
                 route_args: None,
                 offer: None,
+                plans: VecDeque::new(),
+                route_note: None,
+                conditions: None,
+                conditions_asked: None,
                 pin,
                 map_pois: Vec::new(),
                 map_buildings: Vec::new(),
@@ -274,6 +288,8 @@ pub struct Workbench {
     cfg: WorkbenchConfig,
     telemetry_lock: tokio::sync::Mutex<()>,
     refused: RefusedRoads,
+    /// One recalculation at a time when the pin moves; the last one sees the latest pin.
+    reroute_lock: tokio::sync::Mutex<()>,
     /// Shared by all sessions: one city download at a time.
     download_gate: Arc<tokio::sync::Semaphore>,
     /// Buildings and map note from the start-up sync, copied into new sessions.
@@ -321,6 +337,7 @@ impl Workbench {
             cfg,
             telemetry_lock: tokio::sync::Mutex::new(()),
             refused: RefusedRoads::default(),
+            reroute_lock: tokio::sync::Mutex::new(()),
             download_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             boot_map: Arc::default(),
         })
@@ -341,6 +358,7 @@ impl Workbench {
             cfg: self.cfg.clone(),
             telemetry_lock: tokio::sync::Mutex::new(()),
             refused: RefusedRoads::default(),
+            reroute_lock: tokio::sync::Mutex::new(()),
             download_gate: Arc::clone(&self.download_gate),
             boot_map: Arc::clone(&self.boot_map),
         });
@@ -376,6 +394,26 @@ impl Workbench {
             lon: cfg.default_pin_lon,
             label: cfg.default_pin_label.clone(),
         }))
+    }
+
+    /// Alerts still on screen, for the chat agent.
+    fn open_alerts(&self) -> Vec<Value> {
+        let now = now_ms() / 1000;
+        self.state
+            .lock()
+            .interactions
+            .iter()
+            .filter(|i| i.status == "pending" && i.expires_at.is_none_or(|t| t > now))
+            .take(5)
+            .map(|i| {
+                json!({
+                    "alert_id": i.alert_id,
+                    "event": i.event,
+                    "text": i.summary,
+                    "needs_answer": i.op == "ask",
+                })
+            })
+            .collect()
     }
 
     fn pin(&self) -> Pin {
@@ -450,12 +488,31 @@ impl Workbench {
     }
 
     /// Calls one `agent_link` tool (`execute|memory|watch|snapshot|resolve_alert`) in-process.
-    pub async fn call_tool(&self, tool: &str, mut args: Value, ctx: Option<&Value>) -> Value {
+    pub async fn call_tool(&self, tool: &str, args: Value, ctx: Option<&Value>) -> Value {
+        self.run_tool(tool, args, ctx, true).await
+    }
+
+    /// `new_names`: look up names in the request online first; not needed when repeating a request.
+    async fn run_tool(
+        &self,
+        tool: &str,
+        mut args: Value,
+        ctx: Option<&Value>,
+        new_names: bool,
+    ) -> Value {
         if tool == "explore_area" {
             return self.explore_area(&args).await;
         }
         let pin = self.pin();
         let pin_pt = (pin.lat, pin.lon);
+
+        // A preview is worked out in full but changes neither the map, guidance nor refusals.
+        let preview = tool == "execute"
+            && args
+                .as_object_mut()
+                .and_then(|a| a.remove("preview"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
 
         if tool == "execute" {
             if args.get("accept_offer").and_then(Value::as_bool) == Some(true) {
@@ -468,8 +525,17 @@ impl Workbench {
                 };
                 args = offered;
             }
-            self.refused.apply(&mut args, pin_pt);
-            self.hydrate_for_execute(&args, pin_pt).await;
+            if preview {
+                args["start_guidance"] = json!(false);
+                self.refused.copy().apply(&mut args, pin_pt);
+            } else {
+                self.refused.apply(&mut args, pin_pt);
+            }
+            if new_names {
+                self.hydrate_for_execute(&args, pin_pt).await;
+            } else {
+                self.prewarm_corridor(&args, pin_pt).await;
+            }
         }
 
         let request = json!({
@@ -481,6 +547,9 @@ impl Workbench {
             "context": Self::build_context(ctx),
         });
         let mut reply = self.send_location(request).await;
+        if tool == "lookup" {
+            reply = self.widen_lookup(&args, pin_pt, reply).await;
+        }
         // A route that fails while the city is still downloading should say why.
         if tool == "execute"
             && reply.get("ok").and_then(Value::as_bool) != Some(true)
@@ -496,9 +565,31 @@ impl Workbench {
             && is_map_route(result)
         {
             let mut g = self.state.lock();
+            if let Some(id) = result.get("plan_id").and_then(Value::as_str) {
+                g.plans.push_front((id.to_string(), args.clone()));
+                g.plans.truncate(MAX_PLANS);
+            }
+            if !preview {
+                g.active_route = Some(result.clone());
+                g.offer = offers_faster_order(result).then(|| without_stop_order(&args));
+                g.route_args = Some(args.clone());
+                g.route_note = None;
+            }
+        }
+        if ok && tool == "select_candidate"
+            && let Some(result) = reply.get("result")
+            && is_map_route(result)
+        {
+            let mut g = self.state.lock();
+            let request = g
+                .plans
+                .iter()
+                .find(|(id, _)| args.get("plan_id").and_then(Value::as_str) == Some(id))
+                .map(|(_, request)| with_route_style(request, result, &args));
             g.active_route = Some(result.clone());
-            g.offer = offers_faster_order(result).then(|| without_stop_order(&args));
-            g.route_args = Some(args.clone());
+            g.offer = None;
+            g.route_args = request;
+            g.route_note = None;
         }
         if ok && tool == "resolve_alert" {
             let alert_id = args.get("alert_id").and_then(Value::as_str).unwrap_or("");
@@ -515,6 +606,64 @@ impl Workbench {
             }
         }
         reply
+    }
+
+    /// A name missing from the stored map is looked up online once, then searched again.
+    async fn widen_lookup(&self, args: &Value, pin: (f64, f64), reply: Value) -> Value {
+        let query = args.get("query").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if reply.pointer("/result/found") != Some(&json!(false)) || !self.osm.enabled() {
+            return reply;
+        }
+        if !self.osm.ensure_place(query, Some(pin)).await {
+            return reply;
+        }
+        let request = json!({
+            "op": "agent.call",
+            "v": 1,
+            "request_id": format!("req_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            "tool": "lookup",
+            "args": args,
+            "context": Self::build_context(None),
+        });
+        self.send_location(request).await
+    }
+
+    /// Works the route on the map out again from the new pin.
+    async fn reroute_from_pin(&self) {
+        let _one = self.reroute_lock.lock().await;
+        let args = {
+            let g = self.state.lock();
+            g.active_route.as_ref().and(g.route_args.clone())
+        };
+        let Some(args) = args.filter(starts_at_pin) else { return };
+        let reply = self.run_tool("execute", args, None, false).await;
+        let note = if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+            "Route updated to start from the new pin.".to_string()
+        } else {
+            let why = reply.get("error").and_then(Value::as_str).unwrap_or("no route found");
+            format!("The route still starts from the old pin: {why}.")
+        };
+        self.state.lock().route_note = Some(note);
+    }
+
+    /// Refreshes weather and air at the pin in the background, so no page load waits for it.
+    fn refresh_conditions(self: &Arc<Self>) {
+        let pin = {
+            let mut g = self.state.lock();
+            if g.conditions_asked.is_some_and(|t| t.elapsed() < CONDITIONS_EVERY) {
+                return;
+            }
+            g.conditions_asked = Some(std::time::Instant::now());
+            (g.pin.lat, g.pin.lon)
+        };
+        let wb = Arc::clone(self);
+        tokio::spawn(async move {
+            let now = wb.engine.conditions(pin.0, pin.1, false).await;
+            let mut g = wb.state.lock();
+            if (g.pin.lat, g.pin.lon) == pin {
+                g.conditions = Some(now);
+            }
+        });
     }
 
     /// Resolves every named place/road/POI query of an `execute` intent into SQLite first.
@@ -678,15 +827,24 @@ impl Workbench {
                 .filter(|l| !l.is_empty())
                 .unwrap_or_else(|| format!("{lat:.5}, {lon:.5}")),
         };
-        self.state.lock().pin = pin;
+        {
+            let mut g = self.state.lock();
+            g.pin = pin;
+            g.conditions = None;
+            g.conditions_asked = None;
+        }
 
         self.send_telemetry(lat, lon, 0.0, 0.0, Some(5.0), "two_wheeler").await?;
         if !sync_osm {
             return Ok(None);
         }
+        Ok(Some(self.sync_map(lat, lon).await))
+    }
+
+    async fn sync_map(&self, lat: f64, lon: f64) -> OsmSyncResult {
         let sync = self.osm.sync_live_osm_around_point(lat, lon).await;
         self.apply_sync(&sync);
-        Ok(Some(sync))
+        sync
     }
 
     async fn snapshot(&self) -> Value {
@@ -707,6 +865,35 @@ impl ToolExecutor for Workbench {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
         Box::pin(async move { Workbench::call_tool(self, tool, args, ctx).await })
     }
+}
+
+/// Requests with an explicit origin are not tied to the pin.
+fn starts_at_pin(args: &Value) -> bool {
+    args.get("origin").and_then(Value::as_str).map(str::trim).is_none_or(|o| {
+        matches!(
+            o.to_lowercase().as_str(),
+            "" | "live_gps" | "here" | "current location" | "my location"
+        )
+    })
+}
+
+/// The request for a chosen alternative: the plan's request plus that alternative's road style.
+fn with_route_style(request: &Value, result: &Value, choice: &Value) -> Value {
+    let mut request = request.clone();
+    let id = choice.get("candidate_id").and_then(Value::as_str).unwrap_or("");
+    let style = result
+        .get("candidates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|c| c.get("candidate_id").and_then(Value::as_str).is_some_and(|c| c.eq_ignore_ascii_case(id)))
+        .and_then(|c| c.get("profile_label"))
+        .and_then(Value::as_str);
+    if let Some(style @ ("main_roads" | "fewer_turns")) = style {
+        request["route_prefs"] = json!([style]);
+    }
+    request["start_guidance"] = choice.get("start_guidance").cloned().unwrap_or(json!(true)); // the engine's default
+    request
 }
 
 /// Only a `route` result with a shape replaces what the map shows.
@@ -743,6 +930,7 @@ fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 async fn api_state(Session(wb): Session) -> Response {
+    wb.refresh_conditions();
     let review_ctx = json!({ "authorization": "review" });
     let ((snapshot, mem), watch) = tokio::join!(
         async {
@@ -779,6 +967,8 @@ async fn api_state(Session(wb): Session) -> Response {
         "boardState": g.board_state,
         "interactions": g.interactions,
         "activeRoute": g.active_route,
+        "routeNote": g.route_note,
+        "conditions": g.conditions,
         "refusedRoads": wb.refused.list(),
         "memory": arr(&mem, "/result/entries"),
         "geofences": arr(&mem, "/result/geofences"),
@@ -813,6 +1003,15 @@ async fn api_chat(Session(wb): Session, Json(body): Json<Value>) -> Response {
             });
         }
     }
+    let known = wb.state.lock().conditions.clone();
+    snapshot["conditions"] = match known {
+        Some(c) => c,
+        None => wb.engine.conditions(pin.lat, pin.lon, false).await,
+    };
+    let alerts = wb.open_alerts();
+    if !alerts.is_empty() {
+        snapshot["alerts"] = json!(alerts);
+    }
     if let Some(download) = wb.active_download() {
         snapshot["map_download"] = download;
     }
@@ -845,8 +1044,14 @@ async fn api_drop_pin(Session(wb): Session, Json(body): Json<Value>) -> Response
     }
     let label = body.get("label").and_then(Value::as_str).map(ToString::to_string);
     let sync_osm = body.get("syncOsm").and_then(Value::as_bool) != Some(false);
-    match wb.drop_pin(lat, lon, label, sync_osm).await {
-        Ok(sync) => {
+    let old = wb.pin();
+    match wb.drop_pin(lat, lon, label, false).await {
+        Ok(_) => {
+            // The route first: the map sync below can take seconds.
+            if haversine_m(old.lat, old.lon, lat, lon) > 5.0 {
+                wb.reroute_from_pin().await;
+            }
+            let sync = if sync_osm { Some(wb.sync_map(lat, lon).await) } else { None };
             let snapshot = wb.snapshot().await;
             Json(json!({ "ok": true, "currentPin": wb.pin(), "sync": sync, "snapshot": snapshot })).into_response()
         }
@@ -884,7 +1089,11 @@ async fn api_telemetry(Session(wb): Session, Json(body): Json<Value>) -> Respons
 
 async fn api_tool(Session(wb): Session, Json(body): Json<Value>) -> Response {
     let tool = body.get("tool").and_then(Value::as_str).unwrap_or("");
-    if !["execute", "memory", "watch", "snapshot", "resolve_alert"].contains(&tool) {
+    if ![
+        "execute", "memory", "watch", "snapshot", "resolve_alert", "lookup", "compare_candidates",
+        "select_candidate",
+    ]
+    .contains(&tool) {
         return fail(StatusCode::BAD_REQUEST, "Invalid tool name.");
     }
     let args = body.get("args").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
@@ -915,6 +1124,8 @@ async fn api_reset(Session(wb): Session) -> Response {
         g.active_route = None;
         g.route_args = None;
         g.offer = None;
+        g.plans.clear();
+        g.route_note = None;
         g.interactions.clear();
         g.wire_log.clear();
     }
@@ -962,6 +1173,15 @@ mod map_route_tests {
         assert!(is_map_route(&json!({ "action": "route", "encoded_polyline6": "ab" })));
         assert!(!is_map_route(&json!({ "action": "search_nearby", "encoded_polyline6": "" })));
         assert!(!is_map_route(&json!({ "action": "eta", "encoded_polyline6": "ab" })));
+        assert!(starts_at_pin(&json!({})) && !starts_at_pin(&json!({ "origin": "Hinoo" })));
+        let result = json!({ "candidates": [{ "candidate_id": "r2", "profile_label": "main_roads" }] });
+        let request = with_route_style(
+            &json!({ "destination": "x" }),
+            &result,
+            &json!({ "candidate_id": "R2", "start_guidance": true }),
+        );
+        assert_eq!(request["route_prefs"], json!(["main_roads"]));
+        assert_eq!(request["start_guidance"], json!(true));
         let args = json!({ "stops": [{ "query": "flowers", "before_via": "x", "after_via": "y" }] });
         assert_eq!(without_stop_order(&args), json!({ "stops": [{ "query": "flowers" }] }));
     }

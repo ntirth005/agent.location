@@ -7,6 +7,7 @@ services:
       PORT: "8765"
       LOCATION_BEARER_TOKEN: ${LOCATION_BEARER_TOKEN:?set LOCATION_BEARER_TOKEN}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      TRAFFIC_API_KEY: ${TRAFFIC_API_KEY:-}
     volumes:
       - locationd_data:/data
 volumes:

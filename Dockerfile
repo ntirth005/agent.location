@@ -55,7 +55,8 @@ ENV RUST_LOG=info \
     LOCATION_SEED_DB=/app/seed/location.db \
     MALLOC_ARENA_MAX=2
 # Render injects PORT; locationd binds 0.0.0.0:$PORT. Required at runtime:
-#   LOCATION_BEARER_TOKEN (required; protects /api/* and /v1/*), GEMINI_API_KEY (chat agent).
+#   LOCATION_BEARER_TOKEN (required; protects /api/* and /v1/*), GEMINI_API_KEY (chat agent),
+#   TRAFFIC_API_KEY (optional; TomTom live traffic).
 EXPOSE 10000
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=5 \
   CMD curl -fs "http://127.0.0.1:${PORT:-8765}/health" || exit 1

@@ -8,6 +8,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info};
 use uuid::Uuid;
 
+use crate::executor::lookup::pm25_level;
 use crate::config::AppConfig;
 use crate::executor::{ActiveGuidedRoute, EngineRuntimeState, InferredDestination};
 use crate::feeds::{CachedTrafficService, CachedWeatherAqiService, LazyWebEnrichmentService};
@@ -33,6 +34,10 @@ const AMBIENT_PUBLISH_INTERVAL_MS: i64 = 15_000;
 const STALE_PASSED_BEHIND_M: f64 = -200.0;
 const CORRIDOR_ALERT_TTL_S: i64 = 120;
 const HAZARD_ALERT_TTL_S: i64 = 180;
+const CONDITIONS_ALERT_TTL_S: i64 = 1800;
+const RAIN_SOON_MM: f64 = 5.0;
+/// Top of the "poor" band; above it India's AQI calls the air "very poor".
+const BAD_AIR_PM25: f64 = 120.0;
 const POTHOLE_ACCEL_Z_THRESHOLD_G: f64 = 2.2;
 const POTHOLE_MIN_SPEED_MPS: f64 = 4.0;
 const POTHOLE_REQUIRED_TRIPS: usize = 2;
@@ -368,6 +373,10 @@ async fn process_fix<S: EventSink>(
         rain_flipped = true;
     }
 
+    if guided_route.is_some() || new_motion != MotionState::Stationary {
+        warn_about_conditions(ctx, state, &fix, vehicle, fix_ts_s).await;
+    }
+
     // Update motion state & ambient fields in shared runtime state.
     let speed_kph = fix.speed_mps.max(0.0) * 3.6;
     let current_rain_hazard = if let Ok(mut rt) = ctx.runtime.write() {
@@ -544,6 +553,71 @@ async fn process_fix<S: EventSink>(
     }
 
     state.last_fix = Some(fix);
+}
+
+/// Speaks up once per trip about heavy rain now, rain on the way, and bad air for open vehicles.
+async fn warn_about_conditions<S: EventSink>(
+    ctx: &RadarContext<S>,
+    state: &mut RadarState,
+    fix: &TelemetryFix,
+    vehicle: VehicleProfile,
+    fix_ts_s: i64,
+) {
+    let (weather, air) = tokio::join!(
+        ctx.weather_aqi.get_weather(fix.lat, fix.lon),
+        ctx.weather_aqi.get_aqi(fix.lat, fix.lon)
+    );
+    let heavy = ctx.config.feeds.rain_flood_threshold_mm_hr;
+    let mut warnings: Vec<(&str, &str, String)> = Vec::new();
+    if let Some(w) = weather {
+        let now = w.rain_mm_hr.max(w.precipitation_mm_hr);
+        let soon = w.rain_next_3h_mm.unwrap_or(0.0);
+        if now >= heavy {
+            warnings.push(("rain_now", "Heavy rain", format!("Heavy rain here now ({now:.0} mm per hour).")));
+        } else if soon >= RAIN_SOON_MM {
+            warnings.push((
+                "rain_soon",
+                "Rain expected",
+                format!("About {soon:.0} mm of rain expected in the next 3 hours."),
+            ));
+        }
+    }
+    if let Some(a) = air
+        && vehicle != VehicleProfile::Car
+        && a.pm2_5 > BAD_AIR_PM25
+    {
+        warnings.push((
+            "bad_air",
+            "Bad air",
+            format!("Air quality is {} (PM2.5 {:.0}). Consider a mask.", pm25_level(a.pm2_5), a.pm2_5),
+        ));
+    }
+    for (subject, title, text) in warnings {
+        let alert_id = deterministic_alert_id(
+            &state.trip_id,
+            AlertEventType::HazardAlert.as_str(),
+            subject,
+            "conditions",
+        );
+        if !state.emitted_alert_ids.insert(alert_id.clone()) {
+            continue;
+        }
+        ctx.sink
+            .emit_alert(SpatialAlert {
+                alert_id,
+                event: AlertEventType::HazardAlert,
+                urgency: AlertUrgency::TimelyWindow,
+                requires_action: false,
+                subject_id: subject.to_string(),
+                title: title.to_string(),
+                summary: text.clone(),
+                spoken_brief: text,
+                created_at: fix_ts_s,
+                expires_at: fix_ts_s + CONDITIONS_ALERT_TTL_S,
+                payload: json!({ "lat": fix.lat, "lon": fix.lon }),
+            })
+            .await;
+    }
 }
 
 async fn check_passive_pothole_spike<S: EventSink>(

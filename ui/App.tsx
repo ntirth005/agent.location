@@ -190,7 +190,7 @@ export function App() {
       setMessages((prev) => [...prev, userMsg]);
       setIsSending(true);
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 35_000);
+      const timeoutId = setTimeout(() => controller.abort(), 80_000);
       try {
         const res = await apiFetch('/api/chat', {
           method: 'POST',
@@ -222,7 +222,7 @@ export function App() {
           id: `e-${Date.now()}`,
           role: 'error',
           text: isAbort
-            ? 'Request timed out after 35s. Please try again or switch model.'
+            ? 'Request timed out after 80s. Please try again or switch model.'
             : err instanceof Error
               ? err.message
               : String(err),
@@ -398,6 +398,8 @@ export function App() {
                   mapBuildings={state.mapBuildings}
                   memory={state.memory}
                   lastOsmNote={state.lastOsmNote}
+                  routeNote={state.routeNote}
+                  conditions={state.conditions}
                   isSyncingPin={isSyncingPin}
                   onDropPin={handleDropPin}
                   onSendTelemetry={handleSendTelemetry}

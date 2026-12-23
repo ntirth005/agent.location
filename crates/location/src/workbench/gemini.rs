@@ -38,6 +38,21 @@ pub struct GeminiSettings {
     pub timeout: Duration,
 }
 
+/// Rounds of tool calls in one chat turn, and how long new rounds may keep starting.
+const MAX_TOOL_STEPS: usize = 8;
+const TOOL_TIME: Duration = Duration::from_secs(30);
+
+/// Drops the parts of a reply the model cannot read or already has as text.
+fn for_model(mut reply: Value) -> Value {
+    for path in ["/result", "/result/updated_route"] {
+        if let Some(o) = reply.pointer_mut(path).and_then(Value::as_object_mut) {
+            o.remove("encoded_polyline6");
+            o.remove("maneuvers");
+        }
+    }
+    reply
+}
+
 pub struct GeminiAgent {
     http: reqwest::Client,
     settings: Arc<GeminiSettings>,
@@ -52,6 +67,10 @@ pub fn map_tool_name(fn_name: &str) -> Option<&'static str> {
         "location_watch" => Some("watch"),
         "location_snapshot" => Some("snapshot"),
         "location_explore_area" => Some("explore_area"),
+        "location_lookup" => Some("lookup"),
+        "location_compare_routes" => Some("compare_candidates"),
+        "location_select_route" => Some("select_candidate"),
+        "location_answer_alert" => Some("resolve_alert"),
         _ => None,
     }
 }
@@ -87,6 +106,7 @@ pub fn location_tools() -> Value {
                 "via_roads": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Specific roads, streets, lanes, highways, junctions/chowks, or landmark-anchored roads to drive THROUGH continuously (e.g. [\"Ashok Nagar, Road Number 1\"], [\"Argora Chowk\", \"Ranchi Ring Road\"], [\"road beside Ashok Nagar Park\"]). Always use via_roads (never stops) for roads/junctions." },
                 "via_areas": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Broad neighborhoods, localities, or zones to pass through (e.g. [\"Doranda\"], [\"Kanke\"]). Use via_areas instead of via_roads when the user names an area/locality rather than a specific street." },
                 "avoid_places": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Ephemeral one-trip roads, junctions, or areas to AVOID on this route only (e.g. [\"Kadru Road\"], [\"Kantatoli Chowk\"]). Never mutates personal memory unless the user explicitly says \"always avoid\". The server keeps applying these to later routes until lifted with allow_places." },
+                "preview": { "type": "BOOLEAN", "description": "Set true to work a route out privately, to check or compare it. The map, guidance and refused roads stay as they are." },
                 "accept_offer": { "type": "BOOLEAN", "description": "Set true, with action=route, when the user accepts the faster stop order on offer. The server reuses the offered request." },
                 "allow_places": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Previously refused roads or places the user now accepts again, by the names used in avoid_places." },
                 "route_prefs": { "type": "ARRAY", "items": { "type": "STRING", "enum": ["main_roads","no_flyovers","fewer_turns","shortest","avoid_highways","avoid_tolls","scenic","lit_only"] }, "description": "Route style preferences: main_roads (stay on wide arterials / skip narrow lanes), no_flyovers (stay on ground roads), fewer_turns (simplest route), shortest, avoid_highways, avoid_tolls, scenic, lit_only." },
@@ -104,6 +124,43 @@ pub fn location_tools() -> Value {
                 "aqi_aware": { "type": "BOOLEAN", "description": "Enable BreathBudget AQI exposure route scoring." },
                 "allow_web_lookup": { "type": "BOOLEAN", "description": "Allow lazy web metadata lookup." }
             }, "required": ["action"] }
+        },
+        {
+            "name": "location_lookup",
+            "description": "Read the map without changing anything. op=find: whether a road or place exists and where (similar_names when it does not). op=near: roads and places around a point. op=conditions: weather, air quality and traffic there now.",
+            "parameters": { "type": "OBJECT", "properties": {
+                "op": { "type": "STRING", "enum": ["find","near","conditions"] },
+                "query": { "type": "STRING", "description": "find: the name. near: optional name or category filter." },
+                "place": { "type": "STRING", "description": "near/conditions: place name or lat,lon. Omit for the current position." },
+                "radius_m": { "type": "NUMBER", "description": "near: 50 to 5000, default 500." },
+                "limit": { "type": "INTEGER" }
+            }, "required": ["op"] }
+        },
+        {
+            "name": "location_compare_routes",
+            "description": "Compare two candidates (r1, r2, r3) of one plan: time, distance, and which roads only one of them uses.",
+            "parameters": { "type": "OBJECT", "properties": {
+                "plan_id": { "type": "STRING" },
+                "candidate_a": { "type": "STRING" },
+                "candidate_b": { "type": "STRING" }
+            }, "required": ["plan_id","candidate_a","candidate_b"] }
+        },
+        {
+            "name": "location_select_route",
+            "description": "Put one candidate of a plan on the map, including a plan from a preview.",
+            "parameters": { "type": "OBJECT", "properties": {
+                "plan_id": { "type": "STRING" },
+                "candidate_id": { "type": "STRING" },
+                "start_guidance": { "type": "BOOLEAN" }
+            }, "required": ["plan_id","candidate_id"] }
+        },
+        {
+            "name": "location_answer_alert",
+            "description": "Pass on the user's answer to an open alert that needs one, such as a reroute or a stop on the way.",
+            "parameters": { "type": "OBJECT", "properties": {
+                "alert_id": { "type": "STRING" },
+                "outcome": { "type": "STRING", "enum": ["approved","rejected"] }
+            }, "required": ["alert_id","outcome"] }
         },
         {
             "name": "location_memory",
@@ -193,7 +250,13 @@ pub fn system_instruction(pin: (f64, f64, &str), snapshot: &Value) -> String {
         "When routing with intermediate errand stops (e.g. flowers, medicines, groceries), pass BOTH category AND query in each stop entry. If specific shop names were already found earlier in the conversation (e.g. \"Flower Shop\", \"Appolo pharmcy\"), pass those exact names in stops[].query so locationd routes directly through them.".into(),
         "When the user says they have extra time or want to include further stops (e.g. \"I have time\", \"get through those also\", \"detour is fine\"), pass a generous max_detour_min such as 30 (or 45 if shops are farther away) instead of leaving the 10-minute default.".into(),
         "When the user asks to find specific places, dishes, shops, or restaurants (e.g. \"biryani houses\", \"petrol pump\", \"hospital\"), call location_execute ONCE with action=\"search_nearby\", query=\"<the specific thing>\", radius_m=60000 (omit category when using a dish/brand/name query so matches are not filtered out; locationd automatically expands beyond 60 km up to 250 km if nothing is closer).".into(),
-        "Make at most 1-2 tool calls per turn. Report exact place names, distances in km, estimated travel time, and any engine notes/warnings from the tool result clearly.".into(),
+        "You may use several tool calls in a turn. Look before you answer: check names with location_lookup when unsure, try alternatives with preview=true, compare them, and then put ONE route on the map. When a better option than the one asked for turns up, keep the request, say what the other saves and ask. Answer simple requests with a single call.".into(),
+        "A route reply lists candidates (r1, r2, r3) under plan_id. Mention a clearly useful alternative; when the user picks one, call location_select_route.".into(),
+        format!("Weather and air at the pin (null means unknown, not clear): {}", s("conditions", "unknown")),
+        "Mention rain, bad air or traffic only when it matters for the trip. If traffic is not available, say so when asked; never guess it.".into(),
+        format!("Open alerts: {}", s("alerts", "none")),
+        "Bring up open alerts that matter now. When the user answers one that needs_answer, in any wording, call location_answer_alert.".into(),
+        "Report exact place names, distances in km, estimated travel time, and any engine notes/warnings from the tool result clearly.".into(),
         "When the user asks to permanently remember a place or ALWAYS avoid a road/area, call location_memory (passing the current pin lat/lon if they say \"here\" or \"my current spot\"). If locationd returns error_code=\"forbidden\", explain clearly that persistent writes require preapproved owner authorization.".into(),
         "Keep final replies crisp, practical, and grounded strictly in the tool outputs.".into(),
     ]
@@ -245,6 +308,7 @@ impl GeminiAgent {
         active_model: &mut String,
         contents: &[Value],
         system: &str,
+        allow_tools: bool,
     ) -> Result<Value, String> {
         let key = self
             .settings
@@ -277,11 +341,14 @@ impl GeminiAgent {
                 self.settings.base_url.trim_end_matches('/'),
                 model
             );
-            let body = json!({
+            let mut body = json!({
                 "contents": contents,
                 "systemInstruction": { "parts": [{ "text": system }] },
                 "tools": location_tools(),
             });
+            if !allow_tools {
+                body["toolConfig"] = json!({ "functionCallingConfig": { "mode": "NONE" } });
+            }
             let res = self
                 .http
                 .post(&url)
@@ -356,8 +423,11 @@ impl GeminiAgent {
         let mut tool_calls = Vec::new();
         let mut final_text = String::new();
 
-        for _step in 0..3 {
-            let response = self.generate(&mut active_model, &contents, &system).await?;
+        let started = std::time::Instant::now();
+        for step in 0..=MAX_TOOL_STEPS {
+            // Out of steps or time: the model must answer with what it has.
+            let allow_tools = step < MAX_TOOL_STEPS && started.elapsed() < TOOL_TIME;
+            let response = self.generate(&mut active_model, &contents, &system, allow_tools).await?;
             let model_content = response
                 .pointer("/candidates/0/content")
                 .cloned()
@@ -368,7 +438,10 @@ impl GeminiAgent {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let calls: Vec<&Value> = parts.iter().filter(|p| p.get("functionCall").is_some()).collect();
+            let calls: Vec<&Value> = parts
+                .iter()
+                .filter(|p| allow_tools && p.get("functionCall").is_some())
+                .collect();
 
             if calls.is_empty() {
                 let text: String = parts
@@ -426,7 +499,7 @@ impl GeminiAgent {
                     duration_ms,
                 });
 
-                let mut fr = json!({ "name": fn_name, "response": reply });
+                let mut fr = json!({ "name": fn_name, "response": for_model(reply) });
                 if let Some(id) = call.get("id") {
                     fr["id"] = id.clone();
                 }
