@@ -38,8 +38,8 @@ ring_buffer_capacity = 100
 webhook_url = ""
 
 [feeds]
-traffic_provider = "noop"
-weather_aqi_enabled = false
+traffic_provider = "tomtom"       # starts only when TRAFFIC_API_KEY is set; also "here" or "mappls"
+weather_aqi_enabled = true        # Open-Meteo, no key needed
 
 [enrichment]
 provider = "noop"
@@ -47,5 +47,5 @@ provider = "noop"
 [geocoding]
 provider = "noop"
 
-[saiy]
+[agent_link]
 enabled = false

@@ -16,6 +16,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+use crate::executor::lookup::LookupRequest;
 use crate::board::verify_peer_uid;
 use crate::executor::LocationEngine;
 use crate::ports::{EngineError, EventSink};
@@ -36,18 +37,18 @@ pub const MAX_SCHEMA_DEPTH: usize = 6;
 pub const MAX_SCHEMA_PROPERTIES: usize = 24;
 pub const IDEMPOTENCY_CACHE_CAPACITY: usize = 512;
 
-/// Resolves the Saiy runtime directory:
+/// Resolves the runtime directory:
 /// 1. Explicit override (if non-empty)
-/// 2. `$SAIY_RUNTIME_DIR`
-/// 3. `$XDG_RUNTIME_DIR/saiy`
-/// 4. `/tmp/saiy_uid_<uid>`
+/// 2. `$LOCATION_RUNTIME_DIR`
+/// 3. `$XDG_RUNTIME_DIR/agent.location`
+/// 4. `/tmp/agent.location-<uid>`
 pub fn resolve_runtime_dir(explicit_override: Option<&str>) -> PathBuf {
     if let Some(dir) = explicit_override
         && !dir.trim().is_empty()
     {
         return PathBuf::from(dir.trim());
     }
-    if let Ok(dir) = std::env::var("SAIY_RUNTIME_DIR")
+    if let Ok(dir) = std::env::var("LOCATION_RUNTIME_DIR")
         && !dir.trim().is_empty()
     {
         return PathBuf::from(dir.trim());
@@ -55,13 +56,13 @@ pub fn resolve_runtime_dir(explicit_override: Option<&str>) -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
         && !xdg.trim().is_empty()
     {
-        return PathBuf::from(xdg.trim()).join("saiy");
+        return PathBuf::from(xdg.trim()).join("agent.location");
     }
     #[cfg(unix)]
     let uid = crate::board::current_uid();
     #[cfg(not(unix))]
     let uid = 0u32;
-    PathBuf::from(format!("/tmp/saiy_uid_{uid}"))
+    PathBuf::from(format!("/tmp/agent.location-{uid}"))
 }
 
 /// Ensures the runtime directory exists with restrictive `0750` permissions.
@@ -167,7 +168,7 @@ pub struct CallContext {
 }
 
 impl CallContext {
-    /// Tightening-only parser matching Saiy's `CallContext.from_wire` contract.
+    /// Tightening-only parser matching the agent's `CallContext.from_wire` contract.
     ///
     /// - Unknown/unrecognized `caller` normalizes to `CallerKind::Unauthorized`.
     /// - `authorization` is `Preapproved` ONLY when `raw.authorization == "preapproved"` AND
@@ -247,7 +248,7 @@ impl CallContext {
     }
 }
 
-/// Returns the canonical Saiy `AgentCard` for `locationd`.
+/// Returns the canonical `AgentCard` for `locationd`.
 pub fn build_agent_card() -> Value {
     json!({
         "agent_id": "location",
@@ -352,6 +353,26 @@ pub fn build_agent_card() -> Value {
                 "offered": true
             },
             {
+                "name": "lookup",
+                "description": "Read the map without changing the route. op=find: does a road or place exist, and where. op=near: roads and places around a point. op=conditions: weather, air quality and traffic now.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "op": {"type": "string", "enum": ["find", "near", "conditions"]},
+                        "query": {"type": "string"},
+                        "place": {"type": "string"},
+                        "radius_m": {"type": "number"},
+                        "limit": {"type": "integer"}
+                    },
+                    "required": ["op"]
+                },
+                "mode": "call",
+                "min_risk": "read_only",
+                "context_needs": [],
+                "task_kind": "task",
+                "offered": true
+            },
+            {
                 "name": "resolve_alert",
                 "description": "Apply a user outcome (approved, rejected, ignored, expired) to a pending spatial alert.",
                 "parameters": {
@@ -428,6 +449,7 @@ pub fn build_agent_card() -> Value {
             {"category": "location.memory", "tool": "memory"},
             {"category": "location.watch", "tool": "watch"},
             {"category": "location.snapshot", "tool": "snapshot"},
+            {"category": "location.lookup", "tool": "lookup"},
             {"category": "location.alert_resolve", "tool": "resolve_alert"},
             {"category": "location.plan_compare", "tool": "compare_candidates"},
             {"category": "location.plan_select", "tool": "select_candidate"},
@@ -437,7 +459,7 @@ pub fn build_agent_card() -> Value {
     })
 }
 
-/// Validates an `AgentCard` against Saiy's `card.py` framing, sanitization, and schema limits.
+/// Validates an `AgentCard` against the framing, sanitization, and schema limits.
 pub fn validate_agent_card(card: &Value) -> Result<()> {
     let bytes = serde_json::to_vec(card)?;
     if bytes.len() > MAX_CARD_BYTES {
@@ -562,7 +584,7 @@ enum ClaimSlot {
     Execute(watch::Sender<Option<Value>>),
 }
 
-/// Newline-JSON Unix-domain-socket server implementing Saiy's `agent_link` protocol
+/// Newline-JSON Unix-domain-socket server implementing the agent's `agent_link` protocol
 /// (`agent.describe`, `agent.call`) over a `0600` socket with `SO_PEERCRED` peer UID auth.
 pub struct AgentLinkServer<S: EventSink> {
     engine: Arc<LocationEngine<S>>,
@@ -633,6 +655,7 @@ impl<S: EventSink> AgentLinkServer<S> {
             ],
         );
         tool_properties.insert("snapshot", &[]);
+        tool_properties.insert("lookup", &["op", "query", "place", "radius_m", "limit"]);
         tool_properties.insert("resolve_alert", &["alert_id", "outcome", "user_text"]);
         tool_properties.insert(
             "compare_candidates",
@@ -970,6 +993,18 @@ impl<S: EventSink> AgentLinkServer<S> {
             "snapshot" => {
                 let ambient = self.engine.ambient_snapshot().await;
                 ok_reply(ambient)
+            }
+            "lookup" => {
+                let req: LookupRequest = match serde_json::from_value(args) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return error_reply("bad_args", format!("invalid lookup args: {err}"), false);
+                    }
+                };
+                match self.engine.lookup(req).await {
+                    Ok(result) => ok_reply(result),
+                    Err(err) => map_engine_error(err),
+                }
             }
             "resolve_alert" => {
                 let alert_id = args

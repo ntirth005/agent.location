@@ -983,3 +983,31 @@ async fn test_ewma_speed_learning_and_traffic_closure_hazards() {
         "severe corridor closure saving >5 min should emit HAZARD_ALERT"
     );
 }
+
+/// Heavy rain is announced once per trip, not on every fix.
+#[tokio::test]
+async fn test_heavy_rain_is_announced_once_per_trip() {
+    let (valhalla_url, _) = spawn_mock_valhalla().await;
+    let dir = tempdir().unwrap();
+    let (engine, sink) = build_engine_with_feeds(
+        valhalla_url,
+        dir.path().join("rain_alert.db"),
+        AnyTrafficProvider::Noop(NoopTrafficProvider),
+        AnyWeatherAqiProvider::Static(StaticWeatherAqiProvider::new(15.2, 22.0)),
+        AnyWebEnricher::Offline(OfflineWebEnricher),
+        AnyGeocoderProvider::Noop(NoopGeocoder),
+    );
+    let trace = include_str!("fixtures/sample_trace.json");
+    for fix in serde_json::from_str::<Vec<TelemetryFix>>(trace).unwrap() {
+        engine.ingest_telemetry(fix).await.unwrap();
+    }
+    engine.flush_radar().await;
+
+    let rain: Vec<_> = sink
+        .list()
+        .into_iter()
+        .filter(|e| e.alert.subject_id == "rain_now")
+        .collect();
+    assert_eq!(rain.len(), 1);
+    assert_eq!(rain[0].alert.event, AlertEventType::HazardAlert);
+}

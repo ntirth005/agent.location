@@ -23,8 +23,8 @@ impl WeatherAqiProvider for NoopWeatherAqiProvider {
     async fn fetch_weather(&self, _lat: f64, _lon: f64) -> Result<WeatherSnapshot> {
         Ok(WeatherSnapshot {
             rain_mm_hr: 0.0,
-            precipitation_mm_hr: 0.0,
             fetched_at: Utc::now().timestamp(),
+            ..WeatherSnapshot::default()
         })
     }
 
@@ -51,7 +51,7 @@ impl StaticWeatherAqiProvider {
             weather: WeatherSnapshot {
                 rain_mm_hr,
                 precipitation_mm_hr: rain_mm_hr,
-                fetched_at: 0,
+                ..WeatherSnapshot::default()
             },
             aqi: AqiSnapshot {
                 pm2_5,
@@ -127,7 +127,7 @@ impl OpenMeteoProvider {
 impl WeatherAqiProvider for OpenMeteoProvider {
     async fn fetch_weather(&self, lat: f64, lon: f64) -> Result<WeatherSnapshot> {
         let url = format!(
-            "{}?latitude={lat:.4}&longitude={lon:.4}&current=precipitation,rain",
+            "{}?latitude={lat:.4}&longitude={lon:.4}&current=precipitation,rain,temperature_2m&hourly=precipitation&forecast_hours=3",
             self.forecast_base_url
         );
         let resp = self.http.get(&url).send().await?;
@@ -136,18 +136,21 @@ impl WeatherAqiProvider for OpenMeteoProvider {
         }
         let val: Value = resp.json().await?;
         let current = val.get("current");
-        let rain_mm_hr = current
-            .and_then(|c| c.get("rain"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let precipitation_mm_hr = current
-            .and_then(|c| c.get("precipitation"))
-            .and_then(Value::as_f64)
-            .unwrap_or(rain_mm_hr);
+        let number = |k: &str| current.and_then(|c| c.get(k)).and_then(Value::as_f64);
+        // "current" amounts are totals over `interval` seconds (15 min), not hourly rates.
+        let per_hour = 3600.0 / number("interval").filter(|s| *s > 0.0).unwrap_or(3600.0);
+        let rain_mm_hr = number("rain").unwrap_or(0.0) * per_hour;
+        let precipitation_mm_hr = number("precipitation").map_or(rain_mm_hr, |v| v * per_hour);
+        let rain_next_3h_mm = val
+            .pointer("/hourly/precipitation")
+            .and_then(Value::as_array)
+            .map(|hours| hours.iter().filter_map(Value::as_f64).sum());
 
         Ok(WeatherSnapshot {
             rain_mm_hr,
             precipitation_mm_hr,
+            temperature_c: number("temperature_2m"),
+            rain_next_3h_mm,
             fetched_at: Utc::now().timestamp(),
         })
     }

@@ -192,6 +192,16 @@ export interface ChatMessage {
   toolCalls?: ToolCallTrace[];
 }
 
+/** Weather and air at the pin; a part is null when unknown. */
+export interface Conditions {
+  weather: {
+    temperature_c: number | null;
+    rain_mm_per_hour: number;
+    rain_next_3h_mm: number | null;
+  } | null;
+  air: { pm2_5: number; level: string } | null;
+}
+
 export interface WorkbenchState {
   runtime: {
     locationSock: string;
@@ -206,6 +216,9 @@ export interface WorkbenchState {
   boardState: Record<string, unknown>;
   interactions: AgentInteractionRecord[];
   activeRoute: SpatialResult | null;
+  /** What happened to the route when the pin last moved. */
+  routeNote: string | null;
+  conditions: Conditions | null;
   memory: OverlayEntry[];
   geofences: GeofenceRule[];
   watches: ActiveWatch[];

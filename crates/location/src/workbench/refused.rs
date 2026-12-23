@@ -22,6 +22,11 @@ impl RefusedRoads {
         self.lock().clone()
     }
 
+    /// A throw-away copy, for working out a route without changing the list.
+    pub(super) fn copy(&self) -> Self {
+        Self(Mutex::new(self.list()))
+    }
+
     pub(super) fn clear(&self) {
         self.lock().clear();
     }

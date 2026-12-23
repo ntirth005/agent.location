@@ -61,6 +61,10 @@ pub trait LocalTrafficProvider: Sync {
 pub struct WeatherSnapshot {
     pub rain_mm_hr: f64,
     pub precipitation_mm_hr: f64,
+    #[serde(default)]
+    pub temperature_c: Option<f64>,
+    #[serde(default)]
+    pub rain_next_3h_mm: Option<f64>,
     pub fetched_at: i64,
 }
 

@@ -48,9 +48,9 @@ user_agent = "locationd/0.1 (standalone-rust-backend)"
 cache_ttl_days = 30
 request_timeout_ms = 2000
 
-[saiy]
+[agent_link]
 enabled = false
-runtime_dir = "/tmp/saiy_locationd"
+runtime_dir = "/tmp/agent.location"
 socket_name = "location.sock"
 pid_file = "location.pid"
 agent_socket = "agent.sock"

@@ -127,6 +127,9 @@ impl MemoryStore {
         limit: usize,
     ) -> Result<Vec<OsmPoi>, EngineError> {
         let lim = limit.clamp(1, 500) as i64;
+        // Nearest to the middle first, so the limit never drops close places for far ones.
+        let (mid_lat, mid_lon) = ((min_lat + max_lat) / 2.0, (min_lon + max_lon) / 2.0);
+        let lon_scale = mid_lat.to_radians().cos().powi(2);
         self.read_async(move |conn| {
             let mut out = Vec::new();
             if categories.is_empty() {
@@ -134,10 +137,11 @@ impl MemoryStore {
                     "SELECT osm_id, name, category, raw_tags_json, lat, lon, h3_res9, h3_res10
                      FROM osm_pois
                      WHERE lat BETWEEN ?1 AND ?2 AND lon BETWEEN ?3 AND ?4
+                     ORDER BY (lat - ?6) * (lat - ?6) + (lon - ?7) * (lon - ?7) * ?8
                      LIMIT ?5",
                 )?;
                 let rows = stmt.query_map(
-                    params![min_lat, max_lat, min_lon, max_lon, lim],
+                    params![min_lat, max_lat, min_lon, max_lon, lim, mid_lat, mid_lon, lon_scale],
                     map_poi_row,
                 )?;
                 for row in rows {
@@ -153,6 +157,8 @@ impl MemoryStore {
                      FROM osm_pois
                      WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?
                        AND category IN ({cat_placeholders})
+                     ORDER BY (lat - {mid_lat:?}) * (lat - {mid_lat:?})
+                       + (lon - {mid_lon:?}) * (lon - {mid_lon:?}) * {lon_scale:?}
                      LIMIT ?"
                 );
                 let mut stmt = conn.prepare(&sql)?;

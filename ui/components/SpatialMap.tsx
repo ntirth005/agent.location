@@ -21,10 +21,12 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { ConditionsBar } from './ConditionsBar';
 import { decodePolyline6, haversineMeters, sampleAlongPolyline } from '../lib/polyline';
 import type {
   AmbientContext,
   BuildingFootprint,
+  Conditions,
   MapPoi,
   OverlayEntry,
   SpatialResult,
@@ -50,6 +52,8 @@ interface SpatialMapProps {
   mapBuildings: BuildingFootprint[];
   memory: OverlayEntry[];
   lastOsmNote: string;
+  routeNote: string | null;
+  conditions: Conditions | null;
   isSyncingPin: boolean;
   onDropPin: (lat: number, lon: number, label?: string, syncOsm?: boolean) => Promise<void>;
   onSendTelemetry: (fix: {
@@ -62,9 +66,9 @@ interface SpatialMapProps {
 }
 
 const LIGHT_TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
-const LIGHT_TILE_ATTR = '&copy; OpenStreetMap contributors';
+const LIGHT_TILE_ATTR = '&copy; OpenStreetMap contributors, Open-Meteo';
 const DARK_TILE_URL = 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
-const DARK_TILE_ATTR = '&copy; OpenStreetMap &copy; CARTO';
+const DARK_TILE_ATTR = '&copy; OpenStreetMap &copy; CARTO, Open-Meteo';
 
 const QUICK_LOCATIONS = [
   { label: 'Ranchi · Argora', lat: 23.3463, lon: 85.2841 },
@@ -170,6 +174,8 @@ export function SpatialMap({
   mapBuildings,
   memory,
   lastOsmNote,
+  routeNote,
+  conditions,
   isSyncingPin,
   onDropPin,
   onSendTelemetry,
@@ -1105,6 +1111,8 @@ export function SpatialMap({
 
       {/* BOTTOM-LEFT FLOATING TELEMETRY DOCK + OPTIONAL ROUTE STOPS */}
       <div className="absolute bottom-4 left-4 z-[1000] flex flex-col items-start gap-2 max-w-[calc(100%-5rem)]">
+        <ConditionsBar conditions={conditions} routeNote={routeNote} />
+
         {/* Route Stops Strip (only when stops exist) */}
         {scheduledStops.length > 0 && (
           <div

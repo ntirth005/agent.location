@@ -208,16 +208,16 @@ impl EventSink for LogWebhookSink {
 }
 
 /// Composite sink combining tracing/webhook delivery, an in-memory ring buffer,
-/// and an optional Saiy `agent_link` + `board.sock` sink.
+/// and an optional `agent_link` + `board.sock` sink.
 pub struct CompositeSink {
     buffer: Arc<EventBufferSink>,
     log_webhook: LogWebhookSink,
-    saiy: Option<Arc<crate::saiy_sink::SaiyEventSink>>,
+    agent: Option<Arc<crate::agent_sink::AgentEventSink>>,
     observer: Option<Arc<dyn EventObserver>>,
 }
 
 /// Synchronous in-process tap on every alert / withdrawal / ambient update.
-/// Used by the workbench API to mirror what Saiy would receive on `agent.sock` and `board.sock`
+/// Used by the workbench API to mirror what the agent would receive on `agent.sock` and `board.sock`
 /// without needing Unix sockets (e.g. inside a single Docker container on Render).
 pub trait EventObserver: Send + Sync + 'static {
     fn on_alert(&self, alert: &SpatialAlert);
@@ -230,7 +230,7 @@ impl CompositeSink {
         Self {
             buffer,
             log_webhook: LogWebhookSink::new(webhook_url),
-            saiy: None,
+            agent: None,
             observer: None,
         }
     }
@@ -241,21 +241,21 @@ impl CompositeSink {
         self
     }
 
-    pub fn with_saiy(
+    pub fn with_agent(
         buffer: Arc<EventBufferSink>,
         webhook_url: Option<String>,
-        saiy: Option<Arc<crate::saiy_sink::SaiyEventSink>>,
+        agent: Option<Arc<crate::agent_sink::AgentEventSink>>,
     ) -> Self {
         Self {
             buffer,
             log_webhook: LogWebhookSink::new(webhook_url),
-            saiy,
+            agent,
             observer: None,
         }
     }
 
     /// A sink for one browser session: its own event buffer and observer, the same webhook,
-    /// and no Saiy socket (that belongs to the single local device).
+    /// and no socket (that belongs to the single local device).
     pub fn for_session(&self, observer: Arc<dyn EventObserver>) -> Self {
         Self::new(
             Arc::new(EventBufferSink::new(self.buffer.capacity)),
@@ -268,8 +268,8 @@ impl CompositeSink {
         Arc::clone(&self.buffer)
     }
 
-    pub fn saiy(&self) -> Option<Arc<crate::saiy_sink::SaiyEventSink>> {
-        self.saiy.as_ref().map(Arc::clone)
+    pub fn agent(&self) -> Option<Arc<crate::agent_sink::AgentEventSink>> {
+        self.agent.as_ref().map(Arc::clone)
     }
 }
 
@@ -279,8 +279,8 @@ impl EventSink for CompositeSink {
         if let Some(ref obs) = self.observer {
             obs.on_alert(&alert);
         }
-        if let Some(ref saiy) = self.saiy {
-            saiy.emit_alert(alert.clone()).await;
+        if let Some(ref agent) = self.agent {
+            agent.emit_alert(alert.clone()).await;
         }
         self.log_webhook.emit_alert(alert).await;
     }
@@ -290,8 +290,8 @@ impl EventSink for CompositeSink {
         if let Some(ref obs) = self.observer {
             obs.on_withdraw(alert_id, reason);
         }
-        if let Some(ref saiy) = self.saiy {
-            saiy.withdraw_alert(alert_id, reason).await;
+        if let Some(ref agent) = self.agent {
+            agent.withdraw_alert(alert_id, reason).await;
         }
         self.log_webhook.withdraw_alert(alert_id, reason).await;
     }
@@ -301,8 +301,8 @@ impl EventSink for CompositeSink {
         if let Some(ref obs) = self.observer {
             obs.on_ambient(&ctx);
         }
-        if let Some(ref saiy) = self.saiy {
-            saiy.publish_ambient(ctx.clone()).await;
+        if let Some(ref agent) = self.agent {
+            agent.publish_ambient(ctx.clone()).await;
         }
         self.log_webhook.publish_ambient(ctx).await;
     }

@@ -77,6 +77,8 @@ pub struct OsmHydrator {
     last_call: Mutex<Option<Instant>>,
     /// Nearby lookups answered recently, so repeat searches skip the throttled public server.
     recent_queries: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
+    /// Names looked up online recently, found or not.
+    asked_names: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
     enabled: bool,
 }
 
@@ -299,6 +301,8 @@ fn road_query_variants(trimmed: &str, hw_ref: Option<&str>) -> Vec<String> {
 
 /// How long a nearby lookup is trusted before asking the public server again.
 const QUERY_REUSE: Duration = Duration::from_secs(60 * 60);
+/// Shorter for names: an empty answer may only mean the server was unreachable.
+const NAME_REUSE: Duration = Duration::from_secs(10 * 60);
 
 impl OsmHydrator {
     pub fn new(
@@ -320,6 +324,7 @@ impl OsmHydrator {
             min_interval: Duration::from_millis(min_interval_ms),
             last_call: Mutex::new(None),
             recent_queries: std::sync::Mutex::default(),
+            asked_names: std::sync::Mutex::default(),
             enabled,
         }
     }
@@ -444,6 +449,19 @@ impl OsmHydrator {
         }
     }
 
+    /// True when this name was already looked up online around here; whatever came back is stored.
+    fn asked_lately(&self, kind: &str, name: &str, near: Option<(f64, f64)>) -> bool {
+        let (lat, lon) = near.unwrap_or_default();
+        let key = format!("{kind}|{}|{lat:.1}|{lon:.1}", name.to_lowercase());
+        let mut asked = self.asked_names.lock().unwrap_or_else(|p| p.into_inner());
+        asked.retain(|_, at| at.elapsed() < NAME_REUSE);
+        if asked.contains_key(&key) {
+            return true;
+        }
+        asked.insert(key, Instant::now());
+        false
+    }
+
     // ----- Place resolution ----------------------------------------------------------------
 
     /// Ensures `place_query` exists in `osm_pois` / the personal overlay; otherwise resolves it via
@@ -460,7 +478,7 @@ impl OsmHydrator {
         if self.memory.poi_name_exists(trimmed, local).await.unwrap_or(false) {
             return true;
         }
-        if !self.enabled {
+        if !self.enabled || self.asked_lately("place", trimmed, near) {
             return false;
         }
 
@@ -538,7 +556,7 @@ impl OsmHydrator {
     /// Hydrates one road/junction/landmark-anchored phrase.
     async fn hydrate_single_road_or_junction(&self, query: &str, near: Option<(f64, f64)>) -> bool {
         let trimmed = query.trim();
-        if trimmed.is_empty() || !self.enabled {
+        if trimmed.is_empty() || !self.enabled || self.asked_lately("road", trimmed, near) {
             return false;
         }
 

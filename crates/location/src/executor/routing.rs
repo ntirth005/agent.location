@@ -28,6 +28,15 @@ use super::{
     ResolvedPlace, filter_and_cap_exclusions, parse_local_time_or_datetime, sample_route_points,
 };
 
+/// Weather and traffic may delay a route by this much at most.
+const LIVE_FEED_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+/// Extra alternatives are skipped on long trips (memory) and when they take too long.
+const ALTERNATIVES_MAX_KM: f64 = 60.0;
+const ALTERNATIVES_WAIT: std::time::Duration = std::time::Duration::from_millis(900);
+/// Smallest saving worth suggesting a different stop order for.
+const FASTER_ORDER_MIN_SAVING: f64 = 2.0;
+/// Start of that suggestion in a route summary; the workbench looks for it.
+pub(crate) const FASTER_ORDER_NOTE: &str = "a different order is about";
 impl<S: EventSink> LocationEngine<S> {
     pub(super) async fn execute_routing_intent(
         &self,
@@ -120,21 +129,23 @@ impl<S: EventSink> LocationEngine<S> {
             if let Some(forced) = manual_rain {
                 Some(forced)
             } else {
-                self.weather_aqi.is_rain_hazard(origin.lat, origin.lon).await
+                tokio::time::timeout(
+                    LIVE_FEED_WAIT,
+                    self.weather_aqi.is_rain_hazard(origin.lat, origin.lon),
+                )
+                .await
+                .ok()
+                .flatten()
             }
         };
         let traffic_fut = async {
             if traffic_enabled
                 && let Some(bbox) = corridor_bbox
             {
-                Some(
-                    self.traffic
-                        .get_corridor_status(
-                            bbox,
-                            &[(origin.lat, origin.lon), mid_pt, (dest.lat, dest.lon)],
-                        )
-                        .await,
-                )
+                let points = [(origin.lat, origin.lon), mid_pt, (dest.lat, dest.lon)];
+                tokio::time::timeout(LIVE_FEED_WAIT, self.traffic.get_corridor_status(bbox, &points))
+                    .await
+                    .ok()
             } else {
                 None
             }
@@ -472,7 +483,7 @@ impl<S: EventSink> LocationEngine<S> {
             }
 
             if !matched_stops.is_empty() {
-                let (ordered_stops, final_waypoints, conflict) = self
+                let (ordered_stops, final_waypoints, conflict, faster_order) = self
                     .sequence_stops_and_vias(
                         (origin.lat, origin.lon),
                         (dest.lat, dest.lon),
@@ -486,6 +497,7 @@ impl<S: EventSink> LocationEngine<S> {
                     )
                     .await?;
                 selected_stops = ordered_stops;
+                positional_notes.extend(faster_order);
                 if let Some(reason) = conflict {
                     feasible = false;
                     vrp_conflict = Some(reason);
@@ -611,6 +623,50 @@ impl<S: EventSink> LocationEngine<S> {
             }
         }
 
+        // Trips with stops, via roads or refused roads get their alternatives here, through the same
+        // points and with the same exclusions. Only the in-process router: a remote one would
+        // spend the latency budget.
+        let mut constrained_pool: Vec<(String, ValhallaRouteOption)> = Vec::new();
+        if self.valhalla.is_embedded()
+            && intent.action == IntentAction::Route
+            && feasible
+            && loop_note.is_none()
+            && route_prefs.is_empty()
+            && (stops_rerouted || compliance_retried || synthesized_pool.len() < 2)
+            && chosen_route.distance_km <= ALTERNATIVES_MAX_KM
+        {
+            let request = |prefs: Vec<RoutePreference>| RouteRequest {
+                waypoints: active_waypoints.clone(),
+                vehicle,
+                alternates: 0,
+                exclude_locations: filtered.locations.clone(),
+                exclude_polygons: filtered.polygons.clone(),
+                after_sunset,
+                route_prefs: prefs,
+            };
+            let (main, simple) = (
+                request(vec![RoutePreference::MainRoads]),
+                request(vec![RoutePreference::FewerTurns]),
+            );
+            let both = async { tokio::join!(self.valhalla.route(&main), self.valhalla.route(&simple)) };
+            if let Ok((main, simple)) = tokio::time::timeout(ALTERNATIVES_WAIT, both).await {
+                for (label, result) in [("main_roads", main), ("fewer_turns", simple)] {
+                    let Some(opt) = result.ok().and_then(|v| v.into_iter().next()) else { continue };
+                    let breaks_rules = !find_avoid_violations(
+                        &opt,
+                        &ephemeral_avoid.targets,
+                        (origin.lat, origin.lon),
+                        (dest.lat, dest.lon),
+                    )
+                    .is_empty()
+                        || !verify_via_compliance(&opt.points, &resolved_vias).is_empty();
+                    if !breaks_rules {
+                        constrained_pool.push((label.to_string(), opt));
+                    }
+                }
+            }
+        }
+
         let hazards_avoided = filtered.hazards;
         let saved_exclude_locations = filtered.locations;
         let saved_exclude_polygons = filtered.polygons;
@@ -686,6 +742,18 @@ impl<S: EventSink> LocationEngine<S> {
                     );
                     candidate_inputs.push((label, opt));
                 }
+            }
+            for (label, mut opt) in constrained_pool {
+                if candidate_inputs.iter().any(|(_, c)| c.encoded_polyline6 == opt.encoded_polyline6) {
+                    continue;
+                }
+                annotate_stop_arrival_maneuvers(
+                    &mut opt.rich_maneuvers,
+                    &mut opt.maneuvers,
+                    &selected_stops,
+                    &dest.label,
+                );
+                candidate_inputs.push((label, opt));
             }
             candidate_inputs.truncate(max_cands);
 
@@ -913,7 +981,8 @@ impl<S: EventSink> LocationEngine<S> {
         vehicle: VehicleProfile,
         trip_start_dt: NaiveDateTime,
         allow_web_lookup: bool,
-    ) -> Result<(Vec<SelectedStop>, Vec<RouteWaypoint>, Option<String>), EngineError> {
+    ) -> Result<(Vec<SelectedStop>, Vec<RouteWaypoint>, Option<String>, Option<String>), EngineError>
+    {
         let s_count = matched_stops.len();
         let v_count = resolved_vias.len();
         let total_nodes = s_count + v_count;
@@ -1050,7 +1119,30 @@ impl<S: EventSink> LocationEngine<S> {
             }
         }
 
+        // Only the via chain, without the `before_via` / `after_via` stop constraints.
+        let chain_masks: Vec<usize> = (0..total_nodes)
+            .map(|i| if i > s_count { (1usize << (i - 1)) & prereq_masks[i] } else { 0 })
+            .collect();
         let solution = solve_vrp_with_prereqs(&vrp_nodes, &travel_min, &prereq_masks);
+
+        // Keep the requested order, but say so when another order is clearly quicker.
+        let faster_order = if v_count > 0 && chain_masks != prereq_masks {
+            let free = solve_vrp_with_prereqs(&vrp_nodes, &travel_min, &chain_masks);
+            let saved_min = solution.total_duration_min - free.total_duration_min;
+            (free.feasible && saved_min >= FASTER_ORDER_MIN_SAVING).then(|| {
+                let order: Vec<&str> = free
+                    .ordered_indices
+                    .iter()
+                    .map(|&i| vrp_nodes[i].label.as_str())
+                    .collect();
+                format!(
+                    "{FASTER_ORDER_NOTE} {saved_min:.0} min faster: {} (offer this to the user; if they accept, send accept_offer=true)",
+                    order.join(" -> ")
+                )
+            })
+        } else {
+            None
+        };
 
         let mut ordered_stops = Vec::with_capacity(s_count);
         let mut waypoints = Vec::with_capacity(total_nodes * 2 + 2);
@@ -1075,7 +1167,7 @@ impl<S: EventSink> LocationEngine<S> {
             solution.conflict_reason
         };
 
-        Ok((ordered_stops, waypoints, conflict))
+        Ok((ordered_stops, waypoints, conflict, faster_order))
     }
 
     async fn select_preferred_alternate(

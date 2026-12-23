@@ -1,3 +1,5 @@
+#![recursion_limit = "256"] // the tool declarations are one large `json!`
+
 pub mod agent_link;
 pub mod board;
 pub mod config;
@@ -11,7 +13,7 @@ pub mod ports;
 pub mod radar;
 pub mod road_source;
 pub mod router;
-pub mod saiy_sink;
+pub mod agent_sink;
 pub mod sinks;
 pub mod telemetry;
 pub mod types;
@@ -43,8 +45,8 @@ pub use radar::{
     RadarHandle, infer_habit_destination, project_dead_reckoning_fix,
     project_free_roam_cone_h3_res9,
 };
-pub use saiy_sink::{
-    SaiyEventSink, build_agent_interaction_envelope, build_withdraw_interaction_envelope,
+pub use agent_sink::{
+    AgentEventSink, build_agent_interaction_envelope, build_withdraw_interaction_envelope,
     send_agent_offer,
 };
 pub use sinks::{

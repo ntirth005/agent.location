@@ -16,7 +16,7 @@ use location::types::{
 };
 use location::{
     AgentLinkServer, AppConfig, AuthorizationLevel, CallContext, CallerKind, CompositeSink,
-    EventBufferSink, EventSink, LocationEngine, MemoryStore, PidLock, SaiyEventSink,
+    EventBufferSink, EventSink, LocationEngine, MemoryStore, PidLock, AgentEventSink,
     build_agent_card, build_board_set_many_payload, encode_polyline6, lat_lon_to_h3_i64,
     send_agent_offer, validate_agent_card,
 };
@@ -168,7 +168,7 @@ async fn spawn_mock_valhalla() -> String {
 fn setup_test_engine(
     tmp: &TempDir,
     valhalla_url: String,
-    saiy_sink: Option<Arc<SaiyEventSink>>,
+    agent_sink: Option<Arc<AgentEventSink>>,
 ) -> (Arc<LocationEngine<CompositeSink>>, Arc<EventBufferSink>) {
     let mut cfg = AppConfig::default();
     cfg.runtime.db_path = tmp.path().join("location.db").to_string_lossy().to_string();
@@ -178,10 +178,10 @@ fn setup_test_engine(
 
     let store = MemoryStore::open(&cfg.runtime.db_path).unwrap();
     let buffer = Arc::new(EventBufferSink::new(100));
-    let sink = Arc::new(CompositeSink::with_saiy(
+    let sink = Arc::new(CompositeSink::with_agent(
         Arc::clone(&buffer),
         None,
-        saiy_sink,
+        agent_sink,
     ));
     let engine = Arc::new(LocationEngine::new(cfg, store, sink));
     (engine, buffer)
@@ -190,7 +190,7 @@ fn setup_test_engine(
 #[tokio::test]
 async fn test_agent_card_bounds_permissions_pid_lock_and_describe() {
     let card = build_agent_card();
-    validate_agent_card(&card).expect("canonical AgentCard must satisfy all Saiy card rules");
+    validate_agent_card(&card).expect("canonical AgentCard must satisfy all card rules");
 
     let tmp = TempDir::new().unwrap();
     let runtime_dir = tmp.path().join("runtime");
@@ -250,13 +250,13 @@ async fn test_agent_card_bounds_permissions_pid_lock_and_describe() {
     assert_eq!(desc["card"]["contract"], 1);
 
     let tools = desc["card"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
     let resolve_tool = tools
         .iter()
         .find(|t| t["name"] == "resolve_alert")
         .expect("resolve_alert tool present");
     assert_eq!(resolve_tool["offered"], false);
-    assert_eq!(desc["card"]["claims"].as_array().unwrap().len(), 8);
+    assert_eq!(desc["card"]["claims"].as_array().unwrap().len(), 9);
     assert_eq!(
         desc["card"]["interactions"],
         json!(["notice", "question", "approval"])
@@ -561,12 +561,12 @@ async fn test_request_id_idempotency_and_non_caching_of_errors() {
 }
 
 #[tokio::test]
-async fn test_saiy_sink_announce_ask_retry_queue_expiry_and_withdrawal() {
+async fn test_agent_sink_announce_ask_retry_queue_expiry_and_withdrawal() {
     let tmp = TempDir::new().unwrap();
     let agent_sock = tmp.path().join("agent.sock");
     let board_sock = tmp.path().join("board.sock");
 
-    let sink = SaiyEventSink::with_backoff(
+    let sink = AgentEventSink::with_backoff(
         agent_sock.clone(),
         board_sock,
         128,
@@ -722,7 +722,7 @@ async fn test_board_sock_typed_hygiene_and_no_free_strings() {
     let (board_msgs, board_stop) =
         spawn_mock_uds_collector(&board_sock, json!({"ok": true})).await;
 
-    let sink = SaiyEventSink::new(agent_sock, board_sock, 128);
+    let sink = AgentEventSink::new(agent_sock, board_sock, 128);
     let ctx = AmbientContext {
         motion_state: MotionState::MovingGuided,
         vehicle: VehicleProfile::TwoWheeler,
@@ -817,14 +817,14 @@ async fn test_end_to_end_closed_loop_grocery_watch_over_uds() {
         spawn_mock_uds_collector(&board_sock, json!({"ok": true})).await;
 
     let valhalla_url = spawn_mock_valhalla().await;
-    let saiy_sink = Arc::new(SaiyEventSink::with_backoff(
+    let agent_sink = Arc::new(AgentEventSink::with_backoff(
         agent_sock.clone(),
         board_sock.clone(),
         128,
         Duration::from_millis(30),
         Duration::from_millis(100),
     ));
-    let (engine, _buffer) = setup_test_engine(&tmp, valhalla_url, Some(saiy_sink));
+    let (engine, _buffer) = setup_test_engine(&tmp, valhalla_url, Some(agent_sink));
 
     // Seed Reliance Fresh along the guided route corridor.
     let poi_lat = 19.0812;

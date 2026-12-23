@@ -1,9 +1,10 @@
 mod avoid;
 pub(crate) mod road_match;
+pub mod lookup;
 mod loops;
 pub mod normalize;
 mod plan_cache;
-mod routing;
+pub(crate) mod routing;
 mod search;
 mod via;
 
@@ -1338,11 +1339,11 @@ impl<S: EventSink> LocationEngine<S> {
         }
 
         // Priority 2: Local SQLite FTS5 over osm_pois
-        let fts_hits = self.memory.search_pois_fts(text, None, bias, 5).await?;
-        if let Some(best) = fts_hits
-            .into_iter()
-            .find(|p| road_match::plausibly_named(&p.name, text))
-        {
+        // An exact name first: "Jamshedpur" is the city, though its airport is nearer.
+        let mut fts_hits = self.memory.search_pois_fts(text, None, bias, 20).await?;
+        fts_hits.retain(|p| road_match::plausibly_named(&p.name, text));
+        let exact = fts_hits.iter().position(|p| p.name.eq_ignore_ascii_case(text)).unwrap_or(0);
+        if let Some(best) = fts_hits.into_iter().nth(exact) {
             let note = self
                 .memory
                 .find_overlay_by_osm_ids(vec![best.osm_id.clone()])
@@ -1510,6 +1511,15 @@ impl<S: EventSink> LocationEngine<S> {
             }
         }
         if distinct.len() < 2 {
+            return Ok(None);
+        }
+
+        // "Jamshedpur" is the city, not its airport or a college with the city in its name.
+        let exact = |p: &OsmPoi| p.name.eq_ignore_ascii_case(text);
+        if distinct[0].1.category == "place"
+            && exact(&distinct[0].1)
+            && !distinct[1..].iter().any(|(_, p, _)| exact(p))
+        {
             return Ok(None);
         }
 

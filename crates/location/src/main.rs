@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use location::{
     AgentLinkServer, AppConfig, CompositeSink, EventBufferSink, LocationEngine, MemoryStore,
-    SaiyEventSink, build_router, resolve_runtime_dir,
+    AgentEventSink, build_router, resolve_runtime_dir,
     workbench::{Workbench, build_workbench_router},
 };
 use tokio::net::TcpListener;
@@ -81,36 +81,36 @@ fn main() -> Result<()> {
         }
 
         let buffer = Arc::new(EventBufferSink::new(cfg.events.ring_buffer_capacity));
-        let saiy_cfg = cfg.saiy.clone();
+        let link_cfg = cfg.agent_link.clone();
 
-        let (saiy_sink, saiy_listener_and_lock) = if saiy_cfg.enabled {
+        let (agent_sink, link_listener_and_lock) = if link_cfg.enabled {
             let runtime_dir = resolve_runtime_dir(
-                (!saiy_cfg.runtime_dir.trim().is_empty()).then_some(saiy_cfg.runtime_dir.as_str()),
+                (!link_cfg.runtime_dir.trim().is_empty()).then_some(link_cfg.runtime_dir.as_str()),
             );
-            let sock_path = runtime_dir.join(&saiy_cfg.socket_name);
-            let pid_path = runtime_dir.join(&saiy_cfg.pid_file);
-            let agent_sock_path = runtime_dir.join(&saiy_cfg.agent_socket);
-            let board_sock_path = runtime_dir.join(&saiy_cfg.board_socket);
+            let sock_path = runtime_dir.join(&link_cfg.socket_name);
+            let pid_path = runtime_dir.join(&link_cfg.pid_file);
+            let agent_sock_path = runtime_dir.join(&link_cfg.agent_socket);
+            let board_sock_path = runtime_dir.join(&link_cfg.board_socket);
 
             let (uds_listener, pid_lock) = AgentLinkServer::<CompositeSink>::bind_socket(&sock_path, &pid_path)?;
-            let saiy_sink = Arc::new(SaiyEventSink::new(
+            let agent_sink = Arc::new(AgentEventSink::new(
                 agent_sock_path,
                 board_sock_path,
-                saiy_cfg.queue_capacity,
+                link_cfg.queue_capacity,
             ));
             info!(
                 location_sock = %sock_path.display(),
                 pid_file = %pid_path.display(),
-                "locationd Saiy agent_link socket bound"
+                "locationd agent_link socket bound"
             );
-            (Some(saiy_sink), Some((uds_listener, pid_lock)))
+            (Some(agent_sink), Some((uds_listener, pid_lock)))
         } else {
             (None, None)
         };
 
-        // In Saiy UDS mode, do not fire HTTP webhooks to the conversation agent;
+        // In UDS mode, do not fire HTTP webhooks to the conversation agent;
         // keep webhook_url strictly for standalone local harness usage.
-        let webhook_url = if saiy_cfg.enabled {
+        let webhook_url = if link_cfg.enabled {
             None
         } else {
             Some(cfg.events.webhook_url.clone())
@@ -118,7 +118,7 @@ fn main() -> Result<()> {
 
         let workbench_cfg = cfg.workbench.clone();
         let wb_state = Workbench::state_handle(&workbench_cfg);
-        let mut composite = CompositeSink::with_saiy(Arc::clone(&buffer), webhook_url, saiy_sink.clone());
+        let mut composite = CompositeSink::with_agent(Arc::clone(&buffer), webhook_url, agent_sink.clone());
         if workbench_cfg.enabled {
             composite = composite.with_observer(wb_state.clone());
         }
@@ -132,14 +132,14 @@ fn main() -> Result<()> {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let uds_task = if let Some((uds_listener, pid_lock)) = saiy_listener_and_lock {
+        let uds_task = if let Some((uds_listener, pid_lock)) = link_listener_and_lock {
             let server = Arc::new(AgentLinkServer::new(Arc::clone(&engine)));
             let mut uds_shutdown = shutdown_rx.clone();
 
-            if let Some(ref saiy) = saiy_sink {
-                let saiy_offer = Arc::clone(saiy);
+            if let Some(ref agent) = agent_sink {
+                let agent_offer_sink = Arc::clone(agent);
                 tokio::spawn(async move {
-                    if let Err(err) = saiy_offer.send_agent_offer().await {
+                    if let Err(err) = agent_offer_sink.send_agent_offer().await {
                         warn!(error = %err, "best-effort agent_offer skipped (agent.sock may start later)");
                     }
                 });
@@ -175,7 +175,7 @@ fn main() -> Result<()> {
             pois_loaded,
             valhalla_up,
             worker_threads,
-            saiy_enabled = saiy_cfg.enabled,
+            agent_link_enabled = link_cfg.enabled,
             "locationd HTTP/WebSocket server listening"
         );
 

@@ -24,12 +24,29 @@ Docker container on Render** (`$PORT`). No TS fallback anywhere. Work is on `rus
   only (a restart returns everyone to the default pin). Requests without the header, `/v1/*` and
   the local socket share a default session. Saved places, avoids, watches, geofences and trip
   history are shared on purpose.
+- A requested stop order is kept, and the reply names a quicker order when it saves 2+ minutes. If
+  the user accepts, the model sends `accept_offer=true` and the server reruns the offered request.
+- Only `action="route"` results replace the route on the map; searches and ETA checks do not.
+- The backend has no assistant name: `[agent_link]`, `LOCATION_AGENT_LINK_ENABLED`, and
+  `LOCATION_RUNTIME_DIR` (else `$XDG_RUNTIME_DIR/agent.location`, else `/tmp/agent.location-<uid>`).
 - Refused roads are remembered per session in Rust (`workbench/refused.rs`); `allow_places` or
   Reset lifts them. Reset also ends guidance.
 
+- The agent can look before it acts: `lookup` (find, near, conditions; also on the local socket),
+  `preview=true` on `execute` (map, guidance and refusals untouched), `compare_candidates`,
+  `select_candidate` and `resolve_alert`. A chat turn has up to 8 tool rounds; no new round starts
+  after 30 s, and the last call has tools off so it always answers.
+- Trips with stops, via roads or refusals also get up to 3 routes (up to 60 km, embedded router).
+- Moving the pin reruns the current route unless it had an explicit origin; on failure the old
+  route stays and `routeNote` says why.
+- Weather and air come from Open-Meteo (no key; free for non-commercial use only). Traffic is
+  TomTom and starts only with `TRAFFIC_API_KEY`. Warnings: heavy rain, rain soon, bad air for open
+  vehicles; each once per trip.
+- Place import keeps useful unnamed places ("Unnamed fuel station") and all named shops.
+
 ## Verified in the Docker image (no Gemini, via `/api/tool`)
 
-78 Rust tests pass. 20 sessions used 133 MB; two long routes afterwards left it at 350 MB. Airport 8.2 km; Jamshedpur 134 km; refused roads 0 m; via, stops, loop,
+85 Rust tests pass. 20 sessions used 133 MB; two long routes afterwards left it at 350 MB. Airport 8.2 km; Jamshedpur 134 km; refused roads 0 m; via, stops, loop,
 no-flyovers, saved avoid rule, off-route and reroute work.
 Real Gemini chat worked earlier for the airport and Manhattan; it has **not** been re-run since the
 refused-road fixes. The browser token prompt has never been tried in a real browser.
@@ -38,15 +55,16 @@ refused-road fixes. The browser token prompt has never been tried in a real brow
 
 - Response times in Docker (no Gemini): city route ~0.1 s; several others ~1.1 s; the first nearby
   or stop search takes 2.5-5 s on public OpenStreetMap lookups (repeats are reused for 1 h).
-- Weather, air-quality and traffic feeds are off in production, so rain and AQI features do nothing.
+- Dhanbad and Tatanagar Junction return "no drivable path" (Jamshedpur city works, 135 km).
+- An existing `/data` database keeps its old place data; new place data only comes with a fresh one.
+- Live traffic has never been tested with a real key.
+- The first request with new names can take ~20 s (public server, one request per second); repeats
+  within 10 min take under 1 s.
 - "Kantatoli Chowk" is not in the map data (user is told). "Kanta Toli" matches a health centre
   there, so only a small box around it is avoided.
 - City download is slow and flaky (public Overpass 502s; >10 min seen) and is lost on restart.
 - Memory: a long route peaked ~470 MB after the fix. Two at once may exceed 512 MB; use 1 GB.
 - Router loads at most 20,000 roads per request.
-- "Apollo Pharmacy" offers matches ~965 km away (local one is spelled "appolo pharmcy").
-- Nearby search can list the same place twice.
-- While a refusal is active, routes offer fewer alternatives (the extra profiles are skipped).
 - A saved "always avoid" road is listed in replies as "(one-trip avoid)".
 - A reroute reply has an empty `hazards_avoided`, though the exclusions are applied.
 - On Render without a persistent disk at `/data`, saved data is lost on redeploy.
@@ -58,11 +76,11 @@ Architecture; checked in Chromium at 1440 px and 390 px, light and dark (Protoco
 ## Next (proposed, not yet approved)
 
 1. ~~Per-user sessions~~ (done).
-2. Longer agent loop (6-8 rounds with a time limit); give Gemini `compare_candidates` and
-   `resolve_disambiguation`.
-3. Inspection tools: search roads/places, try a route without starting it, describe a route.
+2. ~~Longer agent loop, compare/select, inspection tools~~ (done). `resolve_disambiguation` is not
+   exposed to Gemini yet.
+3. ~~Live weather, air quality, rain and air warnings~~ (done).
 4. Structured "not found" / "can't avoid" results the agent can act on.
-5. Proactive: wake the agent on alerts (off-route, rain), suggest permanent avoids after repeated
+5. Proactive: start a chat message by itself on alerts, suggest permanent avoids after repeated
    refusals, departure reminders, remember parking.
 
 ## How to run

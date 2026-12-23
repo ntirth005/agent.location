@@ -82,9 +82,9 @@ impl QueueState {
     }
 }
 
-/// Outbound `EventSink` implementation bridging `LocationEngine` to Saiy's `agent.sock`
+/// Outbound `EventSink` implementation bridging `LocationEngine` to the agent's `agent.sock`
 /// (`announce`, `ask`, `withdraw_interaction`) and `board.sock` (`board.set_many`).
-pub struct SaiyEventSink {
+pub struct AgentEventSink {
     agent_sock_path: PathBuf,
     board: Arc<BoardClient>,
     state: Arc<Mutex<QueueState>>,
@@ -92,7 +92,7 @@ pub struct SaiyEventSink {
     worker_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-impl SaiyEventSink {
+impl AgentEventSink {
     pub fn new(agent_sock_path: PathBuf, board_sock_path: PathBuf, queue_capacity: usize) -> Self {
         Self::with_backoff(
             agent_sock_path,
@@ -103,7 +103,7 @@ impl SaiyEventSink {
         )
     }
 
-    /// Creates a `SaiyEventSink` with custom retry backoff bounds (useful in deterministic tests).
+    /// Creates a `AgentEventSink` with custom retry backoff bounds (useful in deterministic tests).
     pub fn with_backoff(
         agent_sock_path: PathBuf,
         board_sock_path: PathBuf,
@@ -158,7 +158,7 @@ impl SaiyEventSink {
     }
 }
 
-impl Drop for SaiyEventSink {
+impl Drop for AgentEventSink {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.worker_handle.lock()
             && let Some(handle) = guard.take()
@@ -168,7 +168,7 @@ impl Drop for SaiyEventSink {
     }
 }
 
-impl EventSink for SaiyEventSink {
+impl EventSink for AgentEventSink {
     async fn emit_alert(&self, alert: SpatialAlert) {
         let now = Utc::now().timestamp();
         if alert.event == AlertEventType::NavigationCue
@@ -184,7 +184,7 @@ impl EventSink for SaiyEventSink {
 
         let (interaction_id, envelope) = build_agent_interaction_envelope(&alert);
         let Ok(mut wire_json) = serde_json::to_string(&envelope) else {
-            warn!(alert_id = %alert.alert_id, "failed to serialize Saiy interaction envelope");
+            warn!(alert_id = %alert.alert_id, "failed to serialize interaction envelope");
             return;
         };
         wire_json.push('\n');
@@ -239,7 +239,7 @@ impl EventSink for SaiyEventSink {
             debug!(
                 alert_id = %alert_id,
                 reason = %reason,
-                "purged unsent spatial alert from Saiy outbound queue"
+                "purged unsent spatial alert from outbound queue"
             );
         }
         self.notify.notify_one();

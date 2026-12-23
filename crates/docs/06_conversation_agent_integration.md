@@ -28,7 +28,7 @@
    * `LocationEngine` **MUST NOT** import or depend on `agent_link`, `board.sock`, or UDS framing types.
    * Implement Stage 6 exclusively in swappable edge modules:
      * An `agent_link` UDS adapter module (`src/agent_link.rs`) wrapping `Arc<LocationEngine<S>>`,
-     * A `SaiyEventSink` implementing `location::ports::EventSink` (composed inside `CompositeSink`), and
+     * A `AgentEventSink` implementing `location::ports::EventSink` (composed inside `CompositeSink`), and
      * A thin `board.sock` client pushing typed ambient state keys.
 6. **Conversation Authority & Untrusted-Text Lock:**
    * `locationd` **MUST NOT** render UI/phone cards, speak directly to TTS, mint approval tokens, or trust unverified context claims. `AgentDaemon` owns all cards, user presence/away policy, `outbox.db`, and token minting.
@@ -78,7 +78,7 @@
 ```
 
 ### Transport, Runtime Directory & Socket Security Rules
-1. **Runtime Directory:** Resolve `$SAIY_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/saiy`, else `/tmp/saiy_uid_<uid>` (directory mode `0750`, matching Saiy's `ServiceId::runtime_dir`).
+1. **Runtime Directory:** Resolve `$LOCATION_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/agent.location`, else `/tmp/agent.location-<uid>` (directory mode `0750`). When integrating, set `LOCATION_RUNTIME_DIR` to the host's runtime directory so both sides share it.
 2. **PID Lock & Socket Ownership:**
    * Acquire exclusive PID lock at `$RUNTIME_DIR/location.pid` before binding `$RUNTIME_DIR/location.sock` (mode `0600`).
    * Remove stale `location.sock` only after confirming no live process holds `location.pid`.
@@ -479,10 +479,10 @@ Inbound calls arrive on `location.sock` as:
 
 ## 5. Direction B: `locationd` → `conversation_agent` (`agent.sock` & `board.sock`)
 
-Implement `SaiyEventSink` (`location::ports::EventSink`) to route the three `EventSink` methods strictly onto Saiy's existing outbound channels:
+Implement `AgentEventSink` (`location::ports::EventSink`) to route the three `EventSink` methods strictly onto Saiy's existing outbound channels:
 
 ### 5.1 `emit_alert(alert: SpatialAlert)` → `announce` / `ask` on `agent.sock`
-`SaiyEventSink` **MUST** enqueue outgoing interactions onto a bounded in-memory FIFO retry queue (matching `AgentSendQueue`, capacity e.g. 500–2000, exponential backoff 0.5 s → 15 s) that sends lines to `$RUNTIME_DIR/agent.sock` until `AgentDaemon` replies `{"ok": true, "accepted": true}` (or permanently refuses with `retryable: false`).
+`AgentEventSink` **MUST** enqueue outgoing interactions onto a bounded in-memory FIFO retry queue (matching `AgentSendQueue`, capacity e.g. 500–2000, exponential backoff 0.5 s → 15 s) that sends lines to `$RUNTIME_DIR/agent.sock` until `AgentDaemon` replies `{"ok": true, "accepted": true}` (or permanently refuses with `retryable: false`).
 
 #### Branch 1 — Informational / Non-Actionable (`alert.requires_action == false`) → `op: "announce"`
 Covers `NAVIGATION_CUE`, `TRIP_INFERRED`, non-actionable `HAZARD_ALERT`, and informational `GEOFENCE_ACTION`. Send with `kind: "notice"` and a `payload.notice` (`notice_record`) object so `AgentDaemon._handle_agent_interaction` commits a durable row into `outbox.db` **before** replying `accepted: true`:
@@ -525,7 +525,7 @@ Covers `NAVIGATION_CUE`, `TRIP_INFERRED`, non-actionable `HAZARD_ALERT`, and inf
 | **`deferrable`** | `"later"` | `"low"` | `"intervention"` | Held in `outbox.db` when owner is away/riding (`PresenceTracker`), surfaced at return or next stationary turn. |
 | **`silent_log`** | `"quiet"` | `"low"` | `"intervention"` | Recorded in `outbox.db` as silent background context (`TRIP_INFERRED`); never spoken aloud. |
 
-> **Important `NAVIGATION_CUE` Fast-Path:** Because `NavigationCue` braking/turn advisories expire within seconds (`expires_at`), `SaiyEventSink` **SHOULD** drop queued `NAVIGATION_CUE` items whose `now >= expires_at` before sending, and `AgentDaemon`'s voice door **SHOULD** speak `spoken_brief` directly when `event == "NAVIGATION_CUE"` and `now < expires_at` rather than waiting on a slow LLM reword round-trip.
+> **Important `NAVIGATION_CUE` Fast-Path:** Because `NavigationCue` braking/turn advisories expire within seconds (`expires_at`), `AgentEventSink` **SHOULD** drop queued `NAVIGATION_CUE` items whose `now >= expires_at` before sending, and `AgentDaemon`'s voice door **SHOULD** speak `spoken_brief` directly when `event == "NAVIGATION_CUE"` and `now < expires_at` rather than waiting on a slow LLM reword round-trip.
 
 #### Branch 2 — Actionable Prompt (`alert.requires_action == true`) → `op: "ask"`
 Covers `CORRIDOR_MATCH` (*"Reliance Fresh 600m ahead, stop?"*), `OFF_ROUTE` (*"You're off route. Reroute from here?"*, default options `["Yes, reroute", "Keep going"]`), reroute `HAZARD_ALERT` (*"Closure ahead, reroute saves 9 min?"*), and approval-gated `GEOFENCE_ACTION`. Send with `op: "ask"`, `kind: "question"` (with short options for voice/phone card) or `kind: "approval"`:
@@ -565,7 +565,7 @@ Covers `CORRIDOR_MATCH` (*"Reliance Fresh 600m ahead, stop?"*), `OFF_ROUTE` (*"Y
 
 ### 5.2 `withdraw_alert(alert_id, reason)` → Cancel Queued / Pending Prompt
 When the user drives >200 m past a shop (`"passed_poi"`), passes a turn (`"passed_turn"`), or the route changes (`"route_updated"`):
-1. **Local Queue Cancel (Mandatory):** `SaiyEventSink::withdraw_alert` **MUST** immediately purge any unsent interaction with that `alert_id` from `locationd`'s own outbound send queue so stale prompts never leave `locationd` after withdrawal.
+1. **Local Queue Cancel (Mandatory):** `AgentEventSink::withdraw_alert` **MUST** immediately purge any unsent interaction with that `alert_id` from `locationd`'s own outbound send queue so stale prompts never leave `locationd` after withdrawal.
 2. **Host Withdraw on `agent.sock` (Stage 6 Saiy Extension):** Because `agent_link` does not yet expose a generic withdraw op, the Saiy-side Stage 6 wiring **MUST** add a small `withdraw_interaction` op on `agent.sock` (plus `agent.withdraw_interaction` in `auth_table.rs` for `location`):
    ```json
    {
@@ -579,7 +579,7 @@ When the user drives >200 m past a shop (`"passed_poi"`), passes a turn (`"passe
    `AgentDaemon` uses this to cancel any pending unspoken `InteractionBroker` / `outbox.db` entry and dismiss the active card on the phone/voice door without speaking. Until `withdraw_interaction` is wired, `AgentDaemon` **MUST** still check `now < expires_at` before voicing any `location` interaction.
 
 ### 5.3 `publish_ambient(ctx: AmbientContext)` → `board.sock` (`board.set_many`)
-* `SaiyEventSink::publish_ambient` **MUST** publish only the typed fields declared in `[namespaces.location]` (`motion_state`, `vehicle`, `speed_kph`, `eta_min`, `rain_hazard_active`, `hands_free_recommended`, `updated_at`) to `$RUNTIME_DIR/board.sock` (coalesced/throttled so stationary ticks don't spam).
+* `AgentEventSink::publish_ambient` **MUST** publish only the typed fields declared in `[namespaces.location]` (`motion_state`, `vehicle`, `speed_kph`, `eta_min`, `rain_hazard_active`, `hands_free_recommended`, `updated_at`) to `$RUNTIME_DIR/board.sock` (coalesced/throttled so stationary ticks don't spam).
 * **MUST NOT** send `"ambient"` envelopes to `agent.sock`, and **MUST NOT** write free-text fields (`current_road`, `locality`, `nearest_landmark`, `destination_label`) to `board.sock`.
 
 ---
@@ -588,7 +588,7 @@ When the user drives >200 m past a shop (`"passed_poi"`), passes a turn (`"passe
 
 1. **Startup:** `locationd` acquires `location.pid`, binds `location.sock` (`0600`), starts HTTP/WS telemetry (`:8765`), and sends `{"op":"agent_offer","agent_id":"location"}` to `agent.sock`. `AgentDaemon` calls `agent.describe` on `location.sock`, validates the `AgentCard` against `config/agent_link.toml`, and registers `location_execute`, `location_memory`, `location_watch`, and `location_snapshot` (`resolve_alert` stays internal under `location.alert_resolve`).
 2. **Watch Registration:** `conversation_agent` (or grocery skill) calls `location_watch` → `agent.call` (`tool: "watch"`, `args: {"op":"set","watch_id":"watch:grocery","owner_module":"grocery","categories":["supermarket"],"max_detour_m":250}`).
-3. **Detection & Ambient State:** Phone streams GPS to `locationd` (`POST /v1/telemetry` or WS). `Radar` updates typed state (`motion_state: "moving_guided"`, `hands_free_recommended: true`) on `board.sock`, spots *Reliance Fresh* 600 m ahead (+3 min detour, open), computes deterministic UUIDv5 `alert_id`, and `SaiyEventSink` sends `op: "ask"` (`kind: "question"`) to `agent.sock`.
+3. **Detection & Ambient State:** Phone streams GPS to `locationd` (`POST /v1/telemetry` or WS). `Radar` updates typed state (`motion_state: "moving_guided"`, `hands_free_recommended: true`) on `board.sock`, spots *Reliance Fresh* 600 m ahead (+3 min detour, open), computes deterministic UUIDv5 `alert_id`, and `AgentEventSink` sends `op: "ask"` (`kind: "question"`) to `agent.sock`.
 4. **Delivery:** `InteractionBroker` deduplicates by `location:<interaction_id>`, checks `agent_link.toml` allows `"question"` for `"location"`, and hands it to `AgentEventBridge` → voice/phone asks *"Reliance Fresh 600 meters ahead, stop for groceries?"*.
 5. **User Answers or Passes:**
    * **Branch A — Approves (*"Yes, add it"*):** `AgentDaemon` calls `agent.call` on `location.sock` via `AgentCalls` (`tool: "resolve_alert"`, `args: {"alert_id":"...","outcome":"approved","user_text":"Yes, add it"}`). `LocationEngine` splices *Reliance Fresh* into Valhalla and returns the updated ETA & maneuver summary.

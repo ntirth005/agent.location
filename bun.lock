@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "saiy-location-workbench",
+      "name": "agent-location",
       "dependencies": {
         "@google/genai": "latest",
         "@types/leaflet": "^1.9.23",
