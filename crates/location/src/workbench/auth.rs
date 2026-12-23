@@ -41,7 +41,8 @@ impl RateLimiter {
 }
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-/// For checking a deployment: chat messages this visitor has left. The page does not show it.
+/// Chat messages this visitor has left today, as "7/10". The page shows it; the token has no limit
+/// and gets no such header.
 const CHAT_LEFT: &str = "x-chat-left";
 
 /// Daily chat allowance for people without the access token: per address, and for all together.
@@ -135,7 +136,10 @@ pub async fn require_token(State(guard): State<Arc<ApiGuard>>, req: Request, nex
     }
     let mut res = next.run(req).await;
     if let Some(left) = left {
-        res.headers_mut().insert(CHAT_LEFT, HeaderValue::from(left));
+        let text = format!("{left}/{}", guard.visitors.per_visitor);
+        if let Ok(value) = HeaderValue::from_str(&text) {
+            res.headers_mut().insert(CHAT_LEFT, value);
+        }
     }
     res
 }

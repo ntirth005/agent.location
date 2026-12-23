@@ -22,6 +22,7 @@ interface AgentChatPanelProps {
   messages: ChatMessage[];
   isSending: boolean;
   geminiConfigured: boolean;
+  chatLeft: string | null;
   agentModel: 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
   onAgentModelChange: (model: 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite') => void;
   authPreset: AuthPreset;
@@ -71,6 +72,7 @@ export function AgentChatPanel({
   messages,
   isSending,
   geminiConfigured,
+  chatLeft,
   agentModel,
   onAgentModelChange,
   authPreset,
@@ -444,6 +446,14 @@ export function AgentChatPanel({
             <ArrowUp className="w-4 h-4" />
           </button>
         </div>
+        {chatLeft && (
+          <p
+            title="Free AI messages left today"
+            className="mt-1.5 text-right text-xs tabular-nums text-[var(--text-muted)]"
+          >
+            {chatLeft} AI left
+          </p>
+        )}
       </form>
     </aside>
   );

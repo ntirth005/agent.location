@@ -59,7 +59,8 @@ Docker container on Render** (`$PORT`). No TS fallback anywhere. Work is on `rus
   roads change; avoided roads are a per-request overlay on the shared graph.
 - `LOCATION_PUBLIC_WEB=true` (the image default, also in `render.yaml`) opens `/api/*` without the token; `/v1/*` keeps
   it. Visitors without the token get 10 chat messages a day per address (`LOCATION_CLIENT_IP_HEADER`)
-  and 200 together (`workbench/auth.rs`); counts are in memory. The token lifts the limit.
+  and 200 together (`workbench/auth.rs`); counts are in memory and the
+  chat box shows them ("7/10 AI left", from the `x-chat-left` header). The token lifts the limit.
 - The chat agent answers only map and trip questions (a rule in the system prompt, `gemini.rs`);
   messages are limited to 1500 characters.
 - Live at https://agent-location.onrender.com, deployed from `main`. Work directly on `main`.

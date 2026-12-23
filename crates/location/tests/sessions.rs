@@ -430,6 +430,10 @@ async fn a_public_page_needs_no_token_and_limits_chat_per_visitor() {
         assert_eq!(chat("203.0.113.2", "").await, 200, "another visitor has their own");
         assert_eq!(chat("203.0.113.1", "test-token").await, 200, "the owner is not limited");
         let map = http.get(format!("{base}/api/state")).header("x-visitor", "203.0.113.1");
-        assert_eq!(map.send().await.unwrap().status().as_u16(), 200, "the map stays open");
+        let map = map.send().await.unwrap();
+        assert_eq!(map.status().as_u16(), 200, "the map stays open");
+        assert_eq!(map.headers()["x-chat-left"], "0/1");
+        let owner = http.get(format!("{base}/api/state")).bearer_auth("test-token");
+        assert!(owner.send().await.unwrap().headers().get("x-chat-left").is_none());
     }
 }

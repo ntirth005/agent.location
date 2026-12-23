@@ -63,6 +63,8 @@ export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('map');
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [state, setState] = useState<WorkbenchState | null>(null);
+  /** Chat messages left today, as "7/10"; null when there is no limit. */
+  const [chatLeft, setChatLeft] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [authPreset, setAuthPreset] = useState<AuthPreset>('owner_preapproved');
   const [agentModel, setAgentModel] = useState<'gemini-4-hydrogen' | 'gemini-3.1-flash-lite'>(
@@ -127,6 +129,7 @@ export function App() {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
       setState(data as WorkbenchState);
+      setChatLeft(res.headers.get('x-chat-left'));
       setLoadError(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : String(err));
@@ -426,6 +429,7 @@ export function App() {
                 <AgentChatPanel
                   messages={messages}
                   isSending={isSending}
+                  chatLeft={chatLeft}
                   geminiConfigured={state.runtime.geminiConfigured}
                   agentModel={agentModel}
                   onAgentModelChange={setAgentModel}
