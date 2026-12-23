@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use location::{
     AgentLinkServer, AppConfig, CompositeSink, EventBufferSink, LocationEngine, MemoryStore,
-    AgentEventSink, build_router, resolve_runtime_dir,
+    AgentEventSink, allow_origins, build_router, resolve_runtime_dir,
     workbench::{Workbench, build_workbench_router},
 };
 use tokio::net::TcpListener;
@@ -32,7 +32,23 @@ fn load_dotenv() {
     }
 }
 
+/// For the container health check: asks the running server, so the image needs no `curl`.
+fn healthcheck() -> Result<()> {
+    use std::io::{Read, Write};
+    let port = std::env::var("PORT").unwrap_or_else(|_| "8765".to_string());
+    let mut conn = std::net::TcpStream::connect(format!("127.0.0.1:{port}"))?;
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+    conn.write_all(b"GET /health HTTP/1.0\r\n\r\n")?;
+    let mut reply = [0u8; 12];
+    conn.read_exact(&mut reply)?;
+    anyhow::ensure!(reply.ends_with(b" 200"), "unhealthy");
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--healthcheck") {
+        return healthcheck();
+    }
     load_dotenv();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -166,6 +182,8 @@ fn main() -> Result<()> {
             wb.start().await.context("workbench startup failed")?;
             router = router.merge(build_workbench_router(wb));
         }
+        let origins = std::env::var("LOCATION_ALLOWED_ORIGINS").unwrap_or_default();
+        let router = allow_origins(router, &origins);
         let listener = TcpListener::bind(&bind_addr)
             .await
             .with_context(|| format!("failed to bind locationd on {bind_addr}"))?;

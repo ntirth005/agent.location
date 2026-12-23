@@ -22,6 +22,8 @@ const ISOCHRONE_SECTORS: usize = 24;
 const MAX_GRAPH_ROADS: usize = 20_000;
 const CONNECTOR_MAX_SNAP_M: f64 = 450.0;
 const CONNECTOR_PENALTY_FACTOR: f64 = 3.5;
+/// Road graphs kept in memory for reuse; the newest always stays, older ones only up to this size.
+const CACHED_NODES: usize = 150_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct NodeKey(i64, i64);
@@ -41,28 +43,141 @@ struct GraphNode {
     lon: f64,
 }
 
+/// Kept small: a long trip loads hundreds of thousands of these.
 #[derive(Debug, Clone)]
 struct GraphEdge {
-    to: usize,
+    to: u32,
+    /// Index into `RoadGraph::roads`.
+    road: u32,
     length_m: f64,
-    base_speed_mps: f64,
     bearing_deg: f64,
-    street_name: Arc<str>,
-    highway_class: Arc<str>,
+}
+
+/// What all edges of one road have in common.
+#[derive(Debug)]
+struct GraphRoad {
+    name: Box<str>,
+    highway_class: Box<str>,
+    speed_mps: f64,
     bridge: bool,
     surface_unpaved: bool,
     lit: Option<bool>,
-    excluded: bool,
     is_connector: bool,
-    penalty_mult: f64,
     way_id: Option<i64>,
 }
 
 struct RoadGraph {
     nodes: Vec<GraphNode>,
+    /// Only needed while building.
     node_index: HashMap<NodeKey, usize>,
+    roads: Vec<GraphRoad>,
     adj: Vec<Vec<GraphEdge>>,
-    rev_adj: Vec<Vec<(usize, f64, f64)>>, // (from, length_m, base_speed_mps)
+    rev_adj: Vec<Vec<(u32, u32)>>, // (from, index into adj[from])
+}
+
+/// What one request changes about a shared graph, keyed by (from node, index into `adj[from]`).
+#[derive(Default)]
+struct Overlay {
+    excluded: HashSet<(usize, usize)>,
+    penalty: HashMap<(usize, usize), f64>,
+}
+
+impl Overlay {
+    fn new(graph: &RoadGraph, locations: &[(f64, f64)], polygons: &[Vec<[f64; 2]>]) -> Self {
+        let mut overlay = Self::default();
+        if locations.is_empty() && polygons.is_empty() {
+            return overlay;
+        }
+        let ways: HashSet<i64> = polygons.iter().filter_map(|ring| excluded_way_id(ring)).collect();
+        let hit = |lat: f64, lon: f64| is_excluded_point(lat, lon, locations, polygons);
+        let node_hit: Vec<bool> = graph.nodes.iter().map(|n| hit(n.lat, n.lon)).collect();
+        for (from, edges) in graph.adj.iter().enumerate() {
+            let a = &graph.nodes[from];
+            for (idx, e) in edges.iter().enumerate() {
+                let road = &graph.roads[e.road as usize];
+                if road.is_connector {
+                    continue;
+                }
+                let b = &graph.nodes[e.to as usize];
+                if road.way_id.is_some_and(|id| ways.contains(&id))
+                    || node_hit[from]
+                    || node_hit[e.to as usize]
+                    || hit((a.lat + b.lat) * 0.5, (a.lon + b.lon) * 0.5)
+                {
+                    overlay.excluded.insert((from, idx));
+                }
+            }
+        }
+        overlay
+    }
+
+    fn is_excluded(&self, edge: (usize, usize)) -> bool {
+        !self.excluded.is_empty() && self.excluded.contains(&edge)
+    }
+
+    fn penalty(&self, edge: (usize, usize)) -> f64 {
+        if self.penalty.is_empty() {
+            return 1.0;
+        }
+        self.penalty.get(&edge).copied().unwrap_or(1.0)
+    }
+
+    fn penalize_path(&mut self, graph: &RoadGraph, node_path: &[usize], factor: f64) {
+        for pair in node_path.windows(2) {
+            for (idx, e) in graph.adj[pair[0]].iter().enumerate() {
+                if e.to as usize == pair[1] {
+                    *self.penalty.entry((pair[0], idx)).or_insert(1.0) *= factor;
+                }
+            }
+        }
+    }
+}
+
+struct CachedGraph {
+    vehicle: VehicleProfile,
+    bbox: [f64; 4], // min_lat, max_lat, min_lon, max_lon
+    roads_version: u64,
+    /// The area held more roads than one graph may; only an identical request may reuse it.
+    truncated: bool,
+    graph: Arc<RoadGraph>,
+}
+
+/// Recently used road graphs, newest first. One per database, shared by all sessions.
+#[derive(Default)]
+pub struct GraphCache(Vec<CachedGraph>);
+
+impl GraphCache {
+    fn find(&mut self, vehicle: VehicleProfile, b: [f64; 4], version: u64) -> Option<Arc<RoadGraph>> {
+        self.0.retain(|c| c.roads_version == version);
+        let at = self.0.iter().position(|c| {
+            let covers = c.bbox[0] <= b[0] && c.bbox[1] >= b[1] && c.bbox[2] <= b[2] && c.bbox[3] >= b[3];
+            c.vehicle == vehicle && (c.bbox == b || (covers && !c.truncated))
+        })?;
+        let hit = self.0.remove(at);
+        let graph = Arc::clone(&hit.graph);
+        self.0.insert(0, hit);
+        Some(graph)
+    }
+
+    fn insert(&mut self, entry: CachedGraph) {
+        self.0.insert(0, entry);
+        let mut nodes = 0;
+        let mut kept = 0;
+        self.0.retain(|c| {
+            nodes += c.graph.nodes.len();
+            kept += 1;
+            kept == 1 || nodes <= CACHED_NODES
+        });
+    }
+
+    /// Drops older graphs before a new one is built, so both are never in memory at once.
+    fn make_room(&mut self) {
+        let mut nodes = 0;
+        self.0.retain(|c| {
+            nodes += c.graph.nodes.len();
+            nodes <= CACHED_NODES
+        });
+    }
 }
 
 impl RoadGraph {
@@ -70,6 +185,7 @@ impl RoadGraph {
         Self {
             nodes: Vec::new(),
             node_index: HashMap::new(),
+            roads: Vec::new(),
             adj: Vec::new(),
             rev_adj: Vec::new(),
         }
@@ -92,122 +208,59 @@ impl RoadGraph {
         idx
     }
 
-    fn add_directed_edge(
-        &mut self,
-        from: usize,
-        to: usize,
-        length_m: f64,
-        road: &OsmRoad,
-        (street_name, highway_class): (&Arc<str>, &Arc<str>),
-        vehicle: VehicleProfile,
-        excluded: bool,
-    ) {
+    fn add_edge(&mut self, from: usize, to: usize, length_m: f64, road: u32) {
         if from == to || length_m <= 0.1 {
             return;
         }
-        let brg = bearing_deg(
-            self.nodes[from].lat,
-            self.nodes[from].lon,
-            self.nodes[to].lat,
-            self.nodes[to].lon,
-        );
-        let speed_mps = class_speed_mps(&road.highway_class, vehicle);
-        let surface_unpaved = is_unpaved_surface(road.surface.as_deref(), &road.highway_class);
-        let way_id = parse_numeric_way_id(&road.way_id);
-
-        self.adj[from].push(GraphEdge {
-            to,
-            length_m,
-            base_speed_mps: speed_mps,
-            bearing_deg: brg,
-            street_name: Arc::clone(street_name),
-            highway_class: Arc::clone(highway_class),
-            bridge: road.bridge,
-            surface_unpaved,
-            lit: road.lit,
-            excluded,
-            is_connector: false,
-            penalty_mult: 1.0,
-            way_id,
-        });
-        self.rev_adj[to].push((from, length_m, speed_mps));
+        let (a, b) = (&self.nodes[from], &self.nodes[to]);
+        let bearing_deg = bearing_deg(a.lat, a.lon, b.lat, b.lon);
+        self.rev_adj[to].push((from as u32, self.adj[from].len() as u32));
+        self.adj[from].push(GraphEdge { to: to as u32, road, length_m, bearing_deg });
     }
 
-    fn add_connector_edge(&mut self, from: usize, to: usize, length_m: f64, vehicle: VehicleProfile) {
-        if from == to || length_m <= 0.1 {
-            return;
-        }
-        let brg = bearing_deg(
-            self.nodes[from].lat,
-            self.nodes[from].lon,
-            self.nodes[to].lat,
-            self.nodes[to].lon,
-        );
-        let speed_mps = vehicle_fallback_speed_mps(vehicle) * 0.7;
-        self.adj[from].push(GraphEdge {
-            to,
-            length_m,
-            base_speed_mps: speed_mps,
-            bearing_deg: brg,
-            street_name: "Connector".into(),
-            highway_class: "service".into(),
-            bridge: false,
-            surface_unpaved: false,
-            lit: None,
-            excluded: false,
-            is_connector: true,
-            penalty_mult: CONNECTOR_PENALTY_FACTOR,
-            way_id: None,
-        });
-        self.rev_adj[to].push((from, length_m, speed_mps));
+    fn road_of(&self, edge: &GraphEdge) -> &GraphRoad {
+        &self.roads[edge.road as usize]
     }
 
     fn build_from_roads(
         roads: &[OsmRoad],
         vehicle: VehicleProfile,
-        exclude_locations: &[(f64, f64)],
-        exclude_polygons: &[Vec<[f64; 2]>],
     ) -> Self {
         let mut graph = Self::new();
         let is_ped = matches!(vehicle, VehicleProfile::Walk | VehicleProfile::Run);
 
-        let excluded_ways: HashSet<i64> = exclude_polygons
-            .iter()
-            .filter_map(|ring| excluded_way_id(ring))
-            .collect();
-
         for road in roads {
-            let way_excluded =
-                parse_numeric_way_id(&road.way_id).is_some_and(|id| excluded_ways.contains(&id));
             let Ok(pts) = decode_polyline6(&road.polyline6) else {
                 continue;
             };
             if pts.len() < 2 {
                 continue;
             }
-            let name: Arc<str> = road.name.as_str().into();
-            let class: Arc<str> = road.highway_class.as_str().into();
+            let road_idx = graph.roads.len() as u32;
+            graph.roads.push(GraphRoad {
+                name: road.name.as_str().into(),
+                highway_class: road.highway_class.as_str().into(),
+                speed_mps: class_speed_mps(&road.highway_class, vehicle),
+                bridge: road.bridge,
+                surface_unpaved: is_unpaved_surface(road.surface.as_deref(), &road.highway_class),
+                lit: road.lit,
+                is_connector: false,
+                way_id: parse_numeric_way_id(&road.way_id),
+            });
             for seg in pts.windows(2) {
                 let (lat1, lon1) = seg[0];
                 let (lat2, lon2) = seg[1];
                 let u = graph.get_or_insert_node(lat1, lon1);
                 let v = graph.get_or_insert_node(lat2, lon2);
                 let len_m = haversine_m(lat1, lon1, lat2, lon2);
-                let mid_lat = (lat1 + lat2) * 0.5;
-                let mid_lon = (lon1 + lon2) * 0.5;
-                let excluded = way_excluded
-                    || is_excluded_point(lat1, lon1, exclude_locations, exclude_polygons)
-                    || is_excluded_point(lat2, lon2, exclude_locations, exclude_polygons)
-                    || is_excluded_point(mid_lat, mid_lon, exclude_locations, exclude_polygons);
-
                 let allow_fwd = is_ped || road.oneway >= 0;
                 let allow_rev = is_ped || road.oneway <= 0;
 
                 if allow_fwd {
-                    graph.add_directed_edge(u, v, len_m, road, (&name, &class), vehicle, excluded);
+                    graph.add_edge(u, v, len_m, road_idx);
                 }
                 if allow_rev {
-                    graph.add_directed_edge(v, u, len_m, road, (&name, &class), vehicle, excluded);
+                    graph.add_edge(v, u, len_m, road_idx);
                 }
             }
         }
@@ -215,6 +268,8 @@ impl RoadGraph {
         // Bridge small gaps between disconnected named-road components so partial OSM extracts
         // still route continuously across unnamed side streets instead of dead-ending.
         graph.connect_nearby_components(vehicle);
+        graph.node_index = HashMap::new();
+        graph.nodes.shrink_to_fit();
         graph
     }
 
@@ -228,8 +283,8 @@ impl RoadGraph {
         let mut undir: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (u, edges) in self.adj.iter().enumerate() {
             for e in edges {
-                undir[u].push(e.to);
-                undir[e.to].push(u);
+                undir[u].push(e.to as usize);
+                undir[e.to as usize].push(u);
             }
         }
         let mut stack = Vec::new();
@@ -296,13 +351,24 @@ impl RoadGraph {
         }
         bridges.sort_by(|a, b| a.0.total_cmp(&b.0));
 
+        let connector = self.roads.len() as u32;
+        self.roads.push(GraphRoad {
+            name: "Connector".into(),
+            highway_class: "service".into(),
+            speed_mps: vehicle_fallback_speed_mps(vehicle) * 0.7,
+            bridge: false,
+            surface_unpaved: false,
+            lit: None,
+            is_connector: true,
+            way_id: None,
+        });
         for (dist, c1, c2, u, v) in bridges {
             let r1 = find(&mut parent, c1);
             let r2 = find(&mut parent, c2);
             if r1 != r2 {
                 parent[r1] = r2;
-                self.add_connector_edge(u, v, dist, vehicle);
-                self.add_connector_edge(v, u, dist, vehicle);
+                self.add_edge(u, v, dist, connector);
+                self.add_edge(v, u, dist, connector);
             }
         }
     }
@@ -310,24 +376,16 @@ impl RoadGraph {
     fn nearest_node(&self, lat: f64, lon: f64) -> Option<(usize, f64)> {
         let mut best: Option<(usize, f64)> = None;
         for (idx, node) in self.nodes.iter().enumerate() {
+            // Too far north or south already (a degree of latitude is over 111 km).
+            if best.is_some_and(|(_, bd)| (node.lat - lat).abs() * 111_000.0 > bd) {
+                continue;
+            }
             let d = haversine_m(lat, lon, node.lat, node.lon);
             if best.is_none_or(|(_, bd)| d < bd) {
                 best = Some((idx, d));
             }
         }
         best
-    }
-
-    fn penalize_path_edges(&mut self, node_path: &[usize], factor: f64) {
-        for pair in node_path.windows(2) {
-            let u = pair[0];
-            let v = pair[1];
-            for e in &mut self.adj[u] {
-                if e.to == v {
-                    e.penalty_mult *= factor;
-                }
-            }
-        }
     }
 }
 
@@ -402,12 +460,10 @@ impl EmbeddedRouter {
         &self,
         points: &[(f64, f64)],
         vehicle: VehicleProfile,
-        exclude_locations: &[(f64, f64)],
-        exclude_polygons: &[Vec<[f64; 2]>],
         min_pad_deg: f64,
-    ) -> Result<RoadGraph, EngineError> {
+    ) -> Result<Arc<RoadGraph>, EngineError> {
         if points.is_empty() {
-            return Ok(RoadGraph::new());
+            return Ok(Arc::new(RoadGraph::new()));
         }
         if let Some(source) = &self.road_source
             && let Err(err) = source
@@ -427,33 +483,38 @@ impl EmbeddedRouter {
             max_lon = max_lon.max(lon);
         }
 
+        // Held while building: one graph at a time, and a second request finds it ready.
+        let mut cache = self.memory.graph_cache().lock().await;
         let pads = [min_pad_deg, (min_pad_deg * 2.5).max(0.06)];
         for pad in pads {
+            let bbox = [min_lat - pad, max_lat + pad, min_lon - pad, max_lon + pad];
+            let roads_version = self.memory.roads_version();
+            if let Some(graph) = cache.find(vehicle, bbox, roads_version) {
+                return Ok(graph);
+            }
             let roads = self
                 .memory
-                .query_roads_by_bbox(
-                    min_lat - pad,
-                    max_lat + pad,
-                    min_lon - pad,
-                    max_lon + pad,
-                    MAX_GRAPH_ROADS,
-                )
+                .query_roads_by_bbox(bbox[0], bbox[1], bbox[2], bbox[3], MAX_GRAPH_ROADS)
                 .await?;
             if !roads.is_empty() {
-                return Ok(RoadGraph::build_from_roads(
-                    &roads,
+                cache.make_room();
+                let graph = Arc::new(RoadGraph::build_from_roads(&roads, vehicle));
+                cache.insert(CachedGraph {
                     vehicle,
-                    exclude_locations,
-                    exclude_polygons,
-                ));
+                    bbox,
+                    roads_version,
+                    truncated: roads.len() >= MAX_GRAPH_ROADS,
+                    graph: Arc::clone(&graph),
+                });
+                return Ok(graph);
             }
         }
 
-        Ok(RoadGraph::new())
+        Ok(Arc::new(RoadGraph::new()))
     }
 
     fn run_astar_leg(
-        graph: &RoadGraph,
+        (graph, overlay): (&RoadGraph, &Overlay),
         start: usize,
         goal: usize,
         vehicle: VehicleProfile,
@@ -510,23 +571,27 @@ impl EmbeddedRouter {
             }
 
             for (edge_idx, edge) in graph.adj[cur.node].iter().enumerate() {
-                if strict_exclude && edge.excluded {
+                let id = (cur.node, edge_idx);
+                let excluded = overlay.is_excluded(id);
+                if strict_exclude && excluded {
                     continue;
                 }
+                let to = edge.to as usize;
                 let step_cost = edge_weight(
-                    edge,
+                    (edge, graph.road_of(edge)),
+                    (excluded, overlay.penalty(id)),
                     cur.prev_bearing,
                     vehicle,
                     prefs,
                     after_sunset,
                 );
                 let next_g = best_g + step_cost;
-                if next_g < dist[edge.to] {
-                    dist[edge.to] = next_g;
-                    prev[edge.to] = Some((cur.node, edge_idx));
+                if next_g < dist[to] {
+                    dist[to] = next_g;
+                    prev[to] = Some((cur.node, edge_idx));
                     let h = heuristic_cost(
-                        graph.nodes[edge.to].lat,
-                        graph.nodes[edge.to].lon,
+                        graph.nodes[to].lat,
+                        graph.nodes[to].lon,
                         goal_node.lat,
                         goal_node.lon,
                         shortest,
@@ -534,7 +599,7 @@ impl EmbeddedRouter {
                     );
                     heap.push(SearchState {
                         cost: next_g + h,
-                        node: edge.to,
+                        node: to,
                         prev_bearing: Some(edge.bearing_deg),
                     });
                 }
@@ -555,10 +620,10 @@ impl EmbeddedRouter {
                 from: u,
                 to: cursor,
                 length_m: edge.length_m,
-                duration_s: edge.length_m / edge.base_speed_mps.max(0.5),
+                duration_s: edge.length_m / graph.road_of(edge).speed_mps.max(0.5),
                 bearing_deg: edge.bearing_deg,
-                street_name: edge.street_name.to_string(),
-                is_connector: edge.is_connector,
+                street_name: graph.road_of(edge).name.to_string(),
+                is_connector: graph.road_of(edge).is_connector,
             });
             rev_nodes.push(u);
             cursor = u;
@@ -569,7 +634,7 @@ impl EmbeddedRouter {
     }
 
     fn route_via_graph(
-        graph: &RoadGraph,
+        (graph, overlay): (&RoadGraph, &Overlay),
         waypoints: &[RouteWaypoint],
         vehicle: VehicleProfile,
         prefs: &[RoutePreference],
@@ -597,7 +662,7 @@ impl EmbeddedRouter {
             }
 
             let (leg_nodes, leg_steps) = Self::run_astar_leg(
-                graph,
+                (graph, overlay),
                 start_idx,
                 goal_idx,
                 vehicle,
@@ -607,7 +672,7 @@ impl EmbeddedRouter {
             )
             .or_else(|| {
                 Self::run_astar_leg(
-                    graph,
+                    (graph, overlay),
                     start_idx,
                     goal_idx,
                     vehicle,
@@ -749,6 +814,7 @@ impl EmbeddedRouter {
         start: usize,
         reverse: bool,
         max_time_s: Option<f64>,
+        targets: Option<&HashSet<usize>>, // stop once all of these are reached
     ) -> Vec<(f64, f64)> {
         // Returns (time_s, dist_m) per node.
         let n = graph.nodes.len();
@@ -757,6 +823,7 @@ impl EmbeddedRouter {
             return best;
         }
         best[start] = (0.0, 0.0);
+        let mut waiting = targets.cloned();
         let mut heap = BinaryHeap::new();
         heap.push(SearchState {
             cost: 0.0,
@@ -768,6 +835,12 @@ impl EmbeddedRouter {
             if cur.cost > best[cur.node].0 + 1e-6 {
                 continue;
             }
+            if let Some(waiting) = &mut waiting {
+                waiting.remove(&cur.node);
+                if waiting.is_empty() {
+                    break;
+                }
+            }
             if let Some(limit) = max_time_s
                 && cur.cost > limit
             {
@@ -775,8 +848,11 @@ impl EmbeddedRouter {
             }
 
             if reverse {
-                for &(from, len_m, speed_mps) in &graph.rev_adj[cur.node] {
-                    let dt = len_m / speed_mps.max(0.5);
+                for &(from, idx) in &graph.rev_adj[cur.node] {
+                    let from = from as usize;
+                    let edge = &graph.adj[from][idx as usize];
+                    let len_m = edge.length_m;
+                    let dt = len_m / graph.road_of(edge).speed_mps.max(0.5);
                     let next_t = cur.cost + dt;
                     if max_time_s.is_some_and(|l| next_t > l) {
                         continue;
@@ -792,19 +868,19 @@ impl EmbeddedRouter {
                 }
             } else {
                 for edge in &graph.adj[cur.node] {
-                    if edge.excluded {
-                        continue;
-                    }
-                    let dt = (edge.length_m / edge.base_speed_mps.max(0.5)) * edge.penalty_mult;
+                    let to = edge.to as usize;
+                    let road = graph.road_of(edge);
+                    let penalty = if road.is_connector { CONNECTOR_PENALTY_FACTOR } else { 1.0 };
+                    let dt = (edge.length_m / road.speed_mps.max(0.5)) * penalty;
                     let next_t = cur.cost + dt;
                     if max_time_s.is_some_and(|l| next_t > l) {
                         continue;
                     }
-                    if next_t < best[edge.to].0 {
-                        best[edge.to] = (next_t, best[cur.node].1 + edge.length_m);
+                    if next_t < best[to].0 {
+                        best[to] = (next_t, best[cur.node].1 + edge.length_m);
                         heap.push(SearchState {
                             cost: next_t,
-                            node: edge.to,
+                            node: to,
                             prev_bearing: None,
                         });
                     }
@@ -839,15 +915,8 @@ impl RoutingBackend for EmbeddedRouter {
         }
 
         let pts: Vec<(f64, f64)> = req.waypoints.iter().map(|w| (w.lat, w.lon)).collect();
-        let mut graph = self
-            .load_graph_for_points(
-                &pts,
-                req.vehicle,
-                &req.exclude_locations,
-                &req.exclude_polygons,
-                0.025,
-            )
-            .await?;
+        let graph = self.load_graph_for_points(&pts, req.vehicle, 0.025).await?;
+        let mut overlay = Overlay::new(&graph, &req.exclude_locations, &req.exclude_polygons);
 
         let mut results: Vec<ValhallaRouteOption> = Vec::new();
         let mut used_node_sets: Vec<HashSet<usize>> = Vec::new();
@@ -855,7 +924,7 @@ impl RoutingBackend for EmbeddedRouter {
         let target_count = 1usize + usize::from(req.alternates);
         for attempt in 0..target_count {
             let Some((nodes, opt)) = Self::route_via_graph(
-                &graph,
+                (&graph, &overlay),
                 &req.waypoints,
                 req.vehicle,
                 &req.route_prefs,
@@ -878,7 +947,7 @@ impl RoutingBackend for EmbeddedRouter {
             }
 
             if attempt + 1 < target_count {
-                graph.penalize_path_edges(&nodes, 2.4);
+                overlay.penalize_path(&graph, &nodes, 2.4);
             }
         }
 
@@ -952,7 +1021,7 @@ impl RoutingBackend for EmbeddedRouter {
         all_pts.extend_from_slice(targets);
 
         let graph = self
-            .load_graph_for_points(&all_pts, vehicle, &[], &[], 0.02)
+            .load_graph_for_points(&all_pts, vehicle, 0.02)
             .await?;
 
         let fallback_speed_mps = vehicle_fallback_speed_mps(vehicle);
@@ -961,12 +1030,13 @@ impl RoutingBackend for EmbeddedRouter {
             .map(|&(lat, lon)| graph.nearest_node(lat, lon))
             .collect();
 
+        let reach: HashSet<usize> = target_snaps.iter().flatten().map(|&(n, _)| n).collect();
         let mut matrix = Vec::with_capacity(sources.len());
         for &(slat, slon) in sources {
             let src_snap = graph.nearest_node(slat, slon);
             let dijkstra = src_snap
                 .filter(|&(_, d)| d <= 2_500.0)
-                .map(|(nid, _)| Self::run_dijkstra_from(&graph, nid, false, None));
+                .map(|(nid, _)| Self::run_dijkstra_from(&graph, nid, false, None, Some(&reach)));
 
             let mut row = Vec::with_capacity(targets.len());
             for (t_idx, &(tlat, tlon)) in targets.iter().enumerate() {
@@ -1014,14 +1084,14 @@ impl RoutingBackend for EmbeddedRouter {
         let pad_deg = ((est_radius_m * 1.2) / 111_320.0).clamp(0.015, 0.15);
 
         let graph = self
-            .load_graph_for_points(&[(lat, lon)], vehicle, &[], &[], pad_deg)
+            .load_graph_for_points(&[(lat, lon)], vehicle, pad_deg)
             .await?;
 
         let mut sector_max_m = [0.0_f64; ISOCHRONE_SECTORS];
         if let Some((start_idx, snap_d)) = graph.nearest_node(lat, lon)
             && snap_d <= 2_500.0
         {
-            let best = Self::run_dijkstra_from(&graph, start_idx, reverse, Some(budget_s));
+            let best = Self::run_dijkstra_from(&graph, start_idx, reverse, Some(budget_s), None);
             for (idx, &(t_s, _)) in best.iter().enumerate() {
                 if !t_s.is_finite() || t_s > budget_s {
                     continue;
@@ -1105,7 +1175,8 @@ fn heuristic_cost(
 }
 
 fn edge_weight(
-    edge: &GraphEdge,
+    (edge, road): (&GraphEdge, &GraphRoad),
+    (excluded, penalty): (bool, f64),
     prev_bearing: Option<f64>,
     vehicle: VehicleProfile,
     prefs: &[RoutePreference],
@@ -1115,15 +1186,18 @@ fn edge_weight(
     let mut cost = if shortest {
         edge.length_m
     } else {
-        edge.length_m / edge.base_speed_mps.max(0.5)
+        edge.length_m / road.speed_mps.max(0.5)
     };
 
-    cost *= edge.penalty_mult;
-    if edge.excluded {
+    cost *= penalty;
+    if road.is_connector {
+        cost *= CONNECTOR_PENALTY_FACTOR;
+    }
+    if excluded {
         cost *= 50.0;
     }
 
-    let hw: &str = &edge.highway_class;
+    let hw: &str = &road.highway_class;
     let is_narrow = matches!(hw, "living_street" | "service" | "track" | "alley");
     let is_major = matches!(hw, "motorway" | "trunk" | "primary" | "secondary");
     let is_highway = matches!(hw, "motorway" | "motorway_link" | "trunk" | "trunk_link");
@@ -1144,19 +1218,19 @@ fn edge_weight(
                 }
             }
             RoutePreference::NoUnpaved => {
-                if edge.surface_unpaved {
+                if road.surface_unpaved {
                     cost *= 6.0;
                 }
             }
             RoutePreference::NoFlyovers => {
-                if edge.bridge {
+                if road.bridge {
                     cost *= 8.0;
                 }
             }
             RoutePreference::WellLit => {
-                if edge.lit == Some(false) {
+                if road.lit == Some(false) {
                     cost *= 3.0;
-                } else if edge.lit == Some(true) {
+                } else if road.lit == Some(true) {
                     cost *= 0.88;
                 } else if is_narrow {
                     cost *= 2.0;
@@ -1184,7 +1258,7 @@ fn edge_weight(
         }
     }
 
-    if after_sunset && edge.lit == Some(false) && is_ped {
+    if after_sunset && road.lit == Some(false) && is_ped {
         cost *= 1.6;
     }
 
@@ -1492,4 +1566,29 @@ fn point_in_lon_lat_ring(lat: f64, lon: f64, ring: &[[f64; 2]]) -> bool {
 
 fn parse_numeric_way_id(raw: &str) -> Option<i64> {
     raw.rsplit(':').next()?.parse::<i64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(bbox: [f64; 4], roads_version: u64, truncated: bool) -> CachedGraph {
+        let vehicle = VehicleProfile::Car;
+        CachedGraph { vehicle, bbox, roads_version, truncated, graph: Arc::new(RoadGraph::new()) }
+    }
+
+    #[test]
+    fn a_cached_graph_is_reused_only_when_it_covers_the_same_roads() {
+        let (wide, inside) = ([0.0, 2.0, 0.0, 2.0], [0.5, 1.0, 0.5, 1.0]);
+        let mut cache = GraphCache::default();
+        cache.insert(entry(wide, 1, false));
+        assert!(cache.find(VehicleProfile::Car, inside, 1).is_some());
+        assert!(cache.find(VehicleProfile::Walk, inside, 1).is_none());
+        assert!(cache.find(VehicleProfile::Car, [0.5, 3.0, 0.5, 1.0], 1).is_none());
+        assert!(cache.find(VehicleProfile::Car, inside, 2).is_none(), "roads changed");
+
+        cache.insert(entry(wide, 2, true));
+        assert!(cache.find(VehicleProfile::Car, inside, 2).is_none(), "roads were left out");
+        assert!(cache.find(VehicleProfile::Car, wide, 2).is_some());
+    }
 }

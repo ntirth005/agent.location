@@ -9,6 +9,9 @@ const backend = process.env.LOCATIOND_URL ?? 'http://127.0.0.1:8765';
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
+    // Google AI Studio previews the app on this port.
+    host: '0.0.0.0',
+    port: 3000,
     hmr: false,
     proxy: { '/api': backend, '/health': backend },
   },

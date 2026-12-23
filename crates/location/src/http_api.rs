@@ -49,6 +49,36 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Lets web pages on other addresses call this server. `origins` is a comma-separated list such as
+/// `https://my-app.example`, or `*` for any; empty changes nothing. The access token is still
+/// required, and it travels in a header, so another site cannot borrow a visitor's login.
+pub fn allow_origins(router: Router, origins: &str) -> Router {
+    use axum::http::{HeaderName, HeaderValue, Method, header};
+    use tower_http::cors::{AllowOrigin, CorsLayer};
+
+    let list: Vec<&str> =
+        origins.split(',').map(|o| o.trim().trim_end_matches('/')).filter(|o| !o.is_empty()).collect();
+    if list.is_empty() {
+        return router;
+    }
+    let allowed = if list.contains(&"*") {
+        AllowOrigin::any()
+    } else {
+        AllowOrigin::list(list.iter().filter_map(|o| HeaderValue::from_str(o).ok()))
+    };
+    router.layer(
+        CorsLayer::new()
+            .allow_origin(allowed)
+            .allow_methods([Method::GET, Method::POST])
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                HeaderName::from_static("x-session-id"),
+            ])
+            .max_age(std::time::Duration::from_secs(3600)),
+    )
+}
+
 /// Build the complete Axum 0.8 standalone HTTP + WebSocket router.
 pub fn build_router<S: EventSink>(
     engine: Arc<LocationEngine<S>>,

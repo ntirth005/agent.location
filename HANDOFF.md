@@ -44,9 +44,20 @@ Docker container on Render** (`$PORT`). No TS fallback anywhere. Work is on `rus
   vehicles; each once per trip.
 - Place import keeps useful unnamed places ("Unnamed fuel station") and all named shops.
 
+- The page and the server can live apart: build the page with `VITE_BACKEND_URL=<server>` and set
+  `LOCATION_ALLOWED_ORIGINS=<page address>` on the server. Unset, everything is one address.
+
+- Road graphs are cached per database (`router.rs` `GraphCache`), shared by sessions and dropped when
+  roads change; avoided roads are a per-request overlay on the shared graph.
+- Target host: Render Free (`render.yaml`; 0.1 CPU, 512 MB, no disk, sleeps after 15 min, so saved
+  data is lost). At that size: airport 0.6-1.6 s, Jamshedpur 4.5-7.4 s, repeat trip with stops
+  ~5 s, first one with new names ~35 s. Route budget is 25 s for this reason.
+- The image is distroless (no shell; `docker exec ... sh` fails). Health check:
+  `locationd --healthcheck`.
+
 ## Verified in the Docker image (no Gemini, via `/api/tool`)
 
-85 Rust tests pass. 20 sessions used 133 MB; two long routes afterwards left it at 350 MB. Airport 8.2 km; Jamshedpur 134 km; refused roads 0 m; via, stops, loop,
+87 Rust tests pass. 20 sessions used 133 MB; two long routes afterwards left it at 350 MB. Airport 8.2 km; Jamshedpur 134 km; refused roads 0 m; via, stops, loop,
 no-flyovers, saved avoid rule, off-route and reroute work.
 Real Gemini chat worked earlier for the airport and Manhattan; it has **not** been re-run since the
 refused-road fixes. The browser token prompt has never been tried in a real browser.
@@ -63,7 +74,7 @@ refused-road fixes. The browser token prompt has never been tried in a real brow
 - "Kantatoli Chowk" is not in the map data (user is told). "Kanta Toli" matches a health centre
   there, so only a small box around it is avoided.
 - City download is slow and flaky (public Overpass 502s; >10 min seen) and is lost on restart.
-- Memory: a long route peaked ~470 MB after the fix. Two at once may exceed 512 MB; use 1 GB.
+- Memory: two long routes at once used ~190 MB with the shared graph (was ~420 MB).
 - Router loads at most 20,000 roads per request.
 - A saved "always avoid" road is listed in replies as "(one-trip avoid)".
 - A reroute reply has an empty `hazards_avoided`, though the exclusions are applied.
@@ -94,7 +105,7 @@ docker run --rm -m 512m -p 8765:8765 -e PORT=8765 --env-file .env locationd
 ```
 
 - `.env` (gitignored) holds `GEMINI_API_KEY` and `LOCATION_BEARER_TOKEN`. Never print them.
-- On Render: set both variables; deploy the plain `Dockerfile`.
+- On Render: New → Blueprint, pick the repo (`render.yaml`), enter both secrets.
 - Feature testing: run with `-e GEMINI_API_KEY=` so Gemini cannot be called; the user asked for
   this.
 - Backup of uncommitted edits in the deleted `server.ts`/`uds_host.ts`:

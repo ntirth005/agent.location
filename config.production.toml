@@ -20,6 +20,10 @@ default_pin_lat = 23.3463
 default_pin_lon = 85.2841
 default_pin_label = "Argora, Ranchi"
 
+[routing]
+# A fast host answers in under a second; this lets a free host with 0.1 CPU finish long trips too.
+total_plan_budget_ms = 25000
+
 [radar]
 max_gps_accuracy_m = 75.0
 corridor_lookahead_m = 1500.0
