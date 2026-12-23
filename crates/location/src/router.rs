@@ -1,8 +1,10 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use crate::executor::road_match::excluded_way_id;
 use crate::memory::MemoryStore;
 use crate::ports::EngineError;
 use crate::types::{
@@ -17,7 +19,7 @@ use crate::valhalla::{
 const NODE_QUANTIZE: f64 = 100_000.0; // ~1.1 m grid for shared OSM vertex merging
 const EXCLUDE_POINT_RADIUS_M: f64 = 55.0;
 const ISOCHRONE_SECTORS: usize = 24;
-const MAX_GRAPH_ROADS: usize = 1_000;
+const MAX_GRAPH_ROADS: usize = 20_000;
 const CONNECTOR_MAX_SNAP_M: f64 = 450.0;
 const CONNECTOR_PENALTY_FACTOR: f64 = 3.5;
 
@@ -45,8 +47,8 @@ struct GraphEdge {
     length_m: f64,
     base_speed_mps: f64,
     bearing_deg: f64,
-    street_name: String,
-    highway_class: String,
+    street_name: Arc<str>,
+    highway_class: Arc<str>,
     bridge: bool,
     surface_unpaved: bool,
     lit: Option<bool>,
@@ -96,6 +98,7 @@ impl RoadGraph {
         to: usize,
         length_m: f64,
         road: &OsmRoad,
+        (street_name, highway_class): (&Arc<str>, &Arc<str>),
         vehicle: VehicleProfile,
         excluded: bool,
     ) {
@@ -117,8 +120,8 @@ impl RoadGraph {
             length_m,
             base_speed_mps: speed_mps,
             bearing_deg: brg,
-            street_name: road.name.clone(),
-            highway_class: road.highway_class.clone(),
+            street_name: Arc::clone(street_name),
+            highway_class: Arc::clone(highway_class),
             bridge: road.bridge,
             surface_unpaved,
             lit: road.lit,
@@ -146,8 +149,8 @@ impl RoadGraph {
             length_m,
             base_speed_mps: speed_mps,
             bearing_deg: brg,
-            street_name: "Connector".to_string(),
-            highway_class: "service".to_string(),
+            street_name: "Connector".into(),
+            highway_class: "service".into(),
             bridge: false,
             surface_unpaved: false,
             lit: None,
@@ -168,13 +171,22 @@ impl RoadGraph {
         let mut graph = Self::new();
         let is_ped = matches!(vehicle, VehicleProfile::Walk | VehicleProfile::Run);
 
+        let excluded_ways: HashSet<i64> = exclude_polygons
+            .iter()
+            .filter_map(|ring| excluded_way_id(ring))
+            .collect();
+
         for road in roads {
+            let way_excluded =
+                parse_numeric_way_id(&road.way_id).is_some_and(|id| excluded_ways.contains(&id));
             let Ok(pts) = decode_polyline6(&road.polyline6) else {
                 continue;
             };
             if pts.len() < 2 {
                 continue;
             }
+            let name: Arc<str> = road.name.as_str().into();
+            let class: Arc<str> = road.highway_class.as_str().into();
             for seg in pts.windows(2) {
                 let (lat1, lon1) = seg[0];
                 let (lat2, lon2) = seg[1];
@@ -183,7 +195,8 @@ impl RoadGraph {
                 let len_m = haversine_m(lat1, lon1, lat2, lon2);
                 let mid_lat = (lat1 + lat2) * 0.5;
                 let mid_lon = (lon1 + lon2) * 0.5;
-                let excluded = is_excluded_point(lat1, lon1, exclude_locations, exclude_polygons)
+                let excluded = way_excluded
+                    || is_excluded_point(lat1, lon1, exclude_locations, exclude_polygons)
                     || is_excluded_point(lat2, lon2, exclude_locations, exclude_polygons)
                     || is_excluded_point(mid_lat, mid_lon, exclude_locations, exclude_polygons);
 
@@ -191,10 +204,10 @@ impl RoadGraph {
                 let allow_rev = is_ped || road.oneway <= 0;
 
                 if allow_fwd {
-                    graph.add_directed_edge(u, v, len_m, road, vehicle, excluded);
+                    graph.add_directed_edge(u, v, len_m, road, (&name, &class), vehicle, excluded);
                 }
                 if allow_rev {
-                    graph.add_directed_edge(v, u, len_m, road, vehicle, excluded);
+                    graph.add_directed_edge(v, u, len_m, road, (&name, &class), vehicle, excluded);
                 }
             }
         }
@@ -354,11 +367,35 @@ impl PartialOrd for SearchState {
 #[derive(Clone)]
 pub struct EmbeddedRouter {
     memory: MemoryStore,
+    road_source: Option<std::sync::Arc<crate::road_source::RoadSource>>,
+    allow_synthetic_route: bool,
 }
 
 impl EmbeddedRouter {
     pub fn new(memory: MemoryStore) -> Self {
-        Self { memory }
+        Self {
+            memory,
+            road_source: None,
+            allow_synthetic_route: false,
+        }
+    }
+
+    pub fn road_source(&self) -> Option<std::sync::Arc<crate::road_source::RoadSource>> {
+        self.road_source.clone()
+    }
+
+    /// Opt in to the legacy synthetic curve when no real road path exists (off by default:
+    /// it fabricates geometry, distance and ETA).
+    pub fn with_synthetic_route(mut self, allow: bool) -> Self {
+        self.allow_synthetic_route = allow;
+        self
+    }
+
+    /// Enables lazy Overpass road hydration: roads around every routed corridor are fetched
+    /// and persisted on first use instead of requiring a pre-ingested `.osm.pbf`.
+    pub fn with_road_source(mut self, road_source: std::sync::Arc<crate::road_source::RoadSource>) -> Self {
+        self.road_source = Some(road_source);
+        self
     }
 
     async fn load_graph_for_points(
@@ -371,6 +408,13 @@ impl EmbeddedRouter {
     ) -> Result<RoadGraph, EngineError> {
         if points.is_empty() {
             return Ok(RoadGraph::new());
+        }
+        if let Some(source) = &self.road_source
+            && let Err(err) = source
+                .ensure_coverage(points, min_pad_deg.max(0.03))
+                .await
+        {
+            tracing::warn!(error = %err, "road hydration failed; routing with locally stored roads only");
         }
         let mut min_lat = f64::INFINITY;
         let mut max_lat = f64::NEG_INFINITY;
@@ -513,7 +557,7 @@ impl EmbeddedRouter {
                 length_m: edge.length_m,
                 duration_s: edge.length_m / edge.base_speed_mps.max(0.5),
                 bearing_deg: edge.bearing_deg,
-                street_name: edge.street_name.clone(),
+                street_name: edge.street_name.to_string(),
                 is_connector: edge.is_connector,
             });
             rev_nodes.push(u);
@@ -839,7 +883,14 @@ impl RoutingBackend for EmbeddedRouter {
         }
 
         if results.is_empty() {
-            results.push(Self::build_fallback_option(req));
+            if self.allow_synthetic_route {
+                results.push(Self::build_fallback_option(req));
+            } else {
+                return Err(EngineError::Unavailable(
+                    "no drivable path between the requested waypoints in the stored OpenStreetMap road network"
+                        .to_string(),
+                ));
+            }
         }
 
         Ok(results)
@@ -1072,7 +1123,7 @@ fn edge_weight(
         cost *= 50.0;
     }
 
-    let hw = edge.highway_class.as_str();
+    let hw: &str = &edge.highway_class;
     let is_narrow = matches!(hw, "living_street" | "service" | "track" | "alley");
     let is_major = matches!(hw, "motorway" | "trunk" | "primary" | "secondary");
     let is_highway = matches!(hw, "motorway" | "motorway_link" | "trunk" | "trunk_link");

@@ -4,7 +4,7 @@ mod pois;
 mod roads;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -350,6 +350,8 @@ struct MemoryInner {
     readers: Vec<Mutex<Connection>>,
     rr: AtomicUsize,
     global_speed_avg_cache: Mutex<Option<Option<f64>>>,
+    /// Bumped on every watch or geofence write; engines sharing this store compare it.
+    rules_version: AtomicU64,
 }
 
 impl MemoryStore {
@@ -399,6 +401,7 @@ impl MemoryStore {
                 writer: Mutex::new(writer),
                 readers,
                 rr: AtomicUsize::new(0),
+                rules_version: AtomicU64::new(0),
                 global_speed_avg_cache: Mutex::new(None),
             }),
         })
@@ -406,6 +409,14 @@ impl MemoryStore {
 
     pub fn db_path(&self) -> &Path {
         &self.inner.db_path
+    }
+
+    pub(crate) fn rules_version(&self) -> u64 {
+        self.inner.rules_version.load(Ordering::Acquire)
+    }
+
+    pub(super) fn bump_rules_version(&self) {
+        self.inner.rules_version.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(super) fn invalidate_global_speed_cache(&self) {

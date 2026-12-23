@@ -9,6 +9,7 @@ pub mod memory;
 pub mod navigation;
 pub mod ports;
 pub mod radar;
+pub mod road_source;
 pub mod router;
 pub mod saiy_sink;
 pub mod sinks;
@@ -16,6 +17,7 @@ pub mod telemetry;
 pub mod types;
 pub mod valhalla;
 pub mod vrp;
+pub mod workbench;
 
 pub use agent_link::{
     AgentLinkServer, AuthorizationLevel, CallContext, CallerKind, PidLock, build_agent_card,

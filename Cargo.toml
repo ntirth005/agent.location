@@ -57,6 +57,10 @@ name = "performance_and_plan_upgrades"
 path = "crates/location/tests/performance_and_plan_upgrades.rs"
 
 [[test]]
+name = "sessions"
+path = "crates/location/tests/sessions.rs"
+
+[[test]]
 name = "embedded_router"
 path = "crates/location/tests/embedded_router.rs"
 
@@ -68,7 +72,7 @@ geo = "0.33"
 h3o = { version = "0.11", features = ["geo"] }
 osmpbf = "0.3"
 polyline = "0.11"
-reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "form", "rustls"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -76,7 +80,7 @@ subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util"] }
 toml = "0.8"
-tower-http = { version = "0.6", features = ["trace", "limit"] }
+tower-http = { version = "0.6", features = ["trace", "limit", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 trait-variant = "0.1"

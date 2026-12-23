@@ -161,9 +161,10 @@ struct PendingRoadWay {
     node_refs: Vec<i64>,
 }
 
-/// Extract metadata for named or `ref`-tagged navigable `highway=*` ways (skipping unnamed
-/// tracks/service/footway ways to keep `location.db` compact).
-pub fn extract_named_road_meta(tags: &[(&str, &str)]) -> Option<RoadMeta> {
+/// Extract metadata for drivable `highway=*` ways. Unnamed ones are kept under a synthetic
+/// "Unnamed <class>" label so the routing graph stays connected; tracks/service/footway ways are
+/// skipped to keep `location.db` compact.
+pub fn extract_road_meta(tags: &[(&str, &str)]) -> Option<RoadMeta> {
     let mut highway: Option<&str> = None;
     let mut name: Option<&str> = None;
     let mut alt_name: Option<&str> = None;
@@ -232,9 +233,12 @@ pub fn extract_named_road_meta(tags: &[(&str, &str)]) -> Option<RoadMeta> {
         return None;
     }
 
-    let display_name = name.or(alt_name).or(ref_code)?;
+    let display_name = name.or(alt_name).or(ref_code).map_or_else(
+        || format!("Unnamed {}", hw.replace('_', " ")),
+        ToString::to_string,
+    );
     Some(RoadMeta {
-        name: display_name.to_string(),
+        name: display_name,
         ref_code: ref_code.map(ToString::to_string),
         highway_class: hw.to_string(),
         locality: locality.map(ToString::to_string),
@@ -290,7 +294,7 @@ fn main() -> Result<()> {
     let mut pending_roads: Vec<PendingRoadWay> = Vec::new();
     let mut needed_nodes: HashSet<i64> = HashSet::new();
 
-    // Pass 1: Collect matching named nodes/dense-nodes, matching POI ways, and named highway ways.
+    // Pass 1: Collect matching named nodes/dense-nodes, matching POI ways, and drivable highway ways.
     let reader1 = ElementReader::from_path(&pbf_path)
         .with_context(|| format!("failed to open PBF {}", pbf_path.display()))?;
     reader1.for_each(|element| match element {
@@ -346,7 +350,7 @@ fn main() -> Result<()> {
                     node_refs: refs.clone(),
                 });
             }
-            if let Some(meta) = extract_named_road_meta(&tags)
+            if let Some(meta) = extract_road_meta(&tags)
                 && refs.len() >= 2
             {
                 for &nid in &refs {
@@ -475,8 +479,12 @@ fn main() -> Result<()> {
     let store = MemoryStore::open(&db_path)?;
     let inserted_pois = store.bulk_upsert_pois_sync(&pois)?;
     let inserted_roads = store.bulk_upsert_roads_sync(&roads)?;
+    drop(store);
+    // Fold the WAL back in so the `.db` file alone is complete (it is what gets shipped/copied).
+    rusqlite::Connection::open(&db_path)?
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
     println!(
-        "Ingested {inserted_pois} POIs/places and {inserted_roads} named roads into {} in {:.2}s",
+        "Ingested {inserted_pois} POIs/places and {inserted_roads} roads into {} in {:.2}s",
         db_path.display(),
         started.elapsed().as_secs_f64()
     );
@@ -582,8 +590,8 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_named_road_meta() {
-        let meta = extract_named_road_meta(&[
+    fn test_extract_road_meta() {
+        let meta = extract_road_meta(&[
             ("highway", "primary"),
             ("name", "Ranchi Ring Road"),
             ("ref", "NH-33"),
@@ -596,10 +604,11 @@ mod tests {
         assert!(meta.bridge);
         assert_eq!(meta.lit, Some(true));
 
-        // Unnamed service/residential ways are skipped to keep location.db compact.
-        assert!(extract_named_road_meta(&[("highway", "residential")]).is_none());
+        // Unnamed drivable ways are kept for graph connectivity; service ways are skipped.
+        let unnamed = extract_road_meta(&[("highway", "residential")]).unwrap();
+        assert_eq!(unnamed.name, "Unnamed residential");
         assert!(
-            extract_named_road_meta(&[("highway", "service"), ("name", "Driveway")]).is_none()
+            extract_road_meta(&[("highway", "service"), ("name", "Driveway")]).is_none()
         );
     }
 

@@ -1,0 +1,83 @@
+# Handoff: agent.location (as of 2026-12-23)
+
+Goal: 100% Rust backend (`locationd`) plus the TypeScript/React UI in `ui/`, deployed as **one
+Docker container on Render** (`$PORT`). No TS fallback anywhere. Work is on `rust-only-backend`, with per-user sessions on
+`per-user-sessions` on top of it. Both are pushed to `origin`; not merged yet.
+
+## Done
+
+- Node backend and the extra Dockerfiles/nginx files deleted.
+- Jharkhand OSM extract baked into the image (unnamed drivable roads included); database seeded on
+  first boot. `road_hydration = "off"`. Default pin: Argora, Ranchi.
+- Access token required on `/api/*` and `/v1/*`; refuses to start on a public address with an empty
+  or placeholder token; chat limited to 20/min. UI asks for the token once.
+- "Explore <city>" chat tool: moves the pin and downloads ~16 km square of roads from Overpass in
+  the background.
+- Refused roads: the whole road is excluded by OSM way id (crossing it is still allowed), including
+  on reroute. "Main Road" is aliased to Mahatma Gandhi Road in Ranchi
+  (`executor/road_match.rs`).
+- Unknown/misspelled names no longer resolve to unrelated places; road destinations pick the
+  nearest match.
+- "Always avoid <road>" by name; watches no longer need an id.
+- Per-user sessions (`workbench/session.rs`): each browser sends `X-Session-Id` and gets its own
+  engine, pin, route, alerts and chat history. At most 20, dropped after 6 idle hours, in memory
+  only (a restart returns everyone to the default pin). Requests without the header, `/v1/*` and
+  the local socket share a default session. Saved places, avoids, watches, geofences and trip
+  history are shared on purpose.
+- Refused roads are remembered per session in Rust (`workbench/refused.rs`); `allow_places` or
+  Reset lifts them. Reset also ends guidance.
+
+## Verified in the Docker image (no Gemini, via `/api/tool`)
+
+78 Rust tests pass. 20 sessions used 133 MB; two long routes afterwards left it at 350 MB. Airport 8.2 km; Jamshedpur 134 km; refused roads 0 m; via, stops, loop,
+no-flyovers, saved avoid rule, off-route and reroute work.
+Real Gemini chat worked earlier for the airport and Manhattan; it has **not** been re-run since the
+refused-road fixes. The browser token prompt has never been tried in a real browser.
+
+## Known limits
+
+- Response times in Docker (no Gemini): city route ~0.1 s; several others ~1.1 s; the first nearby
+  or stop search takes 2.5-5 s on public OpenStreetMap lookups (repeats are reused for 1 h).
+- Weather, air-quality and traffic feeds are off in production, so rain and AQI features do nothing.
+- "Kantatoli Chowk" is not in the map data (user is told). "Kanta Toli" matches a health centre
+  there, so only a small box around it is avoided.
+- City download is slow and flaky (public Overpass 502s; >10 min seen) and is lost on restart.
+- Memory: a long route peaked ~470 MB after the fix. Two at once may exceed 512 MB; use 1 GB.
+- Router loads at most 20,000 roads per request.
+- "Apollo Pharmacy" offers matches ~965 km away (local one is spelled "appolo pharmcy").
+- Nearby search can list the same place twice.
+- While a refusal is active, routes offer fewer alternatives (the extra profiles are skipped).
+- A saved "always avoid" road is listed in replies as "(one-trip avoid)".
+- A reroute reply has an empty `hazards_avoided`, though the exclusions are applied.
+- On Render without a persistent disk at `/data`, saved data is lost on redeploy.
+- `config.backend.toml` is unused.
+
+Memory, Protocols and Prompts tabs share `ui/components/page.tsx` with a look matching
+Architecture; checked in Chromium at 1440 px and 390 px, light and dark (Protocols).
+
+## Next (proposed, not yet approved)
+
+1. ~~Per-user sessions~~ (done).
+2. Longer agent loop (6-8 rounds with a time limit); give Gemini `compare_candidates` and
+   `resolve_disambiguation`.
+3. Inspection tools: search roads/places, try a route without starting it, describe a route.
+4. Structured "not found" / "can't avoid" results the agent can act on.
+5. Proactive: wake the agent on alerts (off-route, rain), suggest permanent avoids after repeated
+   refusals, departure reminders, remember parking.
+
+## How to run
+
+```bash
+# Rust builds go to the Windows drive via .cargo/config.toml (gitignored)
+cargo test
+
+MAP_DIR=/media/ntirth005/Windows1/Users/ntirt/agent-location-build/maps scripts/docker-build.sh
+docker run --rm -m 512m -p 8765:8765 -e PORT=8765 --env-file .env locationd
+```
+
+- `.env` (gitignored) holds `GEMINI_API_KEY` and `LOCATION_BEARER_TOKEN`. Never print them.
+- On Render: set both variables; deploy the plain `Dockerfile`.
+- Feature testing: run with `-e GEMINI_API_KEY=` so Gemini cannot be called; the user asked for
+  this.
+- Backup of uncommitted edits in the deleted `server.ts`/`uds_host.ts`:
+  `/media/ntirth005/Windows1/Users/ntirt/agent-location-build/deleted-node-backend.patch`

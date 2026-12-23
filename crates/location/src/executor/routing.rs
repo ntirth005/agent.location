@@ -139,8 +139,18 @@ impl<S: EventSink> LocationEngine<S> {
                 None
             }
         };
+        // Roads the user saved with "always avoid" join this trip's one-off avoids.
+        let mut avoid_places = intent.avoid_places.clone();
+        avoid_places.extend(
+            self.memory
+                .query_active_exclusions(intent.avoid_tags.clone(), false, Local::now().time())
+                .await?
+                .into_iter()
+                .filter(|e| e.rule_type == "avoid_road")
+                .map(|e| e.target_label),
+        );
         let avoid_fut = self.resolve_ephemeral_avoids(
-            &intent.avoid_places,
+            &avoid_places,
             &route_prefs,
             (origin.lat, origin.lon),
             (dest.lat, dest.lon),
@@ -584,7 +594,7 @@ impl<S: EventSink> LocationEngine<S> {
 
         if !ephemeral_avoid.unresolved.is_empty() {
             compliance_warnings.push(format!(
-                "could not locate place/road to avoid: {}",
+                "could not locate place/road to avoid: {} (save that spot by name to avoid it)",
                 ephemeral_avoid.unresolved.join(", ")
             ));
         }

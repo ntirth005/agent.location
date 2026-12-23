@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { apiFetch } from './lib/api';
 import { Moon, RotateCcw, Sun } from 'lucide-react';
 import { AdvancedQuestionsPanel } from './components/AdvancedQuestionsPanel';
 import { AgentChatPanel } from './components/AgentChatPanel';
@@ -119,7 +120,7 @@ export function App() {
 
   const fetchState = useCallback(async () => {
     try {
-      const res = await fetch('/api/state');
+      const res = await apiFetch('/api/state');
       const data = await res.json();
       if (!res.ok || !data.ok) {
         throw new Error(data.error || `HTTP ${res.status}`);
@@ -143,7 +144,7 @@ export function App() {
     async (lat: number, lon: number, label?: string, syncOsm = true) => {
       setIsSyncingPin(true);
       try {
-        const res = await fetch('/api/location/drop-pin', {
+        const res = await apiFetch('/api/location/drop-pin', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ lat, lon, label, syncOsm }),
@@ -168,7 +169,7 @@ export function App() {
       heading_deg: number;
       vehicle_hint: string;
     }) => {
-      await fetch('/api/telemetry', {
+      await apiFetch('/api/telemetry', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(fix),
@@ -191,7 +192,7 @@ export function App() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 35_000);
       try {
-        const res = await fetch('/api/chat', {
+        const res = await apiFetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
@@ -241,7 +242,7 @@ export function App() {
       tool: 'execute' | 'memory' | 'watch' | 'snapshot',
       args: Record<string, unknown>,
     ): Promise<Record<string, unknown>> => {
-      const res = await fetch('/api/tool', {
+      const res = await apiFetch('/api/tool', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -263,7 +264,7 @@ export function App() {
       outcome: 'approved' | 'rejected' | 'ignored',
       userText?: string,
     ) => {
-      await fetch(`/api/alerts/${encodeURIComponent(alertId)}/resolve`, {
+      await apiFetch(`/api/alerts/${encodeURIComponent(alertId)}/resolve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ outcome, user_text: userText }),
@@ -274,7 +275,7 @@ export function App() {
   );
 
   const handleReset = useCallback(async () => {
-    await fetch('/api/reset', { method: 'POST' });
+    await apiFetch('/api/reset', { method: 'POST' });
     setMessages([]);
     await fetchState();
   }, [fetchState]);
@@ -317,22 +318,22 @@ export function App() {
       className={`${isMapView ? 'h-screen overflow-hidden' : 'min-h-screen'} bg-[var(--canvas)] text-[var(--text-primary)] flex flex-col`}
     >
       {/* Ultra-Clean 3-Zone Top Bar */}
-      <header className="sticky top-0 z-30 h-14 bg-[var(--surface)] border-b border-[var(--border-hairline)] px-4 lg:px-6 shrink-0">
-        <div className="h-full max-w-[1600px] mx-auto flex items-center justify-between gap-8">
+      <header className="sticky top-0 z-30 md:h-14 bg-[var(--surface)] border-b border-[var(--border-hairline)] px-4 lg:px-6 shrink-0">
+        <div className="h-full max-w-[1600px] mx-auto flex flex-wrap md:flex-nowrap items-center justify-between gap-x-8">
           <a
             href="#map"
             onClick={(e) => {
               e.preventDefault();
               handleNavigateTab('map');
             }}
-            className="font-display text-base font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0"
+            className="h-12 md:h-auto inline-flex items-center font-display text-base font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0"
           >
             agent.location
           </a>
 
           <nav
             aria-label="Primary sections"
-            className="flex items-center gap-5 lg:gap-7 h-full overflow-x-auto"
+            className="order-last md:order-none w-full md:w-auto h-10 md:h-full flex items-center justify-between md:justify-start gap-3 md:gap-5 lg:gap-7 overflow-x-auto"
           >
             {NAV_TABS.map((tab) => {
               const active = activeTab === tab.id;
@@ -341,7 +342,7 @@ export function App() {
                   key={tab.id}
                   type="button"
                   onClick={() => handleNavigateTab(tab.id)}
-                  className={`relative h-full inline-flex items-center text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`relative h-full inline-flex items-center text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
                     active
                       ? 'text-[var(--text-primary)]'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'

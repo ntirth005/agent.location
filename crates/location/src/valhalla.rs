@@ -702,12 +702,40 @@ impl RoutingClient {
         let mode = config.runtime.routing_backend.trim().to_ascii_lowercase();
         let url_lc = config.runtime.valhalla_url.trim().to_ascii_lowercase();
         if mode == "embedded" || mode == "rust" || url_lc == "embedded" {
-            Self::Embedded(EmbeddedRouter::new(memory.clone()))
+            let mut router = EmbeddedRouter::new(memory.clone())
+                .with_synthetic_route(config.runtime.allow_synthetic_route);
+            if config
+                .runtime
+                .road_hydration
+                .trim()
+                .eq_ignore_ascii_case("overpass")
+            {
+                let endpoints = config
+                    .runtime
+                    .overpass_urls
+                    .iter()
+                    .filter(|u| !u.trim().is_empty())
+                    .cloned()
+                    .collect();
+                router = router.with_road_source(std::sync::Arc::new(
+                    crate::road_source::RoadSource::new(memory.clone(), endpoints)
+                        .with_osm_api_url(&config.workbench.osm_api_url),
+                ));
+            }
+            Self::Embedded(router)
         } else {
             Self::Valhalla(ValhallaClient::new(
                 config.runtime.valhalla_url.clone(),
                 config.runtime.valhalla_timeout_ms,
             ))
+        }
+    }
+
+    /// Lazy OSM road hydrator of the embedded router, when `runtime.road_hydration = "overpass"`.
+    pub fn road_source(&self) -> Option<std::sync::Arc<crate::road_source::RoadSource>> {
+        match self {
+            Self::Embedded(r) => r.road_source(),
+            Self::Valhalla(_) => None,
         }
     }
 

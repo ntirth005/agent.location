@@ -192,8 +192,8 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   {
     id: 'ranchi-chain-abbrev-avoid',
     group: 'ranchi_stress',
-    category: 'Chained Paths + Ephemeral Avoid',
-    label: 'Chained Roads + Abbreviation + Strict Road Number + Ephemeral Avoid',
+    category: 'Roads and avoids',
+    label: 'Go via named roads, skip one',
     prompt:
       "Take me to Birsa Munda Airport via Argora Chwk -> Ashok Ngr Rd 1, just don't take Kadru Road today.",
     whyBeyondGoogleMaps:
@@ -203,8 +203,8 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   {
     id: 'ranchi-before-after-via-stops',
     group: 'ranchi_stress',
-    category: 'Partial-Order VRP + Stop Guidance',
-    label: 'Relative Stop Ordering (before_via + after_via) + Exact Road Pass-Through',
+    category: 'Stops in order',
+    label: 'Errands before and after a road',
     prompt:
       "I'm heading to Birsa Munda Airport via Ashok Nagar Road Number 1. Stop at a pharmacy before Argora Chowk, and grab flowers after Ashok Nagar — I have 30 minutes extra.",
     whyBeyondGoogleMaps:
@@ -214,8 +214,8 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   {
     id: 'ranchi-landmark-area-noflyover',
     group: 'ranchi_stress',
-    category: 'Landmark Road + Area + No Flyovers',
-    label: 'Landmark-Anchored Unnamed Road + Area Pass-Through + No Flyovers',
+    category: 'Landmarks',
+    label: 'Use the road beside a park',
     prompt:
       'Go to Ranchi Railway Station using the road right beside Ashok Nagar Park, cut through the Doranda side, and skip any flyovers.',
     whyBeyondGoogleMaps:
@@ -225,8 +225,8 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   {
     id: 'ranchi-ring-road-comfort',
     group: 'ranchi_stress',
-    category: 'Corridor Segment + Comfort Prefs',
-    label: 'Long Highway / Ring Road + Comfort & Safety Preferences',
+    category: 'Comfort',
+    label: 'Wide roads, fewest turns',
     prompt:
       'Take me to Birsa Munda Airport via Ranchi Ring Road — stick to wide main roads with the fewest turns, no narrow lanes.',
     whyBeyondGoogleMaps:
@@ -236,8 +236,8 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   {
     id: 'ranchi-night-safety-multi-avoid',
     group: 'ranchi_stress',
-    category: 'Night Safety + Multi-Avoid + Anchor',
-    label: 'Night Safety + Multi-Place Ephemeral Avoidance + Nearby Stop Anchor',
+    category: 'Night ride',
+    label: 'Well-lit roads with an ATM stop',
     prompt:
       "I'm riding a two-wheeler at night to Ranchi Railway Station — avoid Main Road and Kantatoli Chowk, stick to well-lit main roads, and stop at an ATM near Hinoo.",
     whyBeyondGoogleMaps:
@@ -247,8 +247,8 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   {
     id: 'ranchi-distance-loop',
     group: 'ranchi_stress',
-    category: 'Calibrated Distance Loop',
-    label: 'Target-Distance Round-Trip Loop + Highway Avoidance',
+    category: 'Exercise',
+    label: 'A 5 km running loop',
     prompt:
       'Plan a 5 km morning run loop starting and ending right here, avoiding main highways.',
     whyBeyondGoogleMaps:
@@ -258,8 +258,8 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   {
     id: 'ranchi-roundtrip-ephemeral-boundary',
     group: 'ranchi_stress',
-    category: 'Round-Trip VRP + Memory Boundary',
-    label: 'Round-Trip Errand Run + Multi-Stop VRP + Persistent vs Ephemeral Memory Boundary',
+    category: 'Errands',
+    label: 'Flowers, medicines and back home',
     prompt:
       'Take me to pick up flowers and medicines and come back here, and avoid Kadru Road for this trip only.',
     whyBeyondGoogleMaps:
@@ -269,28 +269,28 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   {
     id: 'errand-chain-order',
     group: 'core_spatial',
-    category: 'Constraint VRP',
-    label: 'Ordered errand chain + detour cap',
+    category: 'Stops in order',
+    label: 'Pharmacy first, supermarket last',
     prompt:
-      'Route me by two-wheeler to Bandra West, stop at a pharmacy first and a supermarket last so groceries stay fresh, keeping total detour under 10 minutes.',
+      'Route me by two-wheeler to Ranchi Railway Station, stop at a pharmacy first and a supermarket last so groceries stay fresh, keeping total detour under 10 minutes.',
     whyBeyondGoogleMaps:
       'Solves precedence-constrained multi-stop VRP (first/last ordering + max detour budget) in one deterministic tool call.',
   },
   {
     id: 'rain-avoid-memory',
     group: 'core_spatial',
-    category: 'Personal Spatial Memory',
-    label: 'Teach personal rain-flood avoid rule',
+    category: 'Memory',
+    label: 'Teach it a road that floods',
     prompt:
-      'Remember that Andheri Subway floods during heavy monsoon rain and should be avoided when raining.',
+      'Remember that Harmu Road floods during heavy monsoon rain and should be avoided when raining.',
     whyBeyondGoogleMaps:
-      'Stores a tagged private overlay rule ("waterlogged_rain") that auto-injects into routing only when live rain >= 10 mm/hr.',
+      'Saves a rule tagged "waterlogged_rain", meant to apply when it rains. This deployment has no live weather feed, so rain is not detected here.',
   },
   {
     id: 'corridor-watch',
     group: 'core_spatial',
-    category: 'Passive Lookahead Radar',
-    label: 'Set passive grocery corridor watch',
+    category: 'Alerts',
+    label: 'Watch for supermarkets',
     prompt:
       'Set a passive corridor watch for supermarkets within 300 meters of my route so you can proactively ask me when I pass one.',
     whyBeyondGoogleMaps:
@@ -299,18 +299,18 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   {
     id: 'clean-air-route',
     group: 'core_spatial',
-    category: 'BreathBudget AQI',
-    label: 'Cleanest-air two-wheeler route',
+    category: 'Air quality',
+    label: 'Prefer cleaner air',
     prompt:
-      'Plan an AQI-aware two-wheeler route to Bandra West prioritizing cleaner air exposure.',
+      'Plan an AQI-aware two-wheeler route to Ranchi Railway Station prioritizing cleaner air exposure.',
     whyBeyondGoogleMaps:
-      'Scores candidate routes by duration + cumulative PM2.5 inhalation exposure rather than raw travel time alone.',
+      'Can score routes by PM2.5 exposure as well as time. This deployment has no air-quality feed, so the result is the normal route.',
   },
   {
     id: 'time-space-prism',
     group: 'core_spatial',
-    category: 'Time-Space Isochrone',
-    label: '15-minute reachable isochrone',
+    category: 'Reach',
+    label: 'What is 15 minutes away?',
     prompt:
       'What supermarkets or cafes can I reach within a 15-minute time budget from my current location?',
     whyBeyondGoogleMaps:
@@ -319,18 +319,18 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   {
     id: 'arrive-by-history',
     group: 'core_spatial',
-    category: 'Offline Speed History',
-    label: 'Arrive-by departure planning',
+    category: 'Timing',
+    label: 'When should I leave?',
     prompt:
-      'I need to arrive at Bandra West by 18:30 on my two-wheeler. When should I leave?',
+      'I need to arrive at Ranchi Railway Station by 18:30 on my two-wheeler. When should I leave?',
     whyBeyondGoogleMaps:
       'Computes recommended departure time using self-learned EWMA road segment speeds from your own past trips.',
   },
   {
     id: 'nearby-open',
     group: 'core_spatial',
-    category: 'Local OSM Search',
-    label: 'Nearby pharmacies around dropped pin',
+    category: 'Search',
+    label: 'Find pharmacies and cafes nearby',
     prompt: 'What pharmacies or cafes are nearby my current location right now?',
     whyBeyondGoogleMaps:
       'Searches local H3-indexed SQLite OSM POIs + Private Overlay notes instantaneously without leaking location queries to cloud ad networks.',
@@ -338,8 +338,8 @@ export const ADVANCED_SPATIAL_PROMPTS: AdvancedTestPrompt[] = [
   {
     id: 'ambient-context',
     group: 'core_spatial',
-    category: 'Live Spatial Awareness',
-    label: 'Live road, speed, turn & stop arrival check',
+    category: 'Live status',
+    label: 'Where am I, what is next?',
     prompt:
       'Where am I right now, what is my next turn or scheduled stop, and do I need to slow down?',
     whyBeyondGoogleMaps:

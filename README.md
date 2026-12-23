@@ -1,6 +1,19 @@
-# Saiy Spatial Engine (`locationd`) & 2D Spatial Workbench
+# agent.location
 
-Standalone TypeScript + React 2D spatial workbench wrapping the compiled Rust spatial engine `locationd` (`/crates/location/`) over Saiy's real Unix domain socket protocols (`location.sock`, `agent.sock`, `board.sock`).
+A map assistant you talk to: "take me to the airport, skip Kadru Road, pick up medicines on the
+way". A **Rust** engine (`locationd`) does the routing, search, alerts and memory over
+OpenStreetMap data; a **React/TypeScript** page shows the map and chat; Gemini turns plain
+language into engine calls. It ships as one Docker container.
+
+| Tab | What it shows |
+| --- | --- |
+| Map & Agent | The live map and chat |
+| Architecture | How it works, in pictures |
+| Memory | Saved avoids, shop watches and arrival reminders |
+| Protocols | Live messages between the assistant and the engine |
+| Prompts | Example requests you can run |
+
+Code: the engine is in `crates/location/src/`, the web page in `ui/`.
 
 ## Quick Start
 
@@ -10,10 +23,31 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --bin locationd
 
-# Run the 2D workbench (Express + Vite on port 3000)
+# Run the backend (serves /api/*; reads GEMINI_API_KEY from .env)
+cargo run --bin locationd
+
+# Frontend dev server on port 5173, proxying /api to locationd
 npm install
 npm run dev
 ```
+
+## Docker
+
+```bash
+# Local: keeps the OSM extract in MAP_DIR and downloads it only once
+MAP_DIR=/path/to/maps scripts/docker-build.sh
+docker run --rm -p 8765:8765 -e PORT=8765 --env-file .env locationd
+```
+
+On Render, deploy the `Dockerfile` as is: the build downloads the extract (Jharkhand by default,
+override with the `OSM_PBF_URL` build arg) and bakes roads and places into the image.
+Set `LOCATION_BEARER_TOKEN` (`openssl rand -hex 32`): the server will not start on a public
+interface without it, and the web page asks for it once.
+
+Asking the agent to explore another city ("explore Manhattan") moves the pin there and downloads
+about 16 km square of roads from the public Overpass servers in the background. That takes
+minutes, some squares can fail (ask again to fetch them), and on a temporary disk it repeats
+after a restart.
 
 ---
 
@@ -36,7 +70,7 @@ Default evaluation anchor (Ranchi):
 
 ### Copy-Paste Workbench Stress-Test Prompts (Ranchi · `23.3463, 85.2841`)
 
-Drop the pin near **Pundag Road / Argora (`23.3463, 85.2841`)** and paste any of these straight into the workbench (or launch them one-click from the **Beyond Google Maps** tab) to stress-test multiple upgrade layers at once:
+Drop the pin near **Pundag Road / Argora (`23.3463, 85.2841`)** and paste any of these straight into the workbench (or launch them one-click from the **Prompts** tab) to stress-test multiple upgrade layers at once:
 
 1. **Chained Roads + Abbreviation + Strict Road Number + Ephemeral Avoid**
    > `"Take me to Birsa Munda Airport via Argora Chwk -> Ashok Ngr Rd 1, just don't take Kadru Road today."`

@@ -1,26 +1,13 @@
 services:
-  valhalla:
-    image: ghcr.io/nilsnolde/docker-valhalla/valhalla:latest
-    container_name: location_valhalla
+  locationd:
+    build: .
     ports:
-      - "127.0.0.1:8002:8002"
-    volumes:
-      - ./valhalla_data:/custom_files
+      - "8765:8765"
     environment:
-      - server_threads=2
-      - serve_tiles=True
-      - use_tiles_ignore_pbf=True
-      - tileset_name=valhalla_tiles
-      - build_tar=True
-      - build_elevation=False
-      - build_admins=False
-      - build_time_zones=False
-      - build_transit=False
-      - update_existing_config=True
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "curl --fail -s http://localhost:8002/status || exit 1"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-      start_period: 15s
+      PORT: "8765"
+      LOCATION_BEARER_TOKEN: ${LOCATION_BEARER_TOKEN:?set LOCATION_BEARER_TOKEN}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    volumes:
+      - locationd_data:/data
+volumes:
+  locationd_data:

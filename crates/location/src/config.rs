@@ -20,6 +20,7 @@ pub struct AppConfig {
     pub scoring: ScoringConfig,
     pub spatial_index: SpatialIndexConfig,
     pub agent_output: AgentOutputConfig,
+    pub workbench: WorkbenchConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +32,13 @@ pub struct RuntimeConfig {
     pub valhalla_url: String,
     pub valhalla_timeout_ms: u64,
     pub default_vehicle: VehicleProfile,
+    /// `"off"` (use only roads already in SQLite) or `"overpass"` (lazily fetch OSM roads for
+    /// every routed corridor; required on deployments without a pre-ingested `.osm.pbf`).
+    pub road_hydration: String,
+    /// Overpass API endpoints tried in order (empty = built-in public defaults).
+    pub overpass_urls: Vec<String>,
+    /// Opt-in: return a synthetic curve when no real road path exists. Off by default.
+    pub allow_synthetic_route: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -42,6 +50,9 @@ impl Default for RuntimeConfig {
             valhalla_url: "http://127.0.0.1:8002".to_string(),
             valhalla_timeout_ms: 1500,
             default_vehicle: VehicleProfile::TwoWheeler,
+            road_hydration: "off".to_string(),
+            overpass_urls: Vec::new(),
+            allow_synthetic_route: false,
         }
     }
 }
@@ -274,6 +285,58 @@ impl Default for AgentOutputConfig {
     }
 }
 
+/// Settings for the browser-facing `/api/*` layer (chat agent, map pin, OSM hydration) and the
+/// static TypeScript frontend bundle served by `locationd` itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkbenchConfig {
+    /// Mount `/api/*` and the static frontend.
+    pub enabled: bool,
+    /// Directory holding the built frontend (`index.html` + assets). Empty = API only.
+    pub static_dir: String,
+    /// Environment variable holding the Gemini API key.
+    pub gemini_api_key_env: String,
+    pub gemini_base_url: String,
+    pub default_model: String,
+    pub secondary_model: String,
+    pub gemini_timeout_ms: u64,
+    /// Nominatim-compatible geocoder endpoint base (no trailing slash).
+    pub nominatim_url: String,
+    /// OpenStreetMap API base used for building footprints and nearby POIs.
+    pub osm_api_url: String,
+    /// Minimum spacing between Nominatim requests (public instance policy: 1 req/s).
+    pub nominatim_min_interval_ms: u64,
+    /// Fetch live OSM data (POIs, buildings, roads) around pins and queried places.
+    pub osm_hydration: bool,
+    pub default_pin_lat: f64,
+    pub default_pin_lon: f64,
+    pub default_pin_label: String,
+    /// Chat messages accepted per minute across all callers (0 = unlimited).
+    pub chat_rate_per_min: usize,
+}
+
+impl Default for WorkbenchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            static_dir: String::new(),
+            gemini_api_key_env: "GEMINI_API_KEY".to_string(),
+            gemini_base_url: "https://generativelanguage.googleapis.com".to_string(),
+            default_model: "gemini-3.1-flash-lite".to_string(),
+            secondary_model: "gemini-4-hydrogen".to_string(),
+            gemini_timeout_ms: 14_000,
+            nominatim_url: "https://nominatim.openstreetmap.org".to_string(),
+            osm_api_url: "https://api.openstreetmap.org".to_string(),
+            nominatim_min_interval_ms: 1_100,
+            osm_hydration: true,
+            default_pin_lat: 19.0178,
+            default_pin_lon: 72.8478,
+            default_pin_label: "Dadar / South-Central Mumbai".to_string(),
+            chat_rate_per_min: 20,
+        }
+    }
+}
+
 impl AppConfig {
     pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
         let mut cfg = if let Some(p) = path {
@@ -302,6 +365,21 @@ impl AppConfig {
         }
         if let Ok(webhook) = std::env::var("LOCATION_WEBHOOK_URL") {
             cfg.events.webhook_url = webhook;
+        }
+        // Render / Heroku-style platforms hand the public port over `PORT`; bind all interfaces.
+        if std::env::var("LOCATION_BIND_ADDR").is_err()
+            && let Ok(port) = std::env::var("PORT")
+            && let Ok(port) = port.trim().parse::<u16>()
+        {
+            cfg.server.bind_addr = format!("0.0.0.0:{port}");
+        }
+        if let Ok(mode) = std::env::var("LOCATION_ROAD_HYDRATION")
+            && !mode.trim().is_empty()
+        {
+            cfg.runtime.road_hydration = mode;
+        }
+        if let Ok(dir) = std::env::var("LOCATION_STATIC_DIR") {
+            cfg.workbench.static_dir = dir;
         }
         if let Ok(enabled) = std::env::var("LOCATION_SAIY_ENABLED") {
             let trimmed = enabled.trim().to_ascii_lowercase();
