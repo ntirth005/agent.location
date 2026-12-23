@@ -80,7 +80,7 @@ subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "io-util"] }
 toml = "0.8"
-tower-http = { version = "0.6", features = ["trace", "limit", "fs"] }
+tower-http = { version = "0.6", features = ["trace", "limit", "fs", "cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 trait-variant = "0.1"
@@ -94,3 +94,9 @@ futures-util = "0.3"
 tempfile = "3"
 tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }
+
+# Smaller and faster server binary; optimised for speed, since free hosts have little CPU.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

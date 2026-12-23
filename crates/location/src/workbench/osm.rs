@@ -1268,7 +1268,9 @@ impl OsmHydrator {
         let seen = |map: &std::collections::HashMap<String, Instant>| {
             map.get(&key).is_some_and(|at| at.elapsed() < QUERY_REUSE)
         };
-        if seen(&self.recent_queries.lock().unwrap_or_else(|e| e.into_inner())) {
+        if seen(&self.recent_queries.lock().unwrap_or_else(|e| e.into_inner()))
+            || self.asked_lately("nearby", &key, None)
+        {
             return 0;
         }
 
@@ -1330,7 +1332,8 @@ impl OsmHydrator {
                 }
             }
         }
-        // An empty answer may just be a failed request, so only successful ones are remembered.
+        // An empty answer may just be a failed request, so only successful ones are remembered this
+        // long; `asked_lately` keeps the others from being repeated at once.
         if !all.is_empty() {
             let mut recent = self.recent_queries.lock().unwrap_or_else(|e| e.into_inner());
             recent.retain(|_, at| at.elapsed() < QUERY_REUSE);

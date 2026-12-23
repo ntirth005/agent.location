@@ -443,3 +443,23 @@ async fn test_telemetry_websocket_streaming() {
 
     let _ = ws_stream.close(None).await;
 }
+
+/// A page on another address may call the server only when listed, and still needs the token.
+#[tokio::test]
+async fn only_listed_origins_are_allowed() {
+    use axum::{Router, routing::get};
+    for (setting, origin, expected) in [
+        ("https://app.example/", "https://app.example", Some("https://app.example")),
+        ("https://app.example", "https://evil.example", None),
+        ("", "https://app.example", None),
+        ("*", "https://any.example", Some("*")),
+    ] {
+        let app = location::allow_origins(Router::new().route("/x", get(|| async { "ok" })), setting);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let res = reqwest::Client::new().get(&url).header("Origin", origin).send().await.unwrap();
+        let got = res.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap());
+        assert_eq!(got, expected, "setting {setting:?}, origin {origin}");
+    }
+}

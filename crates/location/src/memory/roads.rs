@@ -69,8 +69,17 @@ impl MemoryStore {
                 }
             }
             tx.commit()?;
+            self.inner.roads_version.fetch_add(1, std::sync::atomic::Ordering::Release);
             Ok(roads.len())
         })
+    }
+
+    pub(crate) fn roads_version(&self) -> u64 {
+        self.inner.roads_version.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn graph_cache(&self) -> &tokio::sync::Mutex<crate::router::GraphCache> {
+        &self.inner.graph_cache
     }
 
     pub async fn bulk_upsert_roads(&self, roads: Vec<OsmRoad>) -> Result<usize, EngineError> {

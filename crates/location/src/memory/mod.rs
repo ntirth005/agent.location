@@ -352,6 +352,9 @@ struct MemoryInner {
     global_speed_avg_cache: Mutex<Option<Option<f64>>>,
     /// Bumped on every watch or geofence write; engines sharing this store compare it.
     rules_version: AtomicU64,
+    /// Bumped on every road write, so graphs built from older roads are dropped.
+    roads_version: AtomicU64,
+    graph_cache: tokio::sync::Mutex<crate::router::GraphCache>,
 }
 
 impl MemoryStore {
@@ -402,6 +405,8 @@ impl MemoryStore {
                 readers,
                 rr: AtomicUsize::new(0),
                 rules_version: AtomicU64::new(0),
+                roads_version: AtomicU64::new(0),
+                graph_cache: tokio::sync::Mutex::default(),
                 global_speed_avg_cache: Mutex::new(None),
             }),
         })

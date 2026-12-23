@@ -1,6 +1,9 @@
 // `fetch` for the locationd API: sends the access token and this browser's
 // session id, and asks for it once when the server
 // answers 401. The token is kept in this browser's localStorage.
+// The backend's address when it is hosted apart from this page (set at build time), else this site.
+const BACKEND = (import.meta.env.VITE_BACKEND_URL ?? '').trim().replace(/\/+$/, '');
+
 const KEY = 'locationd.token';
 const SESSION_KEY = 'locationd.session';
 let declined = false;
@@ -36,7 +39,7 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
     const headers = new Headers(init.headers);
     headers.set('X-Session-Id', sessionId);
     if (token) headers.set('Authorization', `Bearer ${token}`);
-    return fetch(path, { ...init, headers });
+    return fetch(BACKEND + path, { ...init, headers });
   };
 
   const used = readToken();

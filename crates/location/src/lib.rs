@@ -31,7 +31,7 @@ pub use executor::{
     ActiveGuidedRoute, CachedCandidate, CachedPlan, InferredDestination, LocationEngine, PlanCache,
     compare_cached_candidates,
 };
-pub use http_api::build_router;
+pub use http_api::{allow_origins, build_router};
 pub use memory::{
     MemoryStore, cell_to_i64, corridor_hash, i64_to_cell, lat_lon_to_h3_i64,
     lat_lon_to_h3_res8_i64,

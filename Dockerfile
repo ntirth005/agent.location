@@ -35,19 +35,17 @@ RUN --mount=type=bind,from=mapdata,target=/maps \
       curl -fsSL --retry 5 --retry-all-errors -A locationd-build -o "$pbf" "$OSM_PBF_URL" || exit 1; \
     fi; \
     osm_ingest --pbf "$pbf" --db /seed/location.db
+RUN mkdir /empty
 
-# Stage 4: runtime — no Node, no TypeScript runtime.
-FROM debian:bookworm-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --create-home --uid 10001 locationd \
-    && mkdir -p /data /app && chown locationd /data
+# Stage 4: runtime — only the C library and CA certificates; no shell, no package manager.
+FROM gcr.io/distroless/cc-debian12 AS runtime
+COPY --from=map-builder --chown=10001:10001 /empty /data
 COPY --from=rust-builder /app/target/release/locationd /usr/local/bin/locationd
 COPY --from=ui-builder /app/dist /app/dist
 COPY config.production.toml /etc/locationd/config.toml
 COPY --from=map-builder /seed /app/seed
 
-USER locationd
+USER 10001:10001
 WORKDIR /app
 ENV RUST_LOG=info \
     LOCATION_STATIC_DIR=/app/dist \
@@ -56,8 +54,9 @@ ENV RUST_LOG=info \
     MALLOC_ARENA_MAX=2
 # Render injects PORT; locationd binds 0.0.0.0:$PORT. Required at runtime:
 #   LOCATION_BEARER_TOKEN (required; protects /api/* and /v1/*), GEMINI_API_KEY (chat agent),
-#   TRAFFIC_API_KEY (optional; TomTom live traffic).
+#   TRAFFIC_API_KEY (optional; TomTom live traffic),
+#   LOCATION_ALLOWED_ORIGINS (optional; sites allowed to call this server, if the page is elsewhere).
 EXPOSE 10000
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=5 \
-  CMD curl -fs "http://127.0.0.1:${PORT:-8765}/health" || exit 1
+  CMD ["locationd", "--healthcheck"]
 CMD ["locationd", "--config", "/etc/locationd/config.toml"]

@@ -1,0 +1,14 @@
+# Render Blueprint: one free web service that serves both the page and the API.
+services:
+  - type: web
+    name: agent-location
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: main
+    healthCheckPath: /health
+    envVars:
+      - key: LOCATION_BEARER_TOKEN # asked for when the service is created
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
