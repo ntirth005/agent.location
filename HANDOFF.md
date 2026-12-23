@@ -36,6 +36,11 @@ Docker container on Render** (`$PORT`). No TS fallback anywhere. Work is on `rus
   `preview=true` on `execute` (map, guidance and refusals untouched), `compare_candidates`,
   `select_candidate` and `resolve_alert`. A chat turn has up to 8 tool rounds; no new round starts
   after 30 s, and the last call has tools off so it always answers.
+- The agent chooses how far to look for stops (`max_detour_min`). If it does not, the engine uses 10
+  min, or 45 on a trip that ends where it starts.
+- Each chat turn tells the agent how busy the server is and how much memory and storage is free
+  (`workbench/server.rs`), so it can do less work when needed. With under 200 MB of storage the
+  engine itself refuses another city's map.
 - Trips with stops, via roads or refusals also get up to 3 routes (up to 60 km, embedded router).
 - Moving the pin reruns the current route unless it had an explicit origin; on failure the old
   route stays and `routeNote` says why.
@@ -68,7 +73,7 @@ Docker container on Render** (`$PORT`). No TS fallback anywhere. Work is on `rus
 
 ## Verified in the Docker image (no Gemini, via `/api/tool`)
 
-91 Rust tests pass. 20 sessions used 133 MB; two long routes afterwards left it at 350 MB. Airport 8.2 km; Jamshedpur 134 km; refused roads 0 m; via, stops, loop,
+93 Rust tests pass. 20 sessions used 133 MB; two long routes afterwards left it at 350 MB. Airport 8.2 km; Jamshedpur 134 km; refused roads 0 m; via, stops, loop,
 no-flyovers, saved avoid rule, off-route and reroute work.
 Real Gemini chat worked earlier for the airport and Manhattan; it has **not** been re-run since the
 refused-road fixes. The browser token prompt has never been tried in a real browser.

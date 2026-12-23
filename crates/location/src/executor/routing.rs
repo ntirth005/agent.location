@@ -454,7 +454,10 @@ impl<S: EventSink> LocationEngine<S> {
         let mut missing_stops: Vec<String> = Vec::new();
         let mut positional_notes: Vec<String> = Vec::new();
         let mut vrp_conflict: Option<String> = None;
-        let max_detour_min = intent.max_detour_min.unwrap_or(10.0).max(0.5);
+        // A trip that ends where it starts is all detour, so its stops need more room.
+        let ends_at_start = haversine_m(origin.lat, origin.lon, dest.lat, dest.lon) < 500.0;
+        let default_detour_min = if ends_at_start { 45.0 } else { 10.0 };
+        let max_detour_min = intent.max_detour_min.unwrap_or(default_detour_min).max(0.5);
 
         let trip_start_dt = if let Some(ref da) = intent.depart_at {
             parse_local_time_or_datetime(da).unwrap_or_else(|| local_now.naive_local())

@@ -9,6 +9,7 @@ mod explore;
 pub mod gemini;
 pub mod osm;
 mod refused;
+mod server;
 mod session;
 
 use std::collections::VecDeque;
@@ -1059,6 +1060,7 @@ async fn api_chat(Session(wb): Session, Json(body): Json<Value>) -> Response {
         Some(c) => c,
         None => wb.engine.conditions(pin.lat, pin.lon, wb.engine.live_traffic().1).await,
     };
+    snapshot["server"] = server::status(&wb.engine.config().runtime.db_path);
     snapshot["live_traffic"] = json!(match wb.engine.live_traffic() {
         (false, _) => "not set up",
         (_, true) => "on",

@@ -10,7 +10,7 @@ use location::feeds::{
     CorridorTrafficReport, LazyWebEnrichmentService, StaticTrafficProvider, TrafficClosure,
 };
 use location::sinks::{CompositeSink, EventBufferSink};
-use location::types::OsmRoad;
+use location::types::{OsmPoi, OsmRoad};
 use location::workbench::{Workbench, build_workbench_router};
 use location::{AppConfig, LocationEngine, MemoryStore, encode_polyline6, lat_lon_to_h3_i64};
 use serde_json::{Value, json};
@@ -318,6 +318,65 @@ async fn live_traffic_is_a_switch_per_visitor() {
 
     let bad = a.post("/api/tool", json!({ "tool": "live_traffic", "args": {} })).await;
     assert_eq!(bad["ok"], false);
+}
+
+/// "Get medicines and come back here": the shop is 5 km away, and "here" may arrive as the name of
+/// the area, which another area far away shares.
+#[tokio::test]
+async fn errands_that_end_where_they_began_find_their_shops() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("location.db");
+    let store = MemoryStore::open(&db).unwrap();
+    let pts: Vec<(f64, f64)> = (0..=10).map(|i| (23.340, 85.280 + f64::from(i) * 0.005)).collect();
+    let lane: Vec<OsmRoad> = pts
+        .windows(2)
+        .enumerate()
+        .map(|(i, p)| {
+            make_road(&format!("way:{i}"), "Long Lane", "residential", p, 0, false, None, None)
+        })
+        .collect();
+    store.bulk_upsert_roads_sync(&lane).unwrap();
+    let poi = |id: &str, name: &str, category: &str, lat: f64, lon: f64| OsmPoi {
+        osm_id: id.to_string(),
+        name: name.to_string(),
+        category: category.to_string(),
+        raw_tags_json: "{}".to_string(),
+        lat,
+        lon,
+        h3_res9: 0,
+        h3_res10: 0,
+    };
+    store
+        .bulk_upsert_pois(vec![
+            poi("node/1", "Chaputoli", "place", 23.3401, 85.2801),
+            poi("node/2", "Chaputoli", "place", 23.600, 85.280),
+            poi("node/3", "City Pharmacy", "pharmacy", 23.3401, 85.329),
+        ])
+        .await
+        .unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.runtime.db_path = db.to_string_lossy().to_string();
+    cfg.runtime.routing_backend = "embedded".to_string();
+    cfg.server.bearer_token = "test-token".to_string();
+    cfg.feeds.weather_aqi_enabled = false;
+    cfg.workbench.osm_hydration = false;
+    cfg.workbench.default_pin_lat = 23.340;
+    cfg.workbench.default_pin_lon = 85.280;
+    let web = cfg.workbench.clone();
+    let state = Workbench::state_handle(&web);
+    let sink =
+        CompositeSink::new(Arc::new(EventBufferSink::new(16)), None).with_observer(state.clone());
+    let engine = Arc::new(LocationEngine::new(cfg, store, Arc::new(sink)));
+    let base = serve(build_workbench_router(Workbench::new(engine, state, web))).await;
+    let me = Browser { base, id: "session-aaaa", http: reqwest::Client::new() };
+
+    for destination in ["round trip", "Chaputoli"] {
+        let stops = json!([{ "category": "pharmacy" }]);
+        let reply = me.route(json!({ "destination": destination, "stops": stops })).await;
+        let summary = reply["result"]["summary"].to_string();
+        assert!(summary.contains("City Pharmacy"), "{destination}: {reply}");
+    }
 }
 
 /// A private page wants the token. A public one does not, but limits each visitor's chat messages.

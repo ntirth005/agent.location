@@ -1535,6 +1535,16 @@ impl<S: EventSink> LocationEngine<S> {
             return Ok(None);
         }
 
+        // Someone standing in "Chaputoli" does not mean the other one 29 km away.
+        let km = |i: usize| distinct[i].2.unwrap_or(f64::INFINITY);
+        if distinct[0].1.category == "place"
+            && exact(&distinct[0].1)
+            && km(0) < 1.0
+            && (1..distinct.len()).all(|i| km(i) > 5.0 || !exact(&distinct[i].1))
+        {
+            return Ok(None);
+        }
+
         let gap = (distinct[0].0 - distinct[1].0).abs();
         if gap > self.config.routing.clarification_confidence_gap {
             return Ok(None);

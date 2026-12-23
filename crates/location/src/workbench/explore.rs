@@ -76,6 +76,9 @@ impl Workbench {
         if let Some(d) = current.filter(MapDownload::running) {
             return json!({ "ok": true, "result": d.report(), "note": "another download is still running" });
         }
+        if super::server::storage_is_low(&self.engine.config().runtime.db_path) {
+            return fail("the server is low on storage, so no further map can be downloaded");
+        }
         let Some((lat, lon, name)) = self.osm.geocode_area(place).await else {
             return fail("could not find that place");
         };

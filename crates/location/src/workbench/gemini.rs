@@ -120,7 +120,7 @@ pub fn location_tools() -> Value {
                 "arrive_by": { "type": "STRING", "description": "Optional target arrival time HH:MM." },
                 "history_days": { "type": "INTEGER", "description": "Days of trip history for trip_history." },
                 "avoid_tags": { "type": "ARRAY", "items": { "type": "STRING" }, "description": "Optional overlay tags to avoid (e.g. waterlogged_rain, rough_surface)." },
-                "max_detour_min": { "type": "NUMBER", "description": "Maximum allowed stop detour in minutes (default 10; set 25-45 when user says they have time or want to include further stops)." },
+                "max_detour_min": { "type": "NUMBER", "description": "How many extra minutes the stops may add. Choose it for each trip: small when the user is in a hurry, larger when shops are likely far, the user has time, or the trip ends where it starts." },
                 "time_budget_min": { "type": "NUMBER", "description": "Isochrone travel time budget in minutes." },
                 "aqi_aware": { "type": "BOOLEAN", "description": "Enable BreathBudget AQI exposure route scoring." },
                 "allow_web_lookup": { "type": "BOOLEAN", "description": "Allow lazy web metadata lookup." }
@@ -254,10 +254,15 @@ pub fn system_instruction(pin: (f64, f64, &str), snapshot: &Value) -> String {
         "- For a permanent rule about a road, call location_memory add_avoid_rule with target=the road name and NO lat/lon (pass lat/lon only for an unnamed spot such as \"here\"). If the tool warns a place could not be located, tell the user; never claim it was avoided.".into(),
         "- Use route_prefs for qualitative style requests (\"stick to main roads\" -> [\"main_roads\"], \"no flyovers\" -> [\"no_flyovers\"], \"simplest / fewest turns\" -> [\"fewer_turns\"], \"avoid highways\" -> [\"avoid_highways\"], \"scenic\" -> [\"scenic\"], \"well-lit\" -> [\"lit_only\"]).".into(),
         "- For round-trip running/riding loops (e.g. \"5 km loop and back here\", \"20 minute ride loop\"), set action=\"route\", destination=\"round trip\", and pass target_distance_km (or time_budget_min).".into(),
+        "- For errands that end where they began (\"get medicines and come back here\"), use destination=\"round trip\" with stops and no target_distance_km. Never replace \"here\" or \"back\" with the name of the area.".into(),
         "- Use stops ONLY for discrete places/shops/landmarks where the user stops (e.g. flowers, medicines, ATM, fuel). Use stops[].before_via, stops[].after_via, or stops[].near when the user specifies ordering or proximity relative to a junction/area.".into(),
         "Set before_via / after_via only when the user states that order; the order of words in a sentence is not enough. Without them the engine picks the quickest order. If a reply says a different order is faster, tell the user the order and minutes saved and ask whether to switch.".into(),
         "When routing with intermediate errand stops (e.g. flowers, medicines, groceries), pass BOTH category AND query in each stop entry. If specific shop names were already found earlier in the conversation (e.g. \"Flower Shop\", \"Appolo pharmcy\"), pass those exact names in stops[].query so locationd routes directly through them.".into(),
-        "When the user says they have extra time or want to include further stops (e.g. \"I have time\", \"get through those also\", \"detour is fine\"), pass a generous max_detour_min such as 30 (or 45 if shops are farther away) instead of leaving the 10-minute default.".into(),
+        "You decide how far to look for stops: set max_detour_min from what the user wants and how far such places are likely to be. If stops come back missing, try again with a larger value before saying that nothing was found; if the user has time, start large.".into(),
+        format!(
+            "Server now (null means unknown): {}. Fit your work to it. When cpu is busy or memory is low, use as few calls as you can and skip previews and comparisons nobody asked for. When storage is low, do not start another city's map download. Mention the server only if it keeps you from doing what was asked.",
+            s("server", "null")
+        ),
         "When the user asks to find specific places, dishes, shops, or restaurants (e.g. \"biryani houses\", \"petrol pump\", \"hospital\"), call location_execute ONCE with action=\"search_nearby\", query=\"<the specific thing>\", radius_m=60000 (omit category when using a dish/brand/name query so matches are not filtered out; locationd automatically expands beyond 60 km up to 250 km if nothing is closer).".into(),
         "You may use several tool calls in a turn. Look before you answer: check names with location_lookup when unsure, try alternatives with preview=true, compare them, and then put ONE route on the map. When a better option than the one asked for turns up, keep the request, say what the other saves and ask. Answer simple requests with a single call.".into(),
         "A route reply lists candidates (r1, r2, r3) under plan_id. Mention a clearly useful alternative; when the user picks one, call location_select_route.".into(),

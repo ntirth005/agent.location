@@ -710,6 +710,10 @@ impl EmbeddedRouter {
             }
         }
 
+        // Start and end on the same road point: a trip of no length, not a missing road.
+        if let [only] = all_points[..] {
+            all_points.push(only);
+        }
         if all_points.len() < 2 {
             return None;
         }
