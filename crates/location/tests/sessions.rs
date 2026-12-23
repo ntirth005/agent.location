@@ -241,3 +241,58 @@ async fn sessions_are_isolated_but_share_saved_data() {
     let bad = browser("no spaces allowed").state().await;
     assert_eq!(bad["ok"], false);
 }
+
+/// A private page wants the token. A public one does not, but limits each visitor's chat messages.
+#[tokio::test]
+async fn a_public_page_needs_no_token_and_limits_chat_per_visitor() {
+    for public in [false, true] {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("location.db");
+        let gemini = serve(
+            Router::new()
+                .route("/v1beta/models/{model}", post(stub_gemini))
+                .with_state(Seen::default()),
+        )
+        .await;
+        let mut cfg = AppConfig::default();
+        cfg.runtime.db_path = db.to_string_lossy().to_string();
+        cfg.runtime.routing_backend = "embedded".to_string();
+        cfg.server.bearer_token = "test-token".to_string();
+        cfg.feeds.weather_aqi_enabled = false;
+        cfg.workbench.osm_hydration = false;
+        cfg.workbench.gemini_base_url = gemini;
+        cfg.workbench.gemini_api_key_env = "CARGO_PKG_NAME".to_string();
+        cfg.workbench.public = public;
+        cfg.workbench.chat_per_visitor = 1;
+        cfg.workbench.client_ip_header = "x-visitor".to_string();
+        let web = cfg.workbench.clone();
+        let state = Workbench::state_handle(&web);
+        let sink = CompositeSink::new(Arc::new(EventBufferSink::new(16)), None)
+            .with_observer(state.clone());
+        let store = MemoryStore::open(&db).unwrap();
+        let engine = Arc::new(LocationEngine::new(cfg, store, Arc::new(sink)));
+        let base = serve(build_workbench_router(Workbench::new(engine, state, web))).await;
+
+        let http = reqwest::Client::new();
+        let chat = |ip: &'static str, token: &'static str| {
+            let req = http
+                .post(format!("{base}/api/chat"))
+                .header("x-visitor", ip)
+                .bearer_auth(token)
+                .json(&json!({ "message": "hi" }));
+            async move { req.send().await.unwrap().status().as_u16() }
+        };
+        let map = http.get(format!("{base}/api/state")).send().await.unwrap().status().as_u16();
+        if !public {
+            assert_eq!((map, chat("203.0.113.1", "wrong").await), (401, 401));
+            continue;
+        }
+        assert_eq!(map, 200);
+        assert_eq!(chat("203.0.113.1", "").await, 200);
+        assert_eq!(chat("203.0.113.1", "").await, 429, "this visitor's message is used up");
+        assert_eq!(chat("203.0.113.2", "").await, 200, "another visitor has their own");
+        assert_eq!(chat("203.0.113.1", "test-token").await, 200, "the owner is not limited");
+        let map = http.get(format!("{base}/api/state")).header("x-visitor", "203.0.113.1");
+        assert_eq!(map.send().await.unwrap().status().as_u16(), 200, "the map stays open");
+    }
+}

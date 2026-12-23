@@ -313,6 +313,13 @@ pub struct WorkbenchConfig {
     pub default_pin_label: String,
     /// Chat messages accepted per minute across all callers (0 = unlimited).
     pub chat_rate_per_min: usize,
+    /// Let anyone who can open the page use `/api/*` without the access token. `/v1/*` keeps it.
+    pub public: bool,
+    /// Chat messages a day for each visitor without the token, and for all of them together.
+    pub chat_per_visitor: usize,
+    pub chat_visitors_total: usize,
+    /// Request header in which the hosting proxy puts the visitor's address.
+    pub client_ip_header: String,
 }
 
 impl Default for WorkbenchConfig {
@@ -333,6 +340,10 @@ impl Default for WorkbenchConfig {
             default_pin_lon: 72.8478,
             default_pin_label: "Dadar / South-Central Mumbai".to_string(),
             chat_rate_per_min: 20,
+            public: false,
+            chat_per_visitor: 10,
+            chat_visitors_total: 200,
+            client_ip_header: String::new(),
         }
     }
 }
@@ -362,6 +373,19 @@ impl AppConfig {
         }
         if let Ok(token) = std::env::var("LOCATION_BEARER_TOKEN") {
             cfg.server.bearer_token = token;
+        }
+        if let Ok(public) = std::env::var("LOCATION_PUBLIC_WEB") {
+            cfg.workbench.public = matches!(public.trim(), "1" | "true" | "yes");
+        }
+        let number = |key: &str| std::env::var(key).ok().and_then(|v| v.trim().parse().ok());
+        if let Some(n) = number("LOCATION_CHAT_PER_VISITOR") {
+            cfg.workbench.chat_per_visitor = n;
+        }
+        if let Some(n) = number("LOCATION_CHAT_VISITORS_TOTAL") {
+            cfg.workbench.chat_visitors_total = n;
+        }
+        if let Ok(name) = std::env::var("LOCATION_CLIENT_IP_HEADER") {
+            cfg.workbench.client_ip_header = name.trim().to_lowercase();
         }
         if let Ok(webhook) = std::env::var("LOCATION_WEBHOOK_URL") {
             cfg.events.webhook_url = webhook;

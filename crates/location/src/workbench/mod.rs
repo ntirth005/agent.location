@@ -41,6 +41,7 @@ use session::{Session, Sessions};
 const MAX_WIRE_LOG: usize = 80;
 /// Plans whose alternatives can still be chosen.
 const MAX_PLANS: usize = 16;
+const MAX_MESSAGE_CHARS: usize = 1500;
 const CONDITIONS_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 const MAX_INTERACTIONS: usize = 60;
 
@@ -989,6 +990,9 @@ async fn api_chat(Session(wb): Session, Json(body): Json<Value>) -> Response {
     if message.is_empty() {
         return fail(StatusCode::BAD_REQUEST, "Message is required.");
     }
+    if message.chars().count() > MAX_MESSAGE_CHARS {
+        return fail(StatusCode::BAD_REQUEST, "Please keep a message under 1500 characters.");
+    }
     let ctx = body.get("context").filter(|c| c.is_object());
     let model = body.get("model").and_then(Value::as_str);
     let pin = wb.pin();
@@ -1136,6 +1140,9 @@ async fn api_reset(Session(wb): Session) -> Response {
 pub fn build_workbench_router(wb: Arc<Workbench>) -> Router {
     let static_dir = wb.cfg.static_dir.trim().to_string();
     let guard = Arc::new(auth::ApiGuard {
+        public: wb.cfg.public,
+        visitors: auth::VisitorLimiter::new(wb.cfg.chat_per_visitor, wb.cfg.chat_visitors_total),
+        ip_header: wb.cfg.client_ip_header.clone(),
         token: wb.engine.config().server.bearer_token.clone(),
         chat: auth::RateLimiter::new(wb.cfg.chat_rate_per_min),
     });

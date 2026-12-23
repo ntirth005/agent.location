@@ -7,6 +7,8 @@ COPY package.json package-lock.json ./
 RUN npm ci
 COPY tsconfig.json vite.config.ts index.html ./
 COPY ui ./ui
+# Optional: address of the Cloudflare feedback Worker (cloudflare/feedback); empty hides the button.
+ARG VITE_FEEDBACK_URL=
 RUN npm run build
 
 # Stage 2: build the Rust backend.
@@ -54,6 +56,7 @@ ENV RUST_LOG=info \
     MALLOC_ARENA_MAX=2
 # Render injects PORT; locationd binds 0.0.0.0:$PORT. Required at runtime:
 #   LOCATION_BEARER_TOKEN (required; protects /api/* and /v1/*), GEMINI_API_KEY (chat agent),
+#   LOCATION_PUBLIC_WEB (optional; true = the page works without the token),
 #   TRAFFIC_API_KEY (optional; TomTom live traffic),
 #   LOCATION_ALLOWED_ORIGINS (optional; sites allowed to call this server, if the page is elsewhere).
 EXPOSE 10000

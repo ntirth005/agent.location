@@ -1,0 +1,14 @@
+{
+  "name": "agent-location-feedback",
+  "main": "worker.js",
+  "compatibility_date": "2025-12-01",
+  "vars": { "ALLOWED_ORIGINS": "https://agent-location.onrender.com,http://localhost:8765" },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "feedback",
+      "database_id": "PASTE_ID_FROM_wrangler_d1_create",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

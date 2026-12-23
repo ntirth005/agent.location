@@ -13,3 +13,5 @@ dist
 
 # machine-local
 .cargo/
+.wrangler/
+.dev.vars

@@ -4,6 +4,7 @@ import { Moon, RotateCcw, Sun } from 'lucide-react';
 import { AdvancedQuestionsPanel } from './components/AdvancedQuestionsPanel';
 import { AgentChatPanel } from './components/AgentChatPanel';
 import { ArchitecturePanel } from './components/ArchitecturePanel';
+import { FeedbackButton } from './components/FeedbackButton';
 import { MemoryWatchesPanel } from './components/MemoryWatchesPanel';
 import { ProtocolInspectorPanel } from './components/ProtocolInspectorPanel';
 import { SpatialMap, type CustomLocation } from './components/SpatialMap';
@@ -360,14 +361,17 @@ export function App() {
             })}
           </nav>
 
-          <button
-            type="button"
-            onClick={() => void handleReset()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] rounded-md transition-colors whitespace-nowrap shrink-0"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            Reset
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <FeedbackButton />
+            <button
+              type="button"
+              onClick={() => void handleReset()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset
+            </button>
+          </div>
         </div>
       </header>
 

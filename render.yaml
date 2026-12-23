@@ -8,7 +8,11 @@ services:
     branch: main
     healthCheckPath: /health
     envVars:
-      - key: LOCATION_BEARER_TOKEN # asked for when the service is created
-        sync: false
+      - key: LOCATION_PUBLIC_WEB # visitors use the page without a token
+        value: "true"
+      - key: LOCATION_CLIENT_IP_HEADER # tells visitors apart: 10 chat messages a day each
+        value: cf-connecting-ip
+      - key: LOCATION_BEARER_TOKEN # only for programs using /v1/*
+        generateValue: true
       - key: GEMINI_API_KEY
         sync: false
