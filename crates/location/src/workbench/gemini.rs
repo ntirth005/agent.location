@@ -71,6 +71,7 @@ pub fn map_tool_name(fn_name: &str) -> Option<&'static str> {
         "location_compare_routes" => Some("compare_candidates"),
         "location_select_route" => Some("select_candidate"),
         "location_answer_alert" => Some("resolve_alert"),
+        "location_live_traffic" => Some("live_traffic"),
         _ => None,
     }
 }
@@ -161,6 +162,13 @@ pub fn location_tools() -> Value {
                 "alert_id": { "type": "STRING" },
                 "outcome": { "type": "STRING", "enum": ["approved","rejected"] }
             }, "required": ["alert_id","outcome"] }
+        },
+        {
+            "name": "location_live_traffic",
+            "description": "Turn live traffic on or off for this user. The reply has the traffic at the pin; when turned on, the route on the map is worked out again to avoid closures and standstills.",
+            "parameters": { "type": "OBJECT", "properties": {
+                "on": { "type": "BOOLEAN" }
+            }, "required": ["on"] }
         },
         {
             "name": "location_memory",
@@ -255,6 +263,10 @@ pub fn system_instruction(pin: (f64, f64, &str), snapshot: &Value) -> String {
         "A route reply lists candidates (r1, r2, r3) under plan_id. Mention a clearly useful alternative; when the user picks one, call location_select_route.".into(),
         format!("Weather and air at the pin (null means unknown, not clear): {}", s("conditions", "unknown")),
         "Mention rain, bad air or traffic only when it matters for the trip. If traffic is not available, say so when asked; never guess it.".into(),
+        format!(
+            "Live traffic is {}. It uses a limited quota, so it stays off until wanted: turn it on with location_live_traffic when the user asks about traffic, closures or delays now, or agrees to it, and say that you did; turn it off when they ask. Do not turn it on for an ordinary trip.",
+            s("live_traffic", "not set up")
+        ),
         format!("Open alerts: {}", s("alerts", "none")),
         "Bring up open alerts that matter now. When the user answers one that needs_answer, in any wording, call location_answer_alert.".into(),
         "Report exact place names, distances in km, estimated travel time, and any engine notes/warnings from the tool result clearly.".into(),

@@ -178,13 +178,19 @@ impl<S: EventSink> LocationEngine<S> {
             if !with_traffic {
                 return Value::Null;
             }
-            if !self.traffic.is_enabled() {
+            if !self.traffic.is_configured() {
                 return json!({ "available": false, "reason": "no traffic provider is set up" });
+            }
+            if !self.traffic.is_enabled() {
+                return json!({ "available": false, "reason": "live traffic is switched off" });
             }
             let report = self
                 .traffic
                 .get_corridor_status(around((lat, lon), 2_000.0), &[(lat, lon)])
                 .await;
+            if report.fetched_at == 0 {
+                return json!({ "available": false, "reason": "the traffic provider did not answer" });
+            }
             json!({
                 "available": true,
                 "speed_vs_free_flow": (report.avg_speed_ratio * 100.0).round() / 100.0,

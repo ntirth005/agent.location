@@ -200,6 +200,13 @@ export interface Conditions {
     rain_next_3h_mm: number | null;
   } | null;
   air: { pm2_5: number; level: string } | null;
+  /** Only filled while live traffic is on. */
+  traffic: {
+    available: boolean;
+    speed_vs_free_flow?: number;
+    closures?: string[];
+    jams?: string[];
+  } | null;
 }
 
 export interface WorkbenchState {
@@ -219,6 +226,7 @@ export interface WorkbenchState {
   /** What happened to the route when the pin last moved. */
   routeNote: string | null;
   conditions: Conditions | null;
+  liveTraffic: { configured: boolean; on: boolean };
   memory: OverlayEntry[];
   geofences: GeofenceRule[];
   watches: ActiveWatch[];

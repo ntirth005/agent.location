@@ -240,7 +240,7 @@ export function App() {
 
   const handleCallTool = useCallback(
     async (
-      tool: 'execute' | 'memory' | 'watch' | 'snapshot',
+      tool: 'execute' | 'memory' | 'watch' | 'snapshot' | 'live_traffic',
       args: Record<string, unknown>,
     ): Promise<Record<string, unknown>> => {
       const res = await apiFetch('/api/tool', {
@@ -257,6 +257,17 @@ export function App() {
       return data;
     },
     [authPreset, fetchState],
+  );
+
+  const handleToggleTraffic = useCallback(
+    async (on: boolean) => {
+      try {
+        await handleCallTool('live_traffic', { on });
+      } catch (err) {
+        setLoadError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [handleCallTool],
   );
 
   const handleResolveAlert = useCallback(
@@ -404,6 +415,8 @@ export function App() {
                   lastOsmNote={state.lastOsmNote}
                   routeNote={state.routeNote}
                   conditions={state.conditions}
+                  liveTraffic={state.liveTraffic}
+                  onToggleTraffic={handleToggleTraffic}
                   isSyncingPin={isSyncingPin}
                   onDropPin={handleDropPin}
                   onSendTelemetry={handleSendTelemetry}

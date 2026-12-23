@@ -40,7 +40,10 @@ Docker container on Render** (`$PORT`). No TS fallback anywhere. Work is on `rus
 - Moving the pin reruns the current route unless it had an explicit origin; on failure the old
   route stays and `routeNote` says why.
 - Weather and air come from Open-Meteo (no key; free for non-commercial use only). Traffic is
-  TomTom and starts only with `TRAFFIC_API_KEY`. Warnings: heavy rain, rain soon, bad air for open
+  TomTom, needs `TRAFFIC_API_KEY`, and is off until switched on per session: the cone button on the
+  map or the agent's `location_live_traffic` tool. Switching on reworks the route on the map around
+  closures and standstills; it does not change the travel time. Reset switches it off. `/v1/*` has no
+  switch, so it runs without traffic. Warnings: heavy rain, rain soon, bad air for open
   vehicles; each once per trip.
 - Place import keeps useful unnamed places ("Unnamed fuel station") and all named shops.
 
@@ -65,7 +68,7 @@ Docker container on Render** (`$PORT`). No TS fallback anywhere. Work is on `rus
 
 ## Verified in the Docker image (no Gemini, via `/api/tool`)
 
-90 Rust tests pass. 20 sessions used 133 MB; two long routes afterwards left it at 350 MB. Airport 8.2 km; Jamshedpur 134 km; refused roads 0 m; via, stops, loop,
+91 Rust tests pass. 20 sessions used 133 MB; two long routes afterwards left it at 350 MB. Airport 8.2 km; Jamshedpur 134 km; refused roads 0 m; via, stops, loop,
 no-flyovers, saved avoid rule, off-route and reroute work.
 Real Gemini chat worked earlier for the airport and Manhattan; it has **not** been re-run since the
 refused-road fixes. The browser token prompt has never been tried in a real browser.
@@ -76,7 +79,7 @@ refused-road fixes. The browser token prompt has never been tried in a real brow
   or stop search takes 2.5-5 s on public OpenStreetMap lookups (repeats are reused for 1 h).
 - Dhanbad and Tatanagar Junction return "no drivable path" (Jamshedpur city works, 135 km).
 - An existing `/data` database keeps its old place data; new place data only comes with a fresh one.
-- Live traffic has never been tested with a real key.
+- The agent has not been tested with real Gemini since the topic rule and the traffic switch.
 - The first request with new names can take ~20 s (public server, one request per second); repeats
   within 10 min take under 1 s.
 - "Kantatoli Chowk" is not in the map data (user is told). "Kanta Toli" matches a health centre

@@ -504,6 +504,9 @@ impl Workbench {
         if tool == "explore_area" {
             return self.explore_area(&args).await;
         }
+        if tool == "live_traffic" {
+            return Box::pin(self.live_traffic(&args)).await;
+        }
         let pin = self.pin();
         let pin_pt = (pin.lat, pin.lon);
 
@@ -629,6 +632,46 @@ impl Workbench {
         self.send_location(request).await
     }
 
+    /// Switches live traffic for this session. Turning it on works the route on the map out again,
+    /// so closures and standstills count.
+    async fn live_traffic(&self, args: &Value) -> Value {
+        let Some(on) = args.get("on").and_then(Value::as_bool) else {
+            return json!({ "ok": false, "error_code": "invalid_args", "error": "`on` must be true or false." });
+        };
+        let (configured, was_on) = self.engine.live_traffic();
+        if !configured {
+            return json!({ "ok": false, "error_code": "not_set_up", "error": "Live traffic is not set up on this server." });
+        }
+        self.engine.set_live_traffic(on);
+        let pin = self.pin();
+        let now = self.engine.conditions(pin.lat, pin.lon, on).await;
+        let traffic = now["traffic"].clone();
+        {
+            let mut g = self.state.lock();
+            g.conditions = Some(now);
+            g.conditions_asked = Some(std::time::Instant::now());
+        }
+        let route = if on && !was_on { self.reroute_for_traffic().await } else { Value::Null };
+        json!({ "ok": true, "result": { "on": on, "traffic_at_pin": traffic, "route_on_map": route } })
+    }
+
+    async fn reroute_for_traffic(&self) -> Value {
+        let _one = self.reroute_lock.lock().await;
+        let args = {
+            let g = self.state.lock();
+            g.active_route.as_ref().and(g.route_args.clone())
+        };
+        let Some(args) = args else { return Value::Null };
+        let reply = self.run_tool("execute", args, None, false).await;
+        if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+            self.state.lock().route_note =
+                Some("The route could not be checked against live traffic.".to_string());
+            return json!({ "updated": false, "error": reply.get("error") });
+        }
+        self.state.lock().route_note = Some("Route checked against live traffic.".to_string());
+        json!({ "updated": true, "summary": reply.pointer("/result/summary") })
+    }
+
     /// Works the route on the map out again from the new pin.
     async fn reroute_from_pin(&self) {
         let _one = self.reroute_lock.lock().await;
@@ -647,7 +690,7 @@ impl Workbench {
         self.state.lock().route_note = Some(note);
     }
 
-    /// Refreshes weather and air at the pin in the background, so no page load waits for it.
+    /// Refreshes weather, air and (when on) traffic at the pin in the background, so no page load waits for it.
     fn refresh_conditions(self: &Arc<Self>) {
         let pin = {
             let mut g = self.state.lock();
@@ -659,9 +702,11 @@ impl Workbench {
         };
         let wb = Arc::clone(self);
         tokio::spawn(async move {
-            let now = wb.engine.conditions(pin.0, pin.1, false).await;
+            let on = wb.engine.live_traffic().1;
+            let now = wb.engine.conditions(pin.0, pin.1, on).await;
             let mut g = wb.state.lock();
-            if (g.pin.lat, g.pin.lon) == pin {
+            // Not if the pin moved or traffic was switched meanwhile.
+            if (g.pin.lat, g.pin.lon) == pin && wb.engine.live_traffic().1 == on {
                 g.conditions = Some(now);
             }
         });
@@ -932,6 +977,7 @@ fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
 
 async fn api_state(Session(wb): Session) -> Response {
     wb.refresh_conditions();
+    let (traffic_configured, traffic_on) = wb.engine.live_traffic();
     let review_ctx = json!({ "authorization": "review" });
     let ((snapshot, mem), watch) = tokio::join!(
         async {
@@ -970,6 +1016,7 @@ async fn api_state(Session(wb): Session) -> Response {
         "activeRoute": g.active_route,
         "routeNote": g.route_note,
         "conditions": g.conditions,
+        "liveTraffic": { "configured": traffic_configured, "on": traffic_on },
         "refusedRoads": wb.refused.list(),
         "memory": arr(&mem, "/result/entries"),
         "geofences": arr(&mem, "/result/geofences"),
@@ -1010,8 +1057,13 @@ async fn api_chat(Session(wb): Session, Json(body): Json<Value>) -> Response {
     let known = wb.state.lock().conditions.clone();
     snapshot["conditions"] = match known {
         Some(c) => c,
-        None => wb.engine.conditions(pin.lat, pin.lon, false).await,
+        None => wb.engine.conditions(pin.lat, pin.lon, wb.engine.live_traffic().1).await,
     };
+    snapshot["live_traffic"] = json!(match wb.engine.live_traffic() {
+        (false, _) => "not set up",
+        (_, true) => "on",
+        _ => "off",
+    });
     let alerts = wb.open_alerts();
     if !alerts.is_empty() {
         snapshot["alerts"] = json!(alerts);
@@ -1095,7 +1147,7 @@ async fn api_tool(Session(wb): Session, Json(body): Json<Value>) -> Response {
     let tool = body.get("tool").and_then(Value::as_str).unwrap_or("");
     if ![
         "execute", "memory", "watch", "snapshot", "resolve_alert", "lookup", "compare_candidates",
-        "select_candidate",
+        "select_candidate", "live_traffic",
     ]
     .contains(&tool) {
         return fail(StatusCode::BAD_REQUEST, "Invalid tool name.");
@@ -1123,6 +1175,7 @@ async fn api_reset(Session(wb): Session) -> Response {
     wb.agent.reset().await;
     wb.refused.clear();
     wb.engine.clear_trip();
+    wb.engine.set_live_traffic(false);
     {
         let mut g = wb.state.lock();
         g.active_route = None;
@@ -1130,6 +1183,8 @@ async fn api_reset(Session(wb): Session) -> Response {
         g.offer = None;
         g.plans.clear();
         g.route_note = None;
+        g.conditions = None;
+        g.conditions_asked = None;
         g.interactions.clear();
         g.wire_log.clear();
     }

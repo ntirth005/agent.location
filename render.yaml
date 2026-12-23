@@ -16,3 +16,5 @@ services:
         generateValue: true
       - key: GEMINI_API_KEY
         sync: false
+      - key: TRAFFIC_API_KEY # optional: TomTom live traffic, off until switched on
+        sync: false

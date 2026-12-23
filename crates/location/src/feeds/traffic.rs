@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -144,16 +145,14 @@ impl TrafficProvider for TomTomProvider {
             }
         }
 
-        let avg_speed_ratio = if ratio_count > 0 {
-            ratio_sum / ratio_count as f64
-        } else {
-            1.0
-        };
+        if ratio_count == 0 {
+            anyhow::bail!("TomTom answered for none of the points");
+        }
 
         Ok(CorridorTrafficReport {
             closures,
             severe_jams,
-            avg_speed_ratio,
+            avg_speed_ratio: ratio_sum / ratio_count as f64,
             fetched_at: Utc::now().timestamp(),
         })
     }
@@ -353,10 +352,15 @@ impl TrafficProvider for AnyTrafficProvider {
 }
 
 /// Corridor-only traffic service with H3 Resolution 7 RAM caching and strict poll throttling.
+///
+/// Live traffic costs provider requests, so it has a switch: off until the user or the agent turns
+/// it on, separately for each session.
 pub struct CachedTrafficService {
     provider: AnyTrafficProvider,
     poll_interval_s: i64,
-    cache: RwLock<HashMap<i64, CorridorTrafficReport>>,
+    /// Shared by all sessions, so the same area is not asked for twice.
+    cache: Arc<RwLock<HashMap<i64, CorridorTrafficReport>>>,
+    on: AtomicBool,
 }
 
 impl CachedTrafficService {
@@ -381,28 +385,51 @@ impl CachedTrafficService {
             _ => AnyTrafficProvider::Noop(NoopTrafficProvider),
         };
 
-        Self::new(provider, cfg.traffic_poll_interval_s)
+        let service = Self::new(provider, cfg.traffic_poll_interval_s);
+        service.set_on(false);
+        service
     }
 
     pub fn new(provider: AnyTrafficProvider, poll_interval_s: u64) -> Self {
         Self {
             provider,
             poll_interval_s: (poll_interval_s.max(30)) as i64,
-            cache: RwLock::new(HashMap::new()),
+            cache: Arc::default(),
+            on: AtomicBool::new(true),
         }
     }
 
-    pub fn is_enabled(&self) -> bool {
+    /// The same provider and cache for another session, with its own switch (off).
+    pub fn fork(&self) -> Self {
+        Self {
+            provider: self.provider.clone(),
+            poll_interval_s: self.poll_interval_s,
+            cache: Arc::clone(&self.cache),
+            on: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether a provider and its key are set up.
+    pub fn is_configured(&self) -> bool {
         !self.provider.is_noop()
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.is_configured() && self.on.load(Ordering::Relaxed)
+    }
+
+    pub fn set_on(&self, on: bool) {
+        self.on.store(on, Ordering::Relaxed);
+    }
+
     /// Fetch corridor traffic status using the center H3 Resolution 7 tile key and poll throttle.
+    /// `fetched_at` is 0 when there is no answer, which is not the same as clear roads.
     pub async fn get_corridor_status(
         &self,
         bbox: BoundingBox,
         sample_points: &[(f64, f64)],
     ) -> CorridorTrafficReport {
-        if self.provider.is_noop() {
+        if !self.is_enabled() {
             return CorridorTrafficReport {
                 avg_speed_ratio: 1.0,
                 ..CorridorTrafficReport::default()

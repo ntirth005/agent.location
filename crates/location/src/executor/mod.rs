@@ -206,11 +206,23 @@ impl<S: EventSink> LocationEngine<S> {
             self.config.clone(),
             self.memory.clone(),
             sink,
-            Arc::clone(&self.traffic),
+            Arc::new(self.traffic.fork()),
             Arc::clone(&self.weather_aqi),
             Arc::clone(&self.enrichment),
             Arc::clone(&self.geocoder),
         )
+    }
+
+    /// Whether live traffic can be used, and whether it is on.
+    pub fn live_traffic(&self) -> (bool, bool) {
+        (self.traffic.is_configured(), self.traffic.is_enabled())
+    }
+
+    pub fn set_live_traffic(&self, on: bool) {
+        self.traffic.set_on(on);
+        if !on && let Ok(mut rt) = self.runtime.write() {
+            rt.live_traffic_closures.clear();
+        }
     }
 
     /// Ends guidance and forgets saved plans and pending alerts; the position is kept.

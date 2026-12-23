@@ -18,6 +18,7 @@ import {
   SlidersHorizontal,
   StepForward,
   Sun,
+  TrafficCone,
   Trash2,
   X,
 } from 'lucide-react';
@@ -54,6 +55,8 @@ interface SpatialMapProps {
   lastOsmNote: string;
   routeNote: string | null;
   conditions: Conditions | null;
+  liveTraffic: { configured: boolean; on: boolean };
+  onToggleTraffic: (on: boolean) => Promise<void>;
   isSyncingPin: boolean;
   onDropPin: (lat: number, lon: number, label?: string, syncOsm?: boolean) => Promise<void>;
   onSendTelemetry: (fix: {
@@ -176,6 +179,8 @@ export function SpatialMap({
   lastOsmNote,
   routeNote,
   conditions,
+  liveTraffic,
+  onToggleTraffic,
   isSyncingPin,
   onDropPin,
   onSendTelemetry,
@@ -192,6 +197,7 @@ export function SpatialMap({
     rider: L.LayerGroup;
   } | null>(null);
 
+  const [isSwitchingTraffic, setIsSwitchingTraffic] = useState(false);
   const [customNameInput, setCustomNameInput] = useState('');
   const [latInput, setLatInput] = useState(currentPin.lat.toFixed(6));
   const [lonInput, setLonInput] = useState(currentPin.lon.toFixed(6));
@@ -1095,6 +1101,27 @@ export function SpatialMap({
             className="w-9 h-9 rounded-lg bg-[var(--surface)]/95 backdrop-blur-md border border-[var(--border-hairline)] text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] shadow-md flex items-center justify-center transition-colors"
           >
             <Maximize2 className="w-4 h-4" />
+          </button>
+        )}
+
+        {liveTraffic.configured && (
+          <button
+            type="button"
+            onClick={() => {
+              setIsSwitchingTraffic(true);
+              void onToggleTraffic(!liveTraffic.on).finally(() => setIsSwitchingTraffic(false));
+            }}
+            disabled={isSwitchingTraffic}
+            title={liveTraffic.on ? 'Live traffic is on' : 'Live traffic is off'}
+            aria-label="Live traffic"
+            aria-pressed={liveTraffic.on}
+            className={`w-9 h-9 rounded-lg backdrop-blur-md border shadow-md flex items-center justify-center transition-colors disabled:opacity-60 ${
+              liveTraffic.on
+                ? 'bg-teal-700 border-teal-700 text-white hover:bg-teal-800'
+                : 'bg-[var(--surface)]/95 border-[var(--border-hairline)] text-[var(--text-primary)] hover:bg-[var(--surface-subtle)]'
+            }`}
+          >
+            <TrafficCone className={`w-4 h-4 ${isSwitchingTraffic ? 'animate-pulse' : ''}`} />
           </button>
         )}
 

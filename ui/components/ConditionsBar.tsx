@@ -1,6 +1,14 @@
 import type { Conditions } from '../types';
 
-/** Weather and air at the pin, plus a line when moving the pin changed the route. */
+function trafficText(traffic: NonNullable<Conditions['traffic']>): string {
+  if (!traffic.available) return 'Traffic unavailable';
+  if (traffic.closures?.length) return 'Road closed nearby';
+  if (traffic.jams?.length) return 'Traffic at a standstill';
+  const speed = traffic.speed_vs_free_flow ?? 1;
+  return `Traffic ${speed >= 0.85 ? 'clear' : speed >= 0.5 ? 'slow' : 'heavy'}`;
+}
+
+/** Weather, air and (when on) traffic at the pin, plus a line when moving the pin changed the route. */
 export function ConditionsBar({
   conditions,
   routeNote,
@@ -22,6 +30,7 @@ export function ConditionsBar({
     }
   }
   if (air) parts.push(`Air ${air.level} (PM2.5 ${Math.round(air.pm2_5)})`);
+  if (conditions?.traffic) parts.push(trafficText(conditions.traffic));
   if (parts.length === 0 && !routeNote) return null;
 
   return (

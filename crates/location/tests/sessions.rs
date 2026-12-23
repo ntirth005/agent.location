@@ -5,6 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::{Json, Router, extract::State, routing::post};
+use location::feeds::{
+    AnyTrafficProvider, CachedGeocoderService, CachedTrafficService, CachedWeatherAqiService,
+    CorridorTrafficReport, LazyWebEnrichmentService, StaticTrafficProvider, TrafficClosure,
+};
 use location::sinks::{CompositeSink, EventBufferSink};
 use location::types::OsmRoad;
 use location::workbench::{Workbench, build_workbench_router};
@@ -239,6 +243,80 @@ async fn sessions_are_isolated_but_share_saved_data() {
     assert!(after["snapshot"]["eta_min"].is_null(), "{}", after["snapshot"]);
 
     let bad = browser("no spaces allowed").state().await;
+    assert_eq!(bad["ok"], false);
+}
+
+/// Live traffic is off until switched on, for one visitor only, and then changes their route.
+#[tokio::test]
+async fn live_traffic_is_a_switch_per_visitor() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("location.db");
+    let store = MemoryStore::open(&db).unwrap();
+    seed_grid(&store);
+
+    let mut cfg = AppConfig::default();
+    cfg.runtime.db_path = db.to_string_lossy().to_string();
+    cfg.runtime.routing_backend = "embedded".to_string();
+    cfg.server.bearer_token = "test-token".to_string();
+    cfg.feeds.weather_aqi_enabled = false;
+    cfg.workbench.osm_hydration = false;
+    cfg.workbench.default_pin_lat = 23.340;
+    cfg.workbench.default_pin_lon = 85.280;
+    let web = cfg.workbench.clone();
+    let state = Workbench::state_handle(&web);
+    let sink =
+        CompositeSink::new(Arc::new(EventBufferSink::new(16)), None).with_observer(state.clone());
+    let closed = StaticTrafficProvider::new(CorridorTrafficReport {
+        closures: vec![TrafficClosure {
+            lat: 23.340,
+            lon: 85.287,
+            description: "flyover shut".to_string(),
+        }],
+        avg_speed_ratio: 0.4,
+        fetched_at: chrono::Utc::now().timestamp(),
+        ..CorridorTrafficReport::default()
+    });
+    let feeds = cfg.feeds.clone();
+    let (enrich, geo) = (cfg.enrichment.clone(), cfg.geocoding.clone());
+    let engine = Arc::new(LocationEngine::new_with_feeds(
+        cfg,
+        store,
+        Arc::new(sink),
+        Arc::new(CachedTrafficService::new(AnyTrafficProvider::Static(closed), 120)),
+        Arc::new(CachedWeatherAqiService::from_config(&feeds)),
+        Arc::new(LazyWebEnrichmentService::from_config(&enrich)),
+        Arc::new(CachedGeocoderService::from_config(&geo)),
+    ));
+    let base = serve(build_workbench_router(Workbench::new(engine, state, web))).await;
+    let browser = |id| Browser { base: base.clone(), id, http: reqwest::Client::new() };
+    let (a, b) = (browser("session-aaaa"), browser("session-bbbb"));
+    let switch = |on: bool| json!({ "tool": "live_traffic", "args": { "on": on } });
+    let shut = |s: &Value| s["activeRoute"]["hazards_avoided"].to_string().contains("flyover shut");
+
+    a.route(json!({})).await;
+    b.route(json!({})).await;
+    let before = a.state().await;
+    assert_eq!(before["liveTraffic"], json!({ "configured": true, "on": false }));
+    assert!(!shut(&before), "{}", before["activeRoute"]);
+
+    let reply = a.post("/api/tool", switch(true)).await;
+    assert_eq!(reply["result"]["route_on_map"]["updated"], true, "{reply}");
+    let (sa, sb) = (a.state().await, b.state().await);
+    assert_eq!(sa["liveTraffic"]["on"], true);
+    assert_eq!(sa["conditions"]["traffic"]["closures"], json!(["flyover shut"]));
+    assert!(shut(&sa), "{}", sa["activeRoute"]);
+    assert_ne!(sa["activeRoute"]["encoded_polyline6"], before["activeRoute"]["encoded_polyline6"]);
+    assert_eq!(sb["liveTraffic"]["on"], false, "only for the visitor who asked");
+    assert!(!shut(&sb));
+
+    a.post("/api/tool", switch(false)).await;
+    let off = a.state().await;
+    assert_eq!(off["liveTraffic"]["on"], false);
+    assert!(off["conditions"]["traffic"].is_null());
+    a.route(json!({})).await;
+    assert!(!shut(&a.state().await));
+
+    let bad = a.post("/api/tool", json!({ "tool": "live_traffic", "args": {} })).await;
     assert_eq!(bad["ok"], false);
 }
 
