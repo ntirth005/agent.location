@@ -221,6 +221,8 @@ export interface MapDownload {
   /** South, west, north, east of the square whose places are downloaded. */
   box: [number, number, number, number];
   problem: string | null;
+  /** Seconds until what is missing is tried again; null when no try is planned. */
+  retry_in_s: number | null;
 }
 
 export interface WorkbenchState {

@@ -1176,7 +1176,8 @@ async fn api_map_places(Session(wb): Session, Query(v): Query<View>) -> Response
 
 /// Downloads again what is missing around the pin.
 async fn api_map_retry(Session(wb): Session) -> Response {
-    wb.osm.forget_incomplete_areas();
+    let pin = wb.pin();
+    wb.osm.ask_again((pin.lat, pin.lon));
     Json(json!({ "ok": true, "mapDownload": wb.prepare_map().await })).into_response()
 }
 

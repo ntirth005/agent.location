@@ -60,6 +60,12 @@ Docker container on Render** (`$PORT`). No TS fallback anywhere. The `rust-only-
   (arrival, departure, opening hours, habits) use the clock at the place (`clock.rs`), never the
   server's: India is built in, elsewhere the weather service gives the exact offset, and until it
   answers the longitude does (give or take an hour).
+- Search box order: a city or town that the name server puts first stays first, even under a longer
+  official name ("Greater London"); then exact names (`is_city_for` in `workbench/places.rs`).
+- An incomplete map is tried again by itself after 1.5, 5 and 15 minutes (`AUTO_RETRY` in
+  `workbench/explore.rs`) until it is complete or the pin moves; the status mark says when.
+- Testing: the public name servers refuse an address that asks too fast (36 cities on two servers at
+  once was too much, 2026-12-26). Space searches out by several seconds.
 - Memory: map answers go through `osm_json.rs`, one element at a time and at most two answers in
   memory across all visitors. Never read them with `.json::<Value>()`: central New York took
   643 MB that way and Render (512 MB) killed the server; now 184 MB.

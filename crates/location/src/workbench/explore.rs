@@ -2,19 +2,25 @@
 //! chat turn returns at once and places near the centre become routable first.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use tracing::warn;
 
 use super::Workbench;
+use super::osm::OsmHydrator;
 use super::places::{Got, area_box};
+use crate::road_source::RoadSource;
 
 /// Tiles (~5.5 km) downloaded on each side of the city centre: 1 gives a ~16 km square.
 const RADIUS_TILES: i32 = 1;
 /// Failed downloads in a row after which the servers count as down.
 const SERVERS_DOWN: usize = 2;
 const RETRY_PAUSE: Duration = Duration::from_secs(30);
+/// Waits before an incomplete map is tried again by itself.
+const AUTO_RETRY: [Duration; 3] =
+    [Duration::from_secs(90), Duration::from_secs(5 * 60), Duration::from_secs(15 * 60)];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Places {
@@ -37,6 +43,8 @@ pub struct MapDownload {
     failed: usize,
     total: usize,
     problem: Option<&'static str>,
+    /// When what is missing is tried again.
+    next_try: Option<Instant>,
 }
 
 impl MapDownload {
@@ -71,6 +79,7 @@ impl MapDownload {
             "road_areas_total": self.total,
             "box": area_box(self.at),
             "problem": self.problem,
+            "retry_in_s": self.next_try.map(|t| t.saturating_duration_since(Instant::now()).as_secs()),
         })
     }
 }
@@ -140,6 +149,7 @@ impl Workbench {
             failed: 0,
             total: tiles.len(),
             problem: None,
+            next_try: None,
         };
         let full = super::server::storage_is_low(&self.engine.config().runtime.db_path);
         if full && download.running() {
@@ -157,93 +167,154 @@ impl Workbench {
             }
             g.map_download = Some(download);
         }
-        if !running {
+        if full || report["status"] == "ready" {
             return report;
         }
 
-        let (roads, state, osm) =
-            (Arc::clone(&self.roads), Arc::clone(&self.state), Arc::clone(&self.osm));
-        let gate = Arc::clone(&self.download_gate);
+        let job = Job {
+            id,
+            at,
+            roads: Arc::clone(&self.roads),
+            state: Arc::clone(&self.state),
+            osm: Arc::clone(&self.osm),
+            gate: Arc::clone(&self.download_gate),
+        };
         tokio::spawn(async move {
-            // One download at a time keeps us within the public map servers' usage limits.
-            let Ok(mut permit) = Arc::clone(&gate).acquire_owned().await else { return };
-            if known.is_none() {
-                if !state.update_map(id, |d| d.places = Places::Downloading) {
-                    return;
-                }
-                let got = osm.load_places(at).await;
-                let stored = osm.stored_around(at).await.len();
-                let shown = osm.list_pois(160, Some(at)).await;
-                let still_here = state.update_map(id, |d| {
-                    d.places = Places::Done(got);
-                    d.places_stored = stored;
-                });
-                if !still_here {
-                    return;
-                }
-                state.lock().map_pois = shown;
-            }
-            // Another visitor may have downloaded some of these roads while this one waited.
-            let tiles = roads.missing_area_tiles(at, RADIUS_TILES).await.unwrap_or(tiles);
-            if !state.update_map(id, |d| d.total = tiles.len()) {
+            if running && !job.run(known.is_none()).await {
                 return;
             }
-            // Public map servers fail often but briefly, so failed tiles get a later second pass.
-            let mut retry = Vec::new();
-            let mut failures_in_a_row = 0;
-            for tile in tiles {
-                if failures_in_a_row >= SERVERS_DOWN {
-                    retry.push(tile);
-                    continue;
-                }
-                match roads.download_tile(tile).await {
-                    Ok(_) => {
-                        failures_in_a_row = 0;
-                        if !state.update_map(id, |d| d.done += 1) {
-                            return;
-                        }
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "map tile download failed; will retry at the end");
-                        failures_in_a_row += 1;
-                        retry.push(tile);
-                    }
-                }
-            }
-            if failures_in_a_row >= SERVERS_DOWN {
-                // Say so now; the visitor can retry.
-                state.update_map(id, |d| d.failed = d.total - d.done);
-                return;
-            }
-            if !retry.is_empty() {
-                drop(permit); // others may download during the pause
-                let resume = tokio::time::Instant::now() + RETRY_PAUSE;
-                while tokio::time::Instant::now() < resume {
-                    // A moved pin needs its own map now, so do not keep it waiting.
-                    if !state.update_map(id, |_| ()) {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                let Ok(again) = gate.acquire_owned().await else { return };
-                permit = again;
-            }
-            for tile in retry {
-                let result = roads.download_tile(tile).await;
-                if let Err(err) = &result {
-                    warn!(error = %err, "map tile download failed");
-                }
-                let counted = state.update_map(id, |d| match result {
-                    Ok(_) => d.done += 1,
-                    Err(_) => d.failed += 1,
-                });
-                if !counted {
+            for wait in AUTO_RETRY {
+                if !job.wait_to_retry(wait).await || !job.run_again().await {
                     return;
                 }
             }
-            drop(permit);
         });
         report
+    }
+}
+
+/// The download for one pin. Its steps return `false` once the pin has moved on.
+struct Job {
+    id: uuid::Uuid,
+    at: (f64, f64),
+    roads: Arc<RoadSource>,
+    state: Arc<super::WorkbenchState>,
+    osm: Arc<OsmHydrator>,
+    gate: Arc<Semaphore>,
+}
+
+impl Job {
+    fn update(&self, change: impl FnOnce(&mut MapDownload)) -> bool {
+        self.state.update_map(self.id, change)
+    }
+
+    async fn pause(&self, wait: Duration) -> bool {
+        let resume = Instant::now() + wait;
+        while Instant::now() < resume {
+            // A moved pin needs its own map now, so do not keep it waiting.
+            if !self.update(|_| ()) {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        true
+    }
+
+    /// `false` also when nothing is missing, or when the visitor's session is gone.
+    async fn wait_to_retry(&self, wait: Duration) -> bool {
+        let mut incomplete = false;
+        self.update(|d| {
+            incomplete = d.status() != "ready";
+            d.next_try = incomplete.then(|| Instant::now() + wait);
+        });
+        incomplete && self.pause(wait).await && Arc::strong_count(&self.state) > 1
+    }
+
+    async fn run_again(&self) -> bool {
+        self.osm.ask_again(self.at);
+        let places_missing = self.osm.area_known(self.at).is_none();
+        let still_here = self.update(|d| {
+            d.next_try = None;
+            (d.done, d.failed) = (0, 0);
+            if places_missing {
+                d.places = Places::Waiting;
+            }
+        });
+        still_here && self.run(places_missing).await
+    }
+
+    async fn run(&self, places_missing: bool) -> bool {
+        // One download at a time keeps us within the public map servers' usage limits.
+        let Ok(mut permit) = Arc::clone(&self.gate).acquire_owned().await else { return false };
+        if places_missing {
+            if !self.update(|d| d.places = Places::Downloading) {
+                return false;
+            }
+            let got = self.osm.load_places(self.at).await;
+            let stored = self.osm.stored_around(self.at).await.len();
+            let shown = self.osm.list_pois(160, Some(self.at)).await;
+            let still_here = self.update(|d| {
+                d.places = Places::Done(got);
+                d.places_stored = stored;
+            });
+            if !still_here {
+                return false;
+            }
+            self.state.lock().map_pois = shown;
+        }
+        // Another visitor may have downloaded some of these roads while this one waited.
+        let tiles = self.roads.missing_area_tiles(self.at, RADIUS_TILES).await.unwrap_or_default();
+        if !self.update(|d| d.total = tiles.len()) {
+            return false;
+        }
+        // Public map servers fail often but briefly, so failed tiles get a later second pass.
+        let mut retry = Vec::new();
+        let mut failures_in_a_row = 0;
+        for tile in tiles {
+            if failures_in_a_row >= SERVERS_DOWN {
+                break;
+            }
+            match self.roads.download_tile(tile).await {
+                Ok(_) => {
+                    failures_in_a_row = 0;
+                    if !self.update(|d| d.done += 1) {
+                        return false;
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "map tile download failed; will retry at the end");
+                    failures_in_a_row += 1;
+                    retry.push(tile);
+                }
+            }
+        }
+        if failures_in_a_row >= SERVERS_DOWN {
+            // Say so now; it is tried again in a few minutes.
+            return self.update(|d| d.failed = d.total - d.done);
+        }
+        if !retry.is_empty() {
+            drop(permit); // others may download during the pause
+            if !self.pause(RETRY_PAUSE).await {
+                return false;
+            }
+            let Ok(again) = Arc::clone(&self.gate).acquire_owned().await else { return false };
+            permit = again;
+        }
+        for tile in retry {
+            let result = self.roads.download_tile(tile).await;
+            if let Err(err) = &result {
+                warn!(error = %err, "map tile download failed");
+            }
+            let counted = self.update(|d| match result {
+                Ok(_) => d.done += 1,
+                Err(_) => d.failed += 1,
+            });
+            if !counted {
+                return false;
+            }
+        }
+        drop(permit);
+        true
     }
 }
 
@@ -263,6 +334,7 @@ mod tests {
             failed: 0,
             total: 2,
             problem: None,
+            next_try: None,
         };
         assert_eq!(d.status(), "downloading");
         d.places = Places::Done(Got::All);

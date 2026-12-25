@@ -38,15 +38,23 @@ pub(super) struct Area {
     at: (f64, f64),
     asked: Instant,
     got: Got,
+    /// Incomplete, and to be asked for again whenever the next download comes.
+    ask_again: bool,
 }
 
-/// How much of the area around a pin is stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How much of the area around a pin is stored, from least to most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Got {
-    All,
+    Nothing,
     /// The main server did not answer; only the middle came from the slower one.
     Middle,
-    Nothing,
+    All,
+}
+
+impl Area {
+    fn is_near(&self, at: (f64, f64)) -> bool {
+        haversine_m(self.at.0, self.at.1, at.0, at.1) < SAME_AREA_M
+    }
 }
 
 impl OsmHydrator {
@@ -66,19 +74,28 @@ impl OsmHydrator {
     /// What an earlier download around here brought, if there was one lately.
     pub(super) fn area_known(&self, at: (f64, f64)) -> Option<Got> {
         let mut areas = self.areas.lock().unwrap_or_else(|e| e.into_inner());
-        areas.retain(|a| a.asked.elapsed() < if a.got == Got::All { KEEP } else { RETRY_AFTER });
-        let here = |a: &&Area| haversine_m(a.at.0, a.at.1, at.0, at.1) < SAME_AREA_M;
-        areas.iter().find(here).map(|a| a.got)
+        areas.retain(|a| a.asked.elapsed() < KEEP);
+        let settled =
+            |a: &&Area| a.got == Got::All || (!a.ask_again && a.asked.elapsed() < RETRY_AFTER);
+        areas.iter().filter(|a| a.is_near(at)).filter(settled).map(|a| a.got).max()
+    }
+
+    /// The best an earlier download brought, however long ago it was.
+    fn stored_before(&self, at: (f64, f64)) -> Got {
+        let areas = self.areas.lock().unwrap_or_else(|e| e.into_inner());
+        areas.iter().filter(|a| a.is_near(at)).map(|a| a.got).max().unwrap_or(Got::Nothing)
     }
 
     fn note_area(&self, at: (f64, f64), got: Got) {
         let mut areas = self.areas.lock().unwrap_or_else(|e| e.into_inner());
-        areas.push(Area { at, asked: Instant::now(), got });
+        areas.retain(|a| a.got == Got::All || !a.is_near(at));
+        areas.push(Area { at, asked: Instant::now(), got, ask_again: false });
     }
 
-    /// Lets incomplete areas be downloaded again at once.
-    pub(super) fn forget_incomplete_areas(&self) {
-        self.areas.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| a.got == Got::All);
+    /// Lets an incomplete area be downloaded again at once.
+    pub(super) fn ask_again(&self, at: (f64, f64)) {
+        let mut areas = self.areas.lock().unwrap_or_else(|e| e.into_inner());
+        areas.iter_mut().filter(|a| a.is_near(at)).for_each(|a| a.ask_again = true);
     }
 
     /// The built-in map needs no download around its own start.
@@ -128,6 +145,8 @@ impl OsmHydrator {
         }
         let (mut places, got) = match places {
             Some(p) => (p, Got::All),
+            // The slower server's part is stored already.
+            None if self.stored_before(at) == Got::Middle => (Vec::new(), Got::Middle),
             None => match self.places_from_osm_api(at).await {
                 p if p.is_empty() => (p, Got::Nothing),
                 p => (p, Got::Middle),
@@ -210,8 +229,8 @@ impl OsmHydrator {
         out
     }
 
-    /// Places anywhere for the search box, best name first, then the ones stored around the pin
-    /// before the rest. `None`: nothing stored and no name server answered.
+    /// Places anywhere for the search box: a city the name server puts first, then the best names,
+    /// those stored around the pin before the rest. `None`: nothing stored and no name server answered.
     pub async fn search_places(&self, q: &str, pin: (f64, f64)) -> Option<Vec<Value>> {
         const SHOWN: usize = 8;
         let place = |name: &str, detail: &str, lat: f64, lon: f64| {
@@ -241,14 +260,18 @@ impl OsmHydrator {
         if online.is_none() && found.is_empty() {
             return None;
         }
-        for row in online.unwrap_or_default() {
+        let online = online.unwrap_or_default();
+        let city = online.first().is_some_and(|row| is_city_for(row, q)).then_some(found.len());
+        for row in online {
             if let (Some(lat), Some(lon)) = (hit_f64(&row, "lat"), hit_f64(&row, "lon")) {
                 let full = hit_str(&row, "display_name").unwrap_or("");
                 found.push(place(&hit_name(&row, q), full, lat, lon));
             }
         }
         // Stable, so equally good names keep the order above.
+        let city = city.filter(|&i| i < found.len()).map(|i| found.remove(i));
         found.sort_by_key(|p| name_rank(text(p, "name"), q));
+        found.splice(0..0, city);
         let mut kept: Vec<Value> = Vec::new();
         for p in found {
             let at = |v: &Value| (v["lat"].as_f64().unwrap_or(0.0), v["lon"].as_f64().unwrap_or(0.0));
@@ -376,6 +399,21 @@ fn photon_row(feature: &Value) -> Option<Value> {
     }))
 }
 
+/// Whether a name server's answer is the city, town or region that was typed. Its official name may
+/// be longer ("Greater London"), so an exact name elsewhere must not push it down.
+fn is_city_for(row: &Value, q: &str) -> bool {
+    if !matches!(text(row, "category"), "place" | "boundary") {
+        return false;
+    }
+    let kind = hit_str(row, "addresstype").unwrap_or(text(row, "type"));
+    let typed = q.split(',').next().unwrap_or(q);
+    match name_rank(&hit_name(row, ""), typed) {
+        0 => !matches!(kind, "hamlet" | "isolated_dwelling" | "farm" | "locality" | "plot" | "house"),
+        1 => matches!(kind, "city" | "town" | "municipality" | "state" | "country"),
+        _ => false,
+    }
+}
+
 /// The table wraps some values in quotes and doubles the quotes inside them.
 fn unquoted(cell: &str) -> String {
     match cell.strip_prefix('"').and_then(|c| c.strip_suffix('"')) {
@@ -444,6 +482,19 @@ mod tests {
         assert_eq!(got[2].name, "Joe \"Big\" Pizza");
         assert_eq!(got[0].name, "渋谷駅 (Shibuya Station)");
         assert_eq!((got[1].osm_id.as_str(), got[1].category.as_str()), ("way:8", "shop"));
+    }
+
+    #[test]
+    fn a_city_under_its_official_name_still_counts() {
+        let row = |name: &str, category: &str, kind: &str| {
+            json!({ "name": name, "category": category, "type": "administrative", "addresstype": kind })
+        };
+        assert!(is_city_for(&row("Greater London", "boundary", "city"), "London"));
+        assert!(is_city_for(&row("Paris", "boundary", "town"), "Paris, Texas"));
+        assert!(!is_city_for(&row("Apollo Pharmacy", "amenity", "amenity"), "Apollo Pharmacy"));
+        assert!(!is_city_for(&row("Central Village", "place", "village"), "Central"));
+        // The second name server has no address type.
+        assert!(is_city_for(&json!({ "name": "London", "category": "place", "type": "city" }), "London"));
     }
 
     #[test]

@@ -19,7 +19,13 @@ function missing(map: MapDownload): string {
     parts.push(`${map.road_areas_failed} of ${map.road_areas_total} road areas did not download`);
   }
   const text = parts.join('; ');
-  return text.charAt(0).toUpperCase() + text.slice(1);
+  const again =
+    map.retry_in_s === null
+      ? ''
+      : map.retry_in_s < 60
+        ? '. Trying again in under a minute'
+        : `. Trying again in about ${Math.round(map.retry_in_s / 60)} min`;
+  return text.charAt(0).toUpperCase() + text.slice(1) + again;
 }
 
 /** Whether the places and roads around the pin are all downloaded, so searching can start. */
