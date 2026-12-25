@@ -151,3 +151,20 @@ docker run --rm -m 512m -p 8765:8765 -e PORT=8765 --env-file .env locationd
   this.
 - Backup of uncommitted edits in the deleted `server.ts`/`uds_host.ts`:
   `/media/ntirth005/Windows1/Users/ntirt/agent-location-build/deleted-node-backend.patch`
+
+## Live test results (2026-12-26, version 4fc9fc6)
+
+One city at a time on the Render site, without Gemini.
+
+- Search box: 27 of 27 cities correct. Shops by exact name: 36 of 36 (four in each city below).
+- **Open problem: no roads, so no routes**, in Paris, Tokyo, London, Dubai, Singapore, Sydney,
+  Nairobi, São Paulo and Berlin (0 road areas downloaded in each). All nine ended "partly
+  downloaded", with places from the area nearest the pin only. The first automatic retry brought
+  no roads; the 5 and 15 minute ones were not waited for.
+- The cause is not confirmed. The main map servers may refuse Render, perhaps partly because of
+  that day's heavy testing. The backup rejects very dense blocks (seen for central New York), but
+  that hardly explains all nine. Start with Render's logs: `Overpass road query failed` and
+  `map tile download failed`.
+- Routes did work live in Jabalpur and New York earlier that night, and in Lucknow, whose map later
+  became complete ("Map ready": 700 places, 9 of 9 road areas).
+- Memory: no restart during the test, with about 38,000 places stored.
