@@ -10,6 +10,7 @@ pub mod geofence;
 pub mod http_api;
 pub mod memory;
 pub mod navigation;
+pub mod osm_json;
 pub mod ports;
 pub mod radar;
 pub mod road_source;

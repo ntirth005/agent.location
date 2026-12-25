@@ -60,6 +60,9 @@ Docker container on Render** (`$PORT`). No TS fallback anywhere. The `rust-only-
   (arrival, departure, opening hours, habits) use the clock at the place (`clock.rs`), never the
   server's: India is built in, elsewhere the weather service gives the exact offset, and until it
   answers the longitude does (give or take an hour).
+- Memory: map answers go through `osm_json.rs`, one element at a time and at most two answers in
+  memory across all visitors. Never read them with `.json::<Value>()`: central New York took
+  643 MB that way and Render (512 MB) killed the server; now 184 MB.
 - Map status on the page (`ui/components/MapStatus.tsx`, `mapDownload` in `/api/state`,
   `workbench/explore.rs`): "Map ready" only when all places and roads around the pin are stored,
   else progress, or what is missing with a Retry button (`POST /api/map/retry`). The map shows all

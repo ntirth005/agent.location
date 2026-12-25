@@ -6,7 +6,7 @@
 //! every ~5 km tile touching the route corridor has been fetched from the Overpass API and
 //! upserted into SQLite. Tiles already fetched are never requested twice.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ use tracing::{debug, info, warn};
 
 use crate::executor::normalize::{extract_highway_ref, normalize_road_name};
 use crate::memory::{MemoryStore, lat_lon_to_h3_i64};
+use crate::osm_json::{Element, read_elements};
 use crate::ports::EngineError;
 use crate::types::{OsmRoad, haversine_m};
 use crate::valhalla::encode_polyline6;
@@ -438,8 +439,7 @@ impl RoadSource {
         let mut empty_answers = 0;
         for endpoint in &self.endpoints {
             match self.overpass_query(endpoint, &query).await {
-                Ok(body) => {
-                    let roads = parse_overpass_roads(&body);
+                Ok(roads) => {
                     if !roads.is_empty() {
                         return Ok(roads);
                     }
@@ -488,7 +488,7 @@ impl RoadSource {
         }
 
         let total_tiles = boxes.len();
-        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
         let mut set = tokio::task::JoinSet::new();
         for (s, w, n, e) in boxes {
             let http = self.http.clone();
@@ -505,8 +505,9 @@ impl RoadSource {
                 if !resp.status().is_success() {
                     return Some(Err(format!("HTTP {}", resp.status())));
                 }
-                let body: Value = resp.json().await.ok()?;
-                Some(Ok(parse_osm_api_roads(&body)))
+                let mut found = ApiRoads::default();
+                let read = read_elements(resp, |el| found.add(&el)).await;
+                Some(read.map(|()| found.roads).map_err(|e| e.to_string()))
             });
         }
 
@@ -531,7 +532,7 @@ impl RoadSource {
         Ok(roads)
     }
 
-    async fn overpass_query(&self, endpoint: &str, query: &str) -> Result<Value> {
+    async fn overpass_query(&self, endpoint: &str, query: &str) -> Result<Vec<OsmRoad>> {
         let resp = self
             .http
             .post(endpoint)
@@ -543,72 +544,34 @@ impl RoadSource {
         if !status.is_success() {
             anyhow::bail!("HTTP {status}");
         }
-        let body: Value = resp.json().await.context("invalid JSON")?;
-        // Overpass reports query timeouts and overload as `remark` on an HTTP 200.
-        if let Some(remark) = body.get("remark").and_then(Value::as_str)
-            && remark.contains("error")
-        {
-            anyhow::bail!("{remark}");
-        }
+        let mut roads = Vec::new();
+        read_elements(resp, |el| roads.extend(road_from_overpass(&el))).await?;
         debug!(endpoint = %endpoint, "Overpass responded");
-        Ok(body)
+        Ok(roads)
     }
 }
 
-/// Parses an Overpass `out tags geom;` JSON response into road records.
-pub fn parse_overpass_roads(body: &Value) -> Vec<OsmRoad> {
-    let Some(elements) = body.get("elements").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let empty = serde_json::Map::new();
-    elements
-        .iter()
-        .filter(|el| el.get("type").and_then(Value::as_str) == Some("way"))
-        .filter_map(|el| {
-            let id = el.get("id").and_then(Value::as_i64)?;
-            let tags = el.get("tags").and_then(Value::as_object).unwrap_or(&empty);
-            let pts: Vec<(f64, f64)> = el
-                .get("geometry")
-                .and_then(Value::as_array)?
-                .iter()
-                .filter_map(|p| Some((p.get("lat")?.as_f64()?, p.get("lon")?.as_f64()?)))
-                .collect();
-            road_from_osm_way(id, tags, &pts)
-        })
-        .collect()
+/// A way from an Overpass `out tags geom;` answer.
+fn road_from_overpass(el: &Element) -> Option<OsmRoad> {
+    let pts: Vec<(f64, f64)> = el.geometry.iter().flatten().map(|p| (p.lat, p.lon)).collect();
+    if el.kind == "way" { road_from_osm_way(el.id, &el.tags, &pts) } else { None }
 }
 
-/// Parses an OSM API v0.6 `map.json` response (nodes + ways) into road records.
-pub fn parse_osm_api_roads(body: &Value) -> Vec<OsmRoad> {
-    let Some(elements) = body.get("elements").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut nodes: std::collections::HashMap<i64, (f64, f64)> = std::collections::HashMap::new();
-    for el in elements {
-        if el.get("type").and_then(Value::as_str) == Some("node")
-            && let (Some(id), Some(lat), Some(lon)) = (
-                el.get("id").and_then(Value::as_i64),
-                el.get("lat").and_then(Value::as_f64),
-                el.get("lon").and_then(Value::as_f64),
-            )
-        {
-            nodes.insert(id, (lat, lon));
+/// Collects roads from an OSM API `map.json` answer, which lists all nodes before the ways.
+#[derive(Default)]
+struct ApiRoads {
+    nodes: HashMap<i64, (f64, f64)>,
+    roads: Vec<OsmRoad>,
+}
+
+impl ApiRoads {
+    fn add(&mut self, el: &Element) {
+        if let ("node", Some(lat), Some(lon)) = (el.kind.as_str(), el.lat, el.lon) {
+            self.nodes.insert(el.id, (lat, lon));
+        } else if el.kind == "way" && el.tags.contains_key("highway") {
+            let pts: Vec<(f64, f64)> =
+                el.nodes.iter().filter_map(|n| self.nodes.get(n).copied()).collect();
+            self.roads.extend(road_from_osm_way(el.id, &el.tags, &pts));
         }
     }
-    let empty = serde_json::Map::new();
-    elements
-        .iter()
-        .filter(|el| el.get("type").and_then(Value::as_str) == Some("way"))
-        .filter_map(|el| {
-            let id = el.get("id").and_then(Value::as_i64)?;
-            let tags = el.get("tags").and_then(Value::as_object).unwrap_or(&empty);
-            let pts: Vec<(f64, f64)> = el
-                .get("nodes")
-                .and_then(Value::as_array)?
-                .iter()
-                .filter_map(|n| nodes.get(&n.as_i64()?).copied())
-                .collect();
-            road_from_osm_way(id, tags, &pts)
-        })
-        .collect()
 }

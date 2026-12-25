@@ -16,6 +16,7 @@ use crate::executor::normalize::{
     split_via_chain,
 };
 use crate::memory::{MemoryStore, lat_lon_to_h3_i64};
+use crate::osm_json::Element;
 use crate::ports::EngineError;
 use crate::road_source::{
     OSM_USER_AGENT, RoadBuildOpts, build_road_record, road_from_osm_way,
@@ -68,6 +69,103 @@ pub(super) struct OsmBox {
     junctions: Vec<MapPoi>,
 }
 
+/// Collects a box from a `map.json` answer, which lists all nodes before the ways.
+#[derive(Default)]
+struct BoxReader {
+    node_coords: std::collections::HashMap<i64, (f64, f64)>,
+    out: OsmBox,
+}
+
+impl BoxReader {
+    fn add(&mut self, el: Element) {
+        match (el.kind.as_str(), el.lat, el.lon) {
+            ("node", Some(lat), Some(lon)) => self.add_node(el.id, lat, lon, el.tags),
+            ("way", ..) => self.add_way(el.id, &el.nodes, el.tags),
+            _ => {}
+        }
+    }
+
+    fn add_node(&mut self, id: i64, nlat: f64, nlon: f64, tags: Map<String, Value>) {
+        self.node_coords.insert(id, (nlat, nlon));
+        let Some(name) = str_tag(&tags, "name").map(ToString::to_string) else {
+            return;
+        };
+        self.out.pois.push(MapPoi {
+            osm_id: format!("node:{id}"),
+            name: super::places::shown_name(&tags).unwrap_or_else(|| name.clone()),
+            category: normalize_osm_category(&tags).unwrap_or("landmark").to_string(),
+            lat: nlat,
+            lon: nlon,
+            tags: tags.clone(),
+        });
+        let hw = str_tag(&tags, "highway");
+        if tags.contains_key("junction")
+            || matches!(hw, Some("mini_roundabout" | "traffic_signals"))
+            || is_junction_query(&name)
+        {
+            self.out.junctions.push(MapPoi {
+                osm_id: format!("node:{id}"),
+                name,
+                category: "junction".to_string(),
+                lat: nlat,
+                lon: nlon,
+                tags,
+            });
+        }
+    }
+
+    fn add_way(&mut self, id: i64, nodes: &[i64], tags: Map<String, Value>) {
+        let coords: Vec<(f64, f64)> =
+            nodes.iter().filter_map(|n| self.node_coords.get(n).copied()).collect();
+
+        if tags.contains_key("highway") && coords.len() >= 2 {
+            if let Some(rec) = road_from_osm_way(id, &tags, &coords) {
+                self.out.roads.push(rec);
+            }
+        }
+
+        if nodes.len() < 3 || coords.len() < 3 {
+            return;
+        }
+
+        if let Some(btype) = str_tag(&tags, "building") {
+            let address = ["addr:housenumber", "addr:street", "addr:city"]
+                .iter()
+                .filter_map(|k| str_tag(&tags, k))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.out.buildings.push(BuildingFootprint {
+                osm_id: format!("way:{id}"),
+                name: str_tag(&tags, "name")
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        if btype == "yes" { "Building".into() } else { btype.to_string() }
+                    }),
+                building_type: btype.to_string(),
+                levels: str_tag(&tags, "building:levels").map(ToString::to_string),
+                address: (!address.is_empty()).then_some(address),
+                coordinates: coords.iter().map(|&(a, b)| [a, b]).collect(),
+            });
+        }
+
+        if let Some(name) = str_tag(&tags, "name")
+            && ["building", "amenity", "shop", "leisure", "tourism"]
+                .iter()
+                .any(|k| tags.contains_key(*k))
+        {
+            let n = coords.len() as f64;
+            self.out.pois.push(MapPoi {
+                osm_id: format!("way:{id}"),
+                name: super::places::shown_name(&tags).unwrap_or_else(|| name.to_string()),
+                category: normalize_osm_category(&tags).unwrap_or("landmark").to_string(),
+                lat: coords.iter().map(|c| c.0).sum::<f64>() / n,
+                lon: coords.iter().map(|c| c.1).sum::<f64>() / n,
+                tags,
+            });
+        }
+    }
+}
+
 pub struct OsmHydrator {
     pub(super) http: reqwest::Client,
     memory: MemoryStore,
@@ -104,10 +202,6 @@ fn str_tag<'a>(tags: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-}
-
-fn tags_to_map(v: Option<&Value>) -> Map<String, Value> {
-    v.and_then(Value::as_object).cloned().unwrap_or_default()
 }
 
 pub(super) fn normalize_osm_category(tags: &Map<String, Value>) -> Option<&'static str> {
@@ -882,8 +976,8 @@ impl OsmHydrator {
             .timeout(Duration::from_secs(10))
             .send()
             .await;
-        let data: Value = match res {
-            Ok(r) if r.status().is_success() => r.json().await.ok()?,
+        let resp = match res {
+            Ok(r) if r.status().is_success() => r,
             Ok(r) => {
                 debug!(status = %r.status(), "OSM map API returned non-success");
                 return None;
@@ -893,116 +987,12 @@ impl OsmHydrator {
                 return None;
             }
         };
-        let elements = data.get("elements")?.as_array()?;
-
-        let mut out = OsmBox::default();
-        let mut node_coords: std::collections::HashMap<i64, (f64, f64)> =
-            std::collections::HashMap::new();
-
-        for el in elements {
-            if el.get("type").and_then(Value::as_str) != Some("node") {
-                continue;
-            }
-            let (Some(id), Some(nlat), Some(nlon)) = (
-                el.get("id").and_then(Value::as_i64),
-                el.get("lat").and_then(Value::as_f64),
-                el.get("lon").and_then(Value::as_f64),
-            ) else {
-                continue;
-            };
-            node_coords.insert(id, (nlat, nlon));
-            let tags = tags_to_map(el.get("tags"));
-            let Some(name) = str_tag(&tags, "name").map(ToString::to_string) else {
-                continue;
-            };
-            out.pois.push(MapPoi {
-                osm_id: format!("node:{id}"),
-                name: super::places::shown_name(&tags).unwrap_or_else(|| name.clone()),
-                category: normalize_osm_category(&tags).unwrap_or("landmark").to_string(),
-                lat: nlat,
-                lon: nlon,
-                tags: tags.clone(),
-            });
-            let hw = str_tag(&tags, "highway");
-            if tags.contains_key("junction")
-                || matches!(hw, Some("mini_roundabout" | "traffic_signals"))
-                || is_junction_query(&name)
-            {
-                out.junctions.push(MapPoi {
-                    osm_id: format!("node:{id}"),
-                    name,
-                    category: "junction".to_string(),
-                    lat: nlat,
-                    lon: nlon,
-                    tags,
-                });
-            }
+        let mut found = BoxReader::default();
+        if let Err(err) = crate::osm_json::read_elements(resp, |el| found.add(el)).await {
+            debug!(error = %err, "OSM map API answer unreadable");
+            return None;
         }
-
-        for el in elements {
-            if el.get("type").and_then(Value::as_str) != Some("way") {
-                continue;
-            }
-            let Some(id) = el.get("id").and_then(Value::as_i64) else {
-                continue;
-            };
-            let Some(node_ids) = el.get("nodes").and_then(Value::as_array) else {
-                continue;
-            };
-            let tags = tags_to_map(el.get("tags"));
-            let coords: Vec<(f64, f64)> = node_ids
-                .iter()
-                .filter_map(Value::as_i64)
-                .filter_map(|n| node_coords.get(&n).copied())
-                .collect();
-
-            if tags.contains_key("highway") && coords.len() >= 2 {
-                if let Some(rec) = road_from_osm_way(id, &tags, &coords) {
-                    out.roads.push(rec);
-                }
-            }
-
-            if node_ids.len() < 3 || coords.len() < 3 {
-                continue;
-            }
-
-            if let Some(btype) = str_tag(&tags, "building") {
-                let address = ["addr:housenumber", "addr:street", "addr:city"]
-                    .iter()
-                    .filter_map(|k| str_tag(&tags, k))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                out.buildings.push(BuildingFootprint {
-                    osm_id: format!("way:{id}"),
-                    name: str_tag(&tags, "name")
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| {
-                            if btype == "yes" { "Building".into() } else { btype.to_string() }
-                        }),
-                    building_type: btype.to_string(),
-                    levels: str_tag(&tags, "building:levels").map(ToString::to_string),
-                    address: (!address.is_empty()).then_some(address),
-                    coordinates: coords.iter().map(|&(a, b)| [a, b]).collect(),
-                });
-            }
-
-            if let Some(name) = str_tag(&tags, "name")
-                && ["building", "amenity", "shop", "leisure", "tourism"]
-                    .iter()
-                    .any(|k| tags.contains_key(*k))
-            {
-                let n = coords.len() as f64;
-                out.pois.push(MapPoi {
-                    osm_id: format!("way:{id}"),
-                    name: super::places::shown_name(&tags).unwrap_or_else(|| name.to_string()),
-                    category: normalize_osm_category(&tags).unwrap_or("landmark").to_string(),
-                    lat: coords.iter().map(|c| c.0).sum::<f64>() / n,
-                    lon: coords.iter().map(|c| c.1).sum::<f64>() / n,
-                    tags,
-                });
-            }
-        }
-        Some(out)
+        Some(found.out)
     }
 
     /// Ingests named/ref-tagged roads and junction POIs found in a small OSM box.
