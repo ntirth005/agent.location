@@ -4,6 +4,7 @@ use anyhow::Result;
 use h3o::{LatLng, Resolution};
 use rusqlite::{OptionalExtension, params, params_from_iter};
 
+use crate::executor::normalize::name_rank;
 use crate::ports::EngineError;
 use crate::types::{OsmPoi, haversine_m};
 
@@ -182,6 +183,24 @@ impl MemoryStore {
         .await
     }
 
+    pub async fn poi_ids_in_box(
+        &self,
+        min_lat: f64,
+        max_lat: f64,
+        min_lon: f64,
+        max_lon: f64,
+    ) -> Result<HashSet<String>, EngineError> {
+        self.read_async(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT osm_id FROM osm_pois
+                 WHERE lat BETWEEN ?1 AND ?2 AND lon BETWEEN ?3 AND ?4",
+            )?;
+            let rows = stmt.query_map(params![min_lat, max_lat, min_lon, max_lon], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
     /// Full-text substring/token search over `osm_pois_fts`, optionally filtered by category
     /// and proximity-sorted around `bias` `(lat, lon)`. Automatically relaxes multi-word AND
     /// queries to core-token OR queries and trigram FTS5 queries for typo/substring matching.
@@ -199,6 +218,7 @@ impl MemoryStore {
         }
         let relaxed_expr = build_relaxed_fts5_or_query(query);
         let lim = limit.clamp(1, 50) as i64;
+        let wanted = query.to_string();
         self.read_async(move |conn| {
             let run_fts = |expr: &str, cat: Option<&str>| -> rusqlite::Result<Vec<OsmPoi>> {
                 if expr.is_empty() {
@@ -288,11 +308,38 @@ impl MemoryStore {
             }
 
             if let Some((b_lat, b_lon)) = bias {
-                out.sort_by(|a, b| {
+                // A chain has more branches in the world than the limit above lets through, so the
+                // ones around here are asked for by themselves.
+                if !fts_expr.is_empty() && out.len() as i64 >= lim * 4 {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT p.osm_id, p.name, p.category, p.raw_tags_json, p.lat, p.lon, p.h3_res9, p.h3_res10
+                         FROM osm_pois_fts f
+                         JOIN osm_pois p ON p.rowid = f.rowid
+                         WHERE osm_pois_fts MATCH ?1
+                           AND p.lat BETWEEN ?2 - 0.5 AND ?2 + 0.5
+                           AND p.lon BETWEEN ?3 - 0.6 AND ?3 + 0.6
+                           AND (?5 IS NULL OR p.category = ?5)
+                         ORDER BY bm25(osm_pois_fts)
+                         LIMIT ?4",
+                    )?;
+                    let near = stmt
+                        .query_map(params![fts_expr, b_lat, b_lon, lim * 4, category], map_poi_row)?;
+                    for row in near {
+                        out.push(row?);
+                    }
+                    let mut seen = HashSet::new();
+                    out.retain(|p| seen.insert(p.osm_id.clone()));
+                }
+                // The exact name first, so nearer half-matches cannot push it past the limit.
+                out.sort_by_cached_key(|p| name_rank(&p.name, &wanted) != 0);
+                let exact = out.iter().take_while(|p| name_rank(&p.name, &wanted) == 0).count();
+                let by_distance = |a: &OsmPoi, b: &OsmPoi| {
                     let da = haversine_m(b_lat, b_lon, a.lat, a.lon);
                     let db = haversine_m(b_lat, b_lon, b.lat, b.lon);
                     da.total_cmp(&db)
-                });
+                };
+                out[..exact].sort_by(by_distance);
+                out[exact..].sort_by(by_distance);
             }
             out.truncate(lim as usize);
             Ok(out)

@@ -209,6 +209,20 @@ export interface Conditions {
   } | null;
 }
 
+/** What is stored of the map around the pin, and what is still on its way. */
+export interface MapDownload {
+  place: string;
+  status: 'downloading' | 'ready' | 'partly_ready' | 'failed';
+  places: 'waiting' | 'downloading' | 'ready' | 'partly_ready' | 'failed';
+  places_stored: number;
+  road_areas_downloaded: number;
+  road_areas_failed: number;
+  road_areas_total: number;
+  /** South, west, north, east of the square whose places are downloaded. */
+  box: [number, number, number, number];
+  problem: string | null;
+}
+
 export interface WorkbenchState {
   runtime: {
     locationSock: string;
@@ -232,6 +246,7 @@ export interface WorkbenchState {
   watches: ActiveWatch[];
   currentPin: { lat: number; lon: number; label: string };
   mapPois: MapPoi[];
+  mapDownload: MapDownload | null;
   mapBuildings: BuildingFootprint[];
   lastOsmNote: string;
   wireLog: WireFrame[];

@@ -413,6 +413,7 @@ export function App() {
                   snapshot={state.snapshot}
                   activeRoute={state.activeRoute}
                   mapPois={state.mapPois}
+                  mapDownload={state.mapDownload}
                   mapBuildings={state.mapBuildings}
                   memory={state.memory}
                   lastOsmNote={state.lastOsmNote}

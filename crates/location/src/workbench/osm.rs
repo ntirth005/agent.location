@@ -61,15 +61,15 @@ pub struct OsmSyncResult {
 }
 
 #[derive(Default)]
-struct OsmBox {
-    pois: Vec<MapPoi>,
+pub(super) struct OsmBox {
+    pub(super) pois: Vec<MapPoi>,
     buildings: Vec<BuildingFootprint>,
     roads: Vec<OsmRoad>,
     junctions: Vec<MapPoi>,
 }
 
 pub struct OsmHydrator {
-    http: reqwest::Client,
+    pub(super) http: reqwest::Client,
     memory: MemoryStore,
     nominatim_url: String,
     osm_api_url: String,
@@ -80,12 +80,19 @@ pub struct OsmHydrator {
     /// Names looked up online recently, found or not.
     asked_names: std::sync::Mutex<std::collections::HashMap<String, Instant>>,
     enabled: bool,
+    pub(super) photon_url: String,
+    pub(super) overpass_urls: Vec<String>,
+    /// Where all named places were downloaded, and when.
+    pub(super) areas: std::sync::Mutex<Vec<super::places::Area>>,
+    pub(super) place_download: Mutex<()>,
+    /// Nominatim turned us away; ask the second name server until then.
+    refused_until: std::sync::Mutex<Option<Instant>>,
 }
 
-/// Nominatim country restriction: keeps searches in India while the user is there.
+/// Nominatim country restriction: keeps searches in India and its neighbours while the user is there.
 fn country_filter(near: Option<(f64, f64)>) -> Option<(&'static str, String)> {
     near.is_none_or(|(lat, lon)| (6.0..=37.0).contains(&lat) && (68.0..=97.5).contains(&lon))
-        .then(|| ("countrycodes", "in".to_string()))
+        .then(|| ("countrycodes", "in,np,bd,lk,bt,pk".to_string()))
 }
 
 pub fn seed_pois() -> Vec<MapPoi> {
@@ -103,7 +110,7 @@ fn tags_to_map(v: Option<&Value>) -> Map<String, Value> {
     v.and_then(Value::as_object).cloned().unwrap_or_default()
 }
 
-fn normalize_osm_category(tags: &Map<String, Value>) -> Option<&'static str> {
+pub(super) fn normalize_osm_category(tags: &Map<String, Value>) -> Option<&'static str> {
     let t = |k: &str| str_tag(tags, k);
     let shop = t("shop");
     let amenity = t("amenity");
@@ -153,6 +160,9 @@ fn normalize_osm_category(tags: &Map<String, Value>) -> Option<&'static str> {
     if t("place").is_some() {
         return Some("place");
     }
+    if matches!(t("tourism"), Some("hotel" | "guest_house" | "hostel")) {
+        return Some("hotel");
+    }
     if t("tourism").is_some() {
         return Some("landmark");
     }
@@ -175,7 +185,7 @@ fn viewbox(lat: f64, lon: f64, deg: f64) -> String {
     )
 }
 
-fn hit_f64(hit: &Value, key: &str) -> Option<f64> {
+pub(super) fn hit_f64(hit: &Value, key: &str) -> Option<f64> {
     match hit.get(key)? {
         Value::String(s) => s.parse().ok(),
         Value::Number(n) => n.as_f64(),
@@ -184,14 +194,14 @@ fn hit_f64(hit: &Value, key: &str) -> Option<f64> {
     .filter(|v: &f64| v.is_finite())
 }
 
-fn hit_str<'a>(hit: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn hit_str<'a>(hit: &'a Value, key: &str) -> Option<&'a str> {
     hit.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
-fn hit_name(hit: &Value, fallback: &str) -> String {
+pub(super) fn hit_name(hit: &Value, fallback: &str) -> String {
     hit_str(hit, "name")
         .map(ToString::to_string)
         .or_else(|| {
@@ -299,8 +309,15 @@ fn road_query_variants(trimmed: &str, hw_ref: Option<&str>) -> Vec<String> {
     variants
 }
 
+fn asked_key(kind: &str, name: &str, near: Option<(f64, f64)>) -> String {
+    let (lat, lon) = near.unwrap_or_default();
+    format!("{kind}|{}|{lat:.1}|{lon:.1}", name.to_lowercase())
+}
+
 /// How long a nearby lookup is trusted before asking the public server again.
 const QUERY_REUSE: Duration = Duration::from_secs(60 * 60);
+/// How long to leave Nominatim alone after it refused us.
+const REFUSED_PAUSE: Duration = Duration::from_secs(10 * 60);
 /// Shorter for names: an empty answer may only mean the server was unreachable.
 const NAME_REUSE: Duration = Duration::from_secs(10 * 60);
 
@@ -308,7 +325,9 @@ impl OsmHydrator {
     pub fn new(
         memory: MemoryStore,
         nominatim_url: &str,
+        photon_url: &str,
         osm_api_url: &str,
+        overpass_urls: Vec<String>,
         min_interval_ms: u64,
         enabled: bool,
     ) -> Self {
@@ -326,6 +345,11 @@ impl OsmHydrator {
             recent_queries: std::sync::Mutex::default(),
             asked_names: std::sync::Mutex::default(),
             enabled,
+            photon_url: photon_url.trim_end_matches('/').to_string(),
+            overpass_urls,
+            areas: std::sync::Mutex::default(),
+            place_download: Mutex::default(),
+            refused_until: std::sync::Mutex::default(),
         }
     }
 
@@ -345,33 +369,47 @@ impl OsmHydrator {
         *last = Some(Instant::now());
     }
 
-    async fn nominatim_search(&self, params: &[(&str, String)], timeout_ms: u64) -> Vec<Value> {
+    /// Asks Nominatim, then Photon when that one does not answer. `None`: neither did, which is not
+    /// the same as "no such place".
+    pub(super) async fn name_search(&self, params: &[(&str, String)], timeout_ms: u64) -> Option<Vec<Value>> {
         if !self.enabled {
-            return Vec::new();
+            return Some(Vec::new());
         }
+        let timeout = Duration::from_millis(timeout_ms);
+        if let Some(body) = self.nominatim_get("search", params, timeout).await
+            && let Value::Array(rows) = body
+        {
+            return Some(rows);
+        }
+        self.photon_search(params, timeout).await
+    }
+
+    async fn nominatim_get(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+        timeout: Duration,
+    ) -> Option<Value> {
+        let refused = || self.refused_until.lock().unwrap_or_else(|p| p.into_inner());
         self.throttle().await;
-        let url = format!("{}/search", self.nominatim_url);
+        if refused().is_some_and(|until| Instant::now() < until) {
+            return None;
+        }
         let mut query: Vec<(&str, String)> = vec![("format", "jsonv2".to_string())];
         query.extend(params.iter().map(|(k, v)| (*k, v.clone())));
-        let res = self
-            .http
-            .get(&url)
-            .query(&query)
-            .timeout(Duration::from_millis(timeout_ms))
-            .send()
-            .await;
-        match res {
-            Ok(r) if r.status().is_success() => match r.json::<Value>().await {
-                Ok(Value::Array(rows)) => rows,
-                _ => Vec::new(),
-            },
+        let url = format!("{}/{path}", self.nominatim_url);
+        match self.http.get(&url).query(&query).timeout(timeout).send().await {
+            Ok(r) if r.status().is_success() => r.json().await.ok(),
             Ok(r) => {
-                debug!(status = %r.status(), "Nominatim search returned non-success");
-                Vec::new()
+                warn!(status = %r.status(), "Nominatim refused");
+                if matches!(r.status().as_u16(), 403 | 429) {
+                    *refused() = Some(Instant::now() + REFUSED_PAUSE);
+                }
+                None
             }
             Err(err) => {
-                debug!(error = %err, "Nominatim search failed");
-                Vec::new()
+                warn!(error = %err, "Nominatim failed");
+                None
             }
         }
     }
@@ -379,7 +417,7 @@ impl OsmHydrator {
     /// Resolves a city or region anywhere in the world to `(lat, lon, display name)`.
     pub async fn geocode_area(&self, place: &str) -> Option<(f64, f64, String)> {
         let params = [("limit", "1".to_string()), ("q", place.to_string())];
-        let hit = self.nominatim_search(&params, 6000).await.into_iter().next()?;
+        let hit = self.name_search(&params, 6000).await?.into_iter().next()?;
         let name = hit_str(&hit, "display_name").unwrap_or(place).to_string();
         Some((hit_f64(&hit, "lat")?, hit_f64(&hit, "lon")?, name))
     }
@@ -451,8 +489,7 @@ impl OsmHydrator {
 
     /// True when this name was already looked up online around here; whatever came back is stored.
     fn asked_lately(&self, kind: &str, name: &str, near: Option<(f64, f64)>) -> bool {
-        let (lat, lon) = near.unwrap_or_default();
-        let key = format!("{kind}|{}|{lat:.1}|{lon:.1}", name.to_lowercase());
+        let key = asked_key(kind, name, near);
         let mut asked = self.asked_names.lock().unwrap_or_else(|p| p.into_inner());
         asked.retain(|_, at| at.elapsed() < NAME_REUSE);
         if asked.contains_key(&key) {
@@ -460,6 +497,12 @@ impl OsmHydrator {
         }
         asked.insert(key, Instant::now());
         false
+    }
+
+    /// The servers did not answer, so the name may be asked for again at once.
+    fn forget_asked(&self, kind: &str, name: &str, near: Option<(f64, f64)>) {
+        let mut asked = self.asked_names.lock().unwrap_or_else(|p| p.into_inner());
+        asked.remove(&asked_key(kind, name, near));
     }
 
     // ----- Place resolution ----------------------------------------------------------------
@@ -490,13 +533,16 @@ impl OsmHydrator {
                 p.push(("bounded", "1".to_string()));
                 p.push(("viewbox", viewbox(lat, lon, 0.35)));
             }
-            self.nominatim_search(&p, 4000).await
+            self.name_search(&p, 4000).await
         };
 
         let mut results: Vec<Value> = Vec::new();
+        let mut unanswered = false;
         if near.is_some() {
             for v in &variants {
-                results = search(v.clone(), near).await;
+                let answer = search(v.clone(), near).await;
+                unanswered |= answer.is_none();
+                results = answer.unwrap_or_default();
                 if !results.is_empty() {
                     break;
                 }
@@ -504,13 +550,18 @@ impl OsmHydrator {
         }
         if results.is_empty() {
             for v in variants.iter().take(2) {
-                results = search(v.clone(), None).await;
+                let answer = search(v.clone(), None).await;
+                unanswered |= answer.is_none();
+                results = answer.unwrap_or_default();
                 if !results.is_empty() {
                     break;
                 }
             }
         }
         if results.is_empty() {
+            if unanswered {
+                self.forget_asked("place", trimmed, near);
+            }
             return false;
         }
 
@@ -525,11 +576,11 @@ impl OsmHydrator {
             } else {
                 format!("{trimmed} ({best})")
             };
-            let category = if hit_str(item, "category") == Some("amenity") {
-                hit_str(item, "type").unwrap_or("landmark").to_string()
-            } else {
-                "place".to_string()
-            };
+            let mut kind = Map::new();
+            if let (Some(k), Some(v)) = (hit_str(item, "category"), hit_str(item, "type")) {
+                kind.insert(k.to_string(), json!(v));
+            }
+            let category = normalize_osm_category(&kind).unwrap_or("place").to_string();
             let mut tags = Map::new();
             tags.insert("name".into(), json!(best));
             tags.insert("query_hint".into(), json!(trimmed));
@@ -584,7 +635,7 @@ impl OsmHydrator {
                 p.push(("bounded", "1".to_string()));
                 p.push(("viewbox", viewbox(lat, lon, 0.35)));
             }
-            self.nominatim_search(&p, 4500).await
+            self.name_search(&p, 4500).await.unwrap_or_default()
         };
 
         let good_highway = |collected: &[Value]| {
@@ -811,7 +862,7 @@ impl OsmHydrator {
 
     // ----- OSM API v0.6 bounding box ---------------------------------------------------------
 
-    async fn fetch_osm_box(&self, lat: f64, lon: f64, half_deg: f64) -> Option<OsmBox> {
+    pub(super) async fn fetch_osm_box(&self, lat: f64, lon: f64, half_deg: f64) -> Option<OsmBox> {
         if !self.enabled {
             return None;
         }
@@ -866,7 +917,7 @@ impl OsmHydrator {
             };
             out.pois.push(MapPoi {
                 osm_id: format!("node:{id}"),
-                name: name.clone(),
+                name: super::places::shown_name(&tags).unwrap_or_else(|| name.clone()),
                 category: normalize_osm_category(&tags).unwrap_or("landmark").to_string(),
                 lat: nlat,
                 lon: nlon,
@@ -943,7 +994,7 @@ impl OsmHydrator {
                 let n = coords.len() as f64;
                 out.pois.push(MapPoi {
                     osm_id: format!("way:{id}"),
-                    name: name.to_string(),
+                    name: super::places::shown_name(&tags).unwrap_or_else(|| name.to_string()),
                     category: normalize_osm_category(&tags).unwrap_or("landmark").to_string(),
                     lat: coords.iter().map(|c| c.0).sum::<f64>() / n,
                     lon: coords.iter().map(|c| c.1).sum::<f64>() / n,
@@ -976,7 +1027,7 @@ impl OsmHydrator {
             ("cafe", "cafe"),
         ] {
             let rows = self
-                .nominatim_search(
+                .name_search(
                     &[
                         ("bounded", "1".into()),
                         ("viewbox", vb.clone()),
@@ -985,7 +1036,8 @@ impl OsmHydrator {
                     ],
                     4500,
                 )
-                .await;
+                .await
+                .unwrap_or_default();
             for item in rows {
                 let (Some(plat), Some(plon)) = (hit_f64(&item, "lat"), hit_f64(&item, "lon"))
                 else {
@@ -1127,23 +1179,11 @@ impl OsmHydrator {
         if !self.enabled {
             return None;
         }
-        self.throttle().await;
-        let res = self
-            .http
-            .get(format!("{}/reverse", self.nominatim_url))
-            .query(&[
-                ("format", "jsonv2".to_string()),
-                ("lat", lat.to_string()),
-                ("lon", lon.to_string()),
-            ])
-            .timeout(Duration::from_millis(4500))
-            .send()
-            .await
-            .ok()?;
-        if !res.status().is_success() {
-            return None;
-        }
-        let rev: Value = res.json().await.ok()?;
+        let at = [("lat", lat.to_string()), ("lon", lon.to_string())];
+        let rev = match self.nominatim_get("reverse", &at, Duration::from_millis(4500)).await {
+            Some(rev) => rev,
+            None => self.photon_reverse(lat, lon).await?,
+        };
         let addr = rev.get("address").and_then(Value::as_object)?;
         let pick = |keys: &[&str]| {
             keys.iter()
@@ -1288,7 +1328,7 @@ impl OsmHydrator {
                             ("q", term.clone()),
                 ];
                 params.extend(country_filter(Some((lat, lon))));
-                let rows = self.nominatim_search(&params, 3500).await;
+                let rows = self.name_search(&params, 3500).await.unwrap_or_default();
                 for item in rows {
                     let (Some(plat), Some(plon)) = (hit_f64(&item, "lat"), hit_f64(&item, "lon"))
                     else {
@@ -1351,7 +1391,7 @@ impl OsmHydrator {
     }
 }
 
-fn is_lat_lon_literal(s: &str) -> bool {
+pub(super) fn is_lat_lon_literal(s: &str) -> bool {
     let mut it = s.split(',');
     match (it.next(), it.next(), it.next()) {
         (Some(a), Some(b), None) => {

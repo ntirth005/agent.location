@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use chrono::{Duration as ChronoDuration, Local, NaiveDateTime, NaiveTime, Timelike, Utc};
+use chrono::{Duration as ChronoDuration, NaiveDateTime, NaiveTime, Timelike, Utc};
 use h3o::{LatLng, Resolution};
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -105,7 +105,7 @@ impl<S: EventSink> LocationEngine<S> {
             .await?
         };
 
-        let local_now = Local::now();
+        let local_now = crate::clock::now_at(origin.lat, origin.lon);
         let after_sunset = local_now.hour() >= 18
             || local_now.hour() < 6
             || route_prefs.contains(&RoutePreference::WellLit);
@@ -154,7 +154,7 @@ impl<S: EventSink> LocationEngine<S> {
         let mut avoid_places = intent.avoid_places.clone();
         avoid_places.extend(
             self.memory
-                .query_active_exclusions(intent.avoid_tags.clone(), false, Local::now().time())
+                .query_active_exclusions(intent.avoid_tags.clone(), false, local_now.time())
                 .await?
                 .into_iter()
                 .filter(|e| e.rule_type == "avoid_road")
@@ -179,7 +179,7 @@ impl<S: EventSink> LocationEngine<S> {
             (dest.lat, dest.lon),
             intent.allow_web_lookup,
         );
-        let time_slot_fut = self.compute_time_slot_adjustment(intent);
+        let time_slot_fut = self.compute_time_slot_adjustment(intent, (origin.lat, origin.lon));
         let regret_fut = self.memory.average_regret_ratio(vehicle.as_str(), &chash);
 
         let (
@@ -460,7 +460,7 @@ impl<S: EventSink> LocationEngine<S> {
         let max_detour_min = intent.max_detour_min.unwrap_or(default_detour_min).max(0.5);
 
         let trip_start_dt = if let Some(ref da) = intent.depart_at {
-            parse_local_time_or_datetime(da).unwrap_or_else(|| local_now.naive_local())
+            parse_local_time_or_datetime(da, local_now).unwrap_or_else(|| local_now.naive_local())
         } else {
             local_now.naive_local()
         };

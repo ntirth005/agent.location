@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::{Local, NaiveDateTime, Utc};
+use chrono::Utc;
 use h3o::{LatLng, Resolution};
 use tokio::task::JoinSet;
 
@@ -18,7 +18,7 @@ use crate::valhalla::{RoutingClient, ValhallaRouteOption, sample_polyline_h3_res
 use crate::vrp::{geojson_isochrone_to_h3_res9, point_in_any_polygon};
 
 use super::normalize::{
-    corridor_category_synonyms, extract_search_tokens, fuzzy_token_matches, normalize_road_name,
+    corridor_category_synonyms, name_rank, extract_search_tokens, fuzzy_token_matches, normalize_road_name,
 };
 use super::via::ResolvedVia;
 use super::{LocationEngine, ResolvedPlace};
@@ -49,9 +49,25 @@ impl<S: EventSink> LocationEngine<S> {
                 c.split(',')
                     .map(|part| part.trim().to_lowercase())
                     .filter(|part| !part.is_empty())
+                    // Places come from several sources: a café may be stored as "cafe" or "food".
+                    .flat_map(|part| {
+                        let (mut same, _) = corridor_category_synonyms(&part);
+                        if !same.contains(&part) {
+                            same.push(part);
+                        }
+                        same
+                    })
                     .collect()
             })
             .unwrap_or_default();
+
+        // Set when a name is asked for ("Samdariya Mall") and not a kind of place ("petrol pump").
+        let named = intent
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty() && corridor_category_synonyms(&q.to_lowercase()).1.is_empty());
+        let rank = |name: &str| named.map_or(0, |q| name_rank(name, q));
 
         let mut radius_tiers = vec![requested_radius_m];
         for tier in [60_000.0, 150_000.0, 250_000.0] {
@@ -183,10 +199,13 @@ impl<S: EventSink> LocationEngine<S> {
             }
         }
 
+        if named.is_some() && candidates.iter().any(|p| rank(&p.name) == 0) {
+            candidates.retain(|p| rank(&p.name) < 2);
+        }
         candidates.sort_by(|a, b| {
             let da = haversine_m(origin.lat, origin.lon, a.lat, a.lon);
             let db = haversine_m(origin.lat, origin.lon, b.lat, b.lon);
-            da.total_cmp(&db)
+            rank(&a.name).cmp(&rank(&b.name)).then(da.total_cmp(&db))
         });
         let mut candidates = distinct_places(candidates);
         candidates.truncate(15);
@@ -203,12 +222,10 @@ impl<S: EventSink> LocationEngine<S> {
             None
         };
 
-        let local_now = Local::now().naive_local();
         let open_statuses = resolve_open_statuses_batch(
             &self.memory,
             &self.enrichment,
             &candidates,
-            local_now,
             intent.allow_web_lookup,
         )
         .await;
@@ -224,13 +241,20 @@ impl<S: EventSink> LocationEngine<S> {
                 .unwrap_or_else(|| (straight_km / 40.0) * 60.0);
 
             let open_now = open_statuses.get(idx).copied().flatten();
-            if open_now == Some(false) {
+            // A place asked for by name is shown even when it is closed.
+            let closed = open_now == Some(false);
+            if closed && !(named.is_some() && rank(&poi.name) == 0) {
                 continue;
             }
 
             let overlay = overlay_map.get(&poi.osm_id);
             let weight_delta = overlay.map(|o| o.weight_delta).unwrap_or(0.0);
             let note_raw = overlay.map(|o| o.note.clone()).unwrap_or_default();
+            let note_raw = match (closed, note_raw.is_empty()) {
+                (true, true) => "closed now".to_string(),
+                (true, false) => format!("closed now · {note_raw}"),
+                (false, _) => note_raw,
+            };
             let personal_note = if note_raw.is_empty() {
                 format!("{straight_km:.1} km away")
             } else {
@@ -254,7 +278,7 @@ impl<S: EventSink> LocationEngine<S> {
             ));
         }
 
-        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ranked.sort_by(|a, b| rank(&a.1.name).cmp(&rank(&b.1.name)).then(a.0.total_cmp(&b.0)));
         let selected_stops: Vec<SelectedStop> = ranked
             .into_iter()
             .take(limit)
@@ -286,8 +310,14 @@ impl<S: EventSink> LocationEngine<S> {
                 .iter()
                 .map(|s| format!("{} ({})", s.name, s.personal_note))
                 .collect();
+            let found = match named {
+                Some(q) if selected_stops.iter().all(|s| rank(&s.name) == 2) => {
+                    format!("No place named \"{q}\" was found. Loosely related: ")
+                }
+                _ => "Found ".to_string(),
+            };
             format!(
-                "Found {} place(s) around {}{}: {}.",
+                "{found}{} place(s) around {}{}: {}.",
                 selected_stops.len(),
                 origin.label,
                 expanded_note,
@@ -463,12 +493,10 @@ impl<S: EventSink> LocationEngine<S> {
             (None, None)
         };
 
-        let local_now = Local::now().naive_local();
         let open_statuses = resolve_open_statuses_batch(
             &self.memory,
             &self.enrichment,
             &candidates,
-            local_now,
             intent.allow_web_lookup,
         )
         .await;
@@ -882,7 +910,6 @@ async fn resolve_open_statuses_batch(
     memory: &MemoryStore,
     enrichment: &Arc<LazyWebEnrichmentService>,
     candidates: &[OsmPoi],
-    local_now: NaiveDateTime,
     allow_web_lookup: bool,
 ) -> Vec<Option<bool>> {
     if candidates.is_empty() {
@@ -902,7 +929,7 @@ async fn resolve_open_statuses_batch(
             let enr = Arc::clone(enrichment);
             let p = poi.clone();
             join_set.spawn(async move {
-                let status = enr.resolve_open_status(&mem, &p, local_now, true).await;
+                let status = open_status_there(&enr, &mem, &p, true).await;
                 (idx, status)
             });
         }
@@ -914,11 +941,28 @@ async fn resolve_open_statuses_batch(
     }
 
     for (idx, poi) in candidates.iter().enumerate().skip(web_limit) {
-        results[idx] = enrichment
-            .resolve_open_status(memory, poi, local_now, false)
-            .await;
+        results[idx] = open_status_there(enrichment, memory, poi, false).await;
     }
     results
+}
+
+/// Open or closed by the clock where the place is, not the server's. `None` when not known.
+async fn open_status_there(
+    enrichment: &LazyWebEnrichmentService,
+    memory: &MemoryStore,
+    poi: &OsmPoi,
+    allow_web_lookup: bool,
+) -> Option<bool> {
+    let times = crate::clock::possible_times(poi.lat, poi.lon, Utc::now().naive_utc());
+    let mut status = None;
+    for (i, now) in times.into_iter().enumerate() {
+        let then = enrichment.resolve_open_status(memory, poi, now, allow_web_lookup).await;
+        if i > 0 && then != status {
+            return None;
+        }
+        status = then;
+    }
+    status
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1205,7 +1249,6 @@ async fn search_corridor_candidates_detached(
 
     let ids: Vec<String> = candidates.iter().map(|p| p.osm_id.clone()).collect();
     let pts: Vec<(f64, f64)> = candidates.iter().map(|p| (p.lat, p.lon)).collect();
-    let local_now = Local::now().naive_local();
 
     let origin_slice = [(origin.lat, origin.lon)];
     let dest_slice = [(dest.lat, dest.lon)];
@@ -1213,7 +1256,7 @@ async fn search_corridor_candidates_detached(
         memory.find_overlay_by_osm_ids(ids),
         valhalla.sources_to_targets(&origin_slice, &pts, vehicle),
         valhalla.sources_to_targets(&pts, &dest_slice, vehicle),
-        resolve_open_statuses_batch(memory, enrichment, &candidates, local_now, allow_web_lookup),
+        resolve_open_statuses_batch(memory, enrichment, &candidates, allow_web_lookup),
     );
     let mut overlay_map = HashMap::new();
     for e in overlay_entries_res? {

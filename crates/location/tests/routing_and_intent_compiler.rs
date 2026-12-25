@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{Datelike, Local};
+use chrono::Datelike;
 use location::types::{
     IntentAction, MemoryMutation, MemoryOp, OsmPoi, SpatialIntent, StopConstraint, StopOrder,
     TelemetryFix, VehicleProfile, haversine_m,
@@ -417,7 +417,7 @@ async fn test_arrive_by_departure_planning() {
     let dir = tempdir().unwrap();
     let (engine, _) = seed_engine(valhalla_url, dir.path().join("loc.db"));
 
-    let today_dow = Local::now().weekday().num_days_from_monday() as i64;
+    let today_dow = location::clock::now_at(19.0760, 72.8777).weekday().num_days_from_monday() as i64;
     // Fast off-peak baseline (40 kph) at slot 120 (10:00), slow evening rush (20 kph) at slot 228 (19:00)
     engine
         .memory()

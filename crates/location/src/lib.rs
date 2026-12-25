@@ -2,6 +2,7 @@
 
 pub mod agent_link;
 pub mod board;
+pub mod clock;
 pub mod config;
 pub mod executor;
 pub mod feeds;

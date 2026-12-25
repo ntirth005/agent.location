@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
-use chrono::{DateTime, Datelike, Local, Timelike, Utc};
+use chrono::{Datelike, Timelike, Utc};
 use h3o::{CellIndex, LatLng, Resolution};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
@@ -189,9 +189,7 @@ async fn process_fix<S: EventSink>(
     fix: TelemetryFix,
 ) {
     let fix_ts_s = fix.ts_unix_ms / 1000;
-    let local_dt = DateTime::from_timestamp_millis(fix.ts_unix_ms)
-        .map(|dt| dt.with_timezone(&Local).naive_local())
-        .unwrap_or_else(|| Local::now().naive_local());
+    let local_dt = crate::clock::local_from_ms(fix.ts_unix_ms, (fix.lat, fix.lon));
 
     let step_m = state
         .last_fix
@@ -758,9 +756,7 @@ async fn close_active_trip<S: EventSink>(
             lat_lon_to_h3_res8_i64(fix.lat, fix.lon),
         )
     {
-        let start_dt = DateTime::from_timestamp_millis(started_ms)
-            .map(|dt| dt.with_timezone(&Local).naive_local())
-            .unwrap_or_else(|| Local::now().naive_local());
+        let start_dt = crate::clock::local_from_ms(started_ms, (origin_lat, origin_lon));
         let weekday_bit = 1_i64 << start_dt.weekday().num_days_from_monday();
         let time_bucket = ((start_dt.hour() * 60 + start_dt.minute()) / 30) as i64;
         let _ = ctx
@@ -883,9 +879,7 @@ async fn attempt_habit_destination_inference<S: EventSink>(
         return;
     };
 
-    let start_dt = DateTime::from_timestamp_millis(started_ms)
-        .map(|dt| dt.with_timezone(&Local).naive_local())
-        .unwrap_or_else(|| Local::now().naive_local());
+    let start_dt = crate::clock::local_from_ms(started_ms, (origin_lat, origin_lon));
     let weekday_bit = 1_i64 << start_dt.weekday().num_days_from_monday();
     let time_bucket = ((start_dt.hour() * 60 + start_dt.minute()) / 30) as i64;
 

@@ -302,6 +302,8 @@ pub struct WorkbenchConfig {
     pub gemini_timeout_ms: u64,
     /// Nominatim-compatible geocoder endpoint base (no trailing slash).
     pub nominatim_url: String,
+    /// Photon geocoder base, asked when Nominatim does not answer.
+    pub photon_url: String,
     /// OpenStreetMap API base used for building footprints and nearby POIs.
     pub osm_api_url: String,
     /// Minimum spacing between Nominatim requests (public instance policy: 1 req/s).
@@ -333,6 +335,7 @@ impl Default for WorkbenchConfig {
             secondary_model: "gemini-4-hydrogen".to_string(),
             gemini_timeout_ms: 14_000,
             nominatim_url: "https://nominatim.openstreetmap.org".to_string(),
+            photon_url: "https://photon.komoot.io".to_string(),
             osm_api_url: "https://api.openstreetmap.org".to_string(),
             nominatim_min_interval_ms: 1_100,
             osm_hydration: true,

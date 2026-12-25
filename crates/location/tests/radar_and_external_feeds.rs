@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use h3o::{LatLng, Resolution};
 use location::feeds::{
     AnyGeocoderProvider, AnyTrafficProvider, AnyWeatherAqiProvider, AnyWebEnricher,
@@ -514,7 +514,7 @@ async fn test_habit_destination_inference() {
     let base_ts_ms = 1_795_678_900_000_i64;
     let start_local = DateTime::from_timestamp_millis(base_ts_ms)
         .unwrap()
-        .with_timezone(&Local)
+        .with_timezone(&location::clock::offset(19.0760, 72.8777).0)
         .naive_local();
     let weekday_bit = 1_i64 << start_local.weekday().num_days_from_monday();
     let time_bucket = ((start_local.hour() * 60 + start_local.minute()) / 30) as i64;

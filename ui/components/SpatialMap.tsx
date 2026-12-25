@@ -23,11 +23,15 @@ import {
   X,
 } from 'lucide-react';
 import { ConditionsBar } from './ConditionsBar';
+import { MapStatus } from './MapStatus';
+import { PlaceSearch } from './PlaceSearch';
+import { apiFetch } from '../lib/api';
 import { decodePolyline6, haversineMeters, sampleAlongPolyline } from '../lib/polyline';
 import type {
   AmbientContext,
   BuildingFootprint,
   Conditions,
+  MapDownload,
   MapPoi,
   OverlayEntry,
   SpatialResult,
@@ -50,6 +54,7 @@ interface SpatialMapProps {
   snapshot: AmbientContext;
   activeRoute: SpatialResult | null;
   mapPois: MapPoi[];
+  mapDownload: MapDownload | null;
   mapBuildings: BuildingFootprint[];
   memory: OverlayEntry[];
   lastOsmNote: string;
@@ -174,6 +179,7 @@ export function SpatialMap({
   snapshot,
   activeRoute,
   mapPois,
+  mapDownload,
   mapBuildings,
   memory,
   lastOsmNote,
@@ -190,6 +196,7 @@ export function SpatialMap({
   const mapRef = useRef<L.Map | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
   const layersRef = useRef<{
+    area: L.LayerGroup;
     buildings: L.LayerGroup;
     pois: L.LayerGroup;
     memory: L.LayerGroup;
@@ -206,6 +213,9 @@ export function SpatialMap({
   const [pinDropMode, setPinDropMode] = useState(false);
   const [showBuildings, setShowBuildings] = useState(true);
   const [showPois, setShowPois] = useState(true);
+  const [viewMoves, setViewMoves] = useState(0);
+  // Everything stored for the part of the map on screen; null until first loaded.
+  const [viewPois, setViewPois] = useState<MapPoi[] | null>(null);
 
   // Floating popover state (keeps map unobstructed by default!)
   const [locationMenuOpen, setLocationMenuOpen] = useState(false);
@@ -219,6 +229,7 @@ export function SpatialMap({
     null,
   );
 
+  const popupOpenRef = useRef(false);
   const pinDropModeRef = useRef(pinDropMode);
   pinDropModeRef.current = pinDropMode;
   const onDropPinRef = useRef(onDropPin);
@@ -292,11 +303,22 @@ export function SpatialMap({
     }).addTo(map);
     tileLayerRef.current = tile;
 
+    const area = L.layerGroup().addTo(map);
     const buildings = L.layerGroup().addTo(map);
     const pois = L.layerGroup().addTo(map);
     const memoryLayer = L.layerGroup().addTo(map);
     const route = L.layerGroup().addTo(map);
     const rider = L.layerGroup().addTo(map);
+
+    map.on('moveend', () => setViewMoves((n) => n + 1));
+    // Redrawing the places would close an open popup, so that waits until it is closed.
+    map.on('popupopen', () => {
+      popupOpenRef.current = true;
+    });
+    map.on('popupclose', () => {
+      popupOpenRef.current = false;
+      setViewMoves((n) => n + 1);
+    });
 
     map.on('click', (ev: L.LeafletMouseEvent) => {
       if (!pinDropModeRef.current) {
@@ -311,7 +333,7 @@ export function SpatialMap({
     });
 
     mapRef.current = map;
-    layersRef.current = { buildings, pois, memory: memoryLayer, route, rider };
+    layersRef.current = { area, buildings, pois, memory: memoryLayer, route, rider };
 
     const ro = new ResizeObserver(() => {
       map.invalidateSize({ animate: false });
@@ -387,13 +409,60 @@ export function SpatialMap({
     }
   }, [mapBuildings, showBuildings, isDark]);
 
+  // Loads the stored places in view after the map moves and when a download brings more.
+  const placesStored = mapDownload?.places_stored ?? mapPois.length;
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !showPois) return;
+    let stale = false;
+    const timer = window.setTimeout(async () => {
+      if (popupOpenRef.current) return;
+      const b = map.getBounds();
+      const view = new URLSearchParams({
+        south: String(b.getSouth()),
+        west: String(b.getWest()),
+        north: String(b.getNorth()),
+        east: String(b.getEast()),
+      });
+      try {
+        const res = await apiFetch(`/api/map/places?${view}`);
+        const data = await res.json();
+        if (!stale && res.ok && !popupOpenRef.current) setViewPois(data.places);
+      } catch {
+        // Keep what is shown; the next move loads it again.
+      }
+    }, 250);
+    return () => {
+      stale = true;
+      window.clearTimeout(timer);
+    };
+  }, [viewMoves, placesStored, showPois, currentPin.lat, currentPin.lon]);
+
+  // Outline of the square whose places are stored.
+  const areaKey = mapDownload?.places === 'ready' ? mapDownload.box.join(',') : '';
+  useEffect(() => {
+    const layer = layersRef.current?.area;
+    if (!layer) return;
+    layer.clearLayers();
+    if (!areaKey) return;
+    const [south, west, north, east] = areaKey.split(',').map(Number);
+    L.rectangle(
+      [
+        [south, west],
+        [north, east],
+      ],
+      { color: '#0f766e', weight: 1.5, dashArray: '6 6', fill: false, interactive: false },
+    ).addTo(layer);
+  }, [areaKey]);
+
+  const shownPois = viewPois ?? mapPois;
   useEffect(() => {
     const layers = layersRef.current;
     if (!layers) return;
     layers.pois.clearLayers();
     if (!showPois) return;
 
-    for (const poi of mapPois) {
+    for (const poi of shownPois) {
       const color = CATEGORY_COLORS[poi.category] ?? '#0f766e';
       const marker = L.circleMarker([poi.lat, poi.lon], {
         radius: poi.category === 'place' ? 4 : 6,
@@ -408,7 +477,7 @@ export function SpatialMap({
       );
       marker.addTo(layers.pois);
     }
-  }, [mapPois, showPois, isDark]);
+  }, [shownPois, showPois, isDark]);
 
   useEffect(() => {
     const layers = layersRef.current;
@@ -761,6 +830,10 @@ export function SpatialMap({
           </button>
         </div>
 
+        {!locationMenuOpen && !layersPopoverOpen && (
+          <PlaceSearch onPick={(lat, lon, label) => onDropPin(lat, lon, label, true)} />
+        )}
+
         {/* Location Preset & Custom Pins Dropdown */}
         {locationMenuOpen && (
           <div className="w-72 sm:w-80 max-h-[70vh] overflow-y-auto rounded-xl bg-[var(--surface)]/98 backdrop-blur-md border border-[var(--border-hairline)] shadow-[0_12px_32px_rgba(0,0,0,0.14)] dark:shadow-[0_12px_32px_rgba(0,0,0,0.55)] p-1.5 space-y-1">
@@ -976,7 +1049,7 @@ export function SpatialMap({
                 />
               </label>
               <label className="flex items-center justify-between cursor-pointer text-[var(--text-primary)]">
-                <span>Local SQLite POIs ({mapPois.length})</span>
+                <span>Downloaded places in view ({shownPois.length})</span>
                 <input
                   type="checkbox"
                   checked={showPois}
@@ -1138,6 +1211,7 @@ export function SpatialMap({
 
       {/* BOTTOM-LEFT FLOATING TELEMETRY DOCK + OPTIONAL ROUTE STOPS */}
       <div className="absolute bottom-4 left-4 z-[1000] flex flex-col items-start gap-2 max-w-[calc(100%-5rem)]">
+        <MapStatus map={mapDownload} moving={isSyncingPin} />
         <ConditionsBar conditions={conditions} routeNote={routeNote} />
 
         {/* Route Stops Strip (only when stops exist) */}

@@ -128,7 +128,7 @@ pub fn location_tools() -> Value {
         },
         {
             "name": "location_lookup",
-            "description": "Read the map without changing anything. op=find: whether a road or place exists and where (similar_names when it does not). op=near: roads and places around a point. op=conditions: weather, air quality and traffic there now.",
+            "description": "Read the map without changing anything. op=find: whether a road or place exists and where (similar_names when it does not; exact_name=false means only look-alikes were found, so say so and offer them). op=near: roads and places around a point. op=conditions: weather, air quality and traffic there now.",
             "parameters": { "type": "OBJECT", "properties": {
                 "op": { "type": "STRING", "enum": ["find","near","conditions"] },
                 "query": { "type": "STRING", "description": "find: the name. near: optional name or category filter." },

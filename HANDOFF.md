@@ -1,8 +1,8 @@
 # Handoff: agent.location (as of 2026-12-23)
 
 Goal: 100% Rust backend (`locationd`) plus the TypeScript/React UI in `ui/`, deployed as **one
-Docker container on Render** (`$PORT`). No TS fallback anywhere. Work is on `rust-only-backend`, with per-user sessions on
-`per-user-sessions` on top of it. Both are pushed to `origin`; not merged yet.
+Docker container on Render** (`$PORT`). No TS fallback anywhere. The `rust-only-backend` and
+`per-user-sessions` work is merged into `main`, which is live.
 
 ## Done
 
@@ -50,6 +50,20 @@ Docker container on Render** (`$PORT`). No TS fallback anywhere. Work is on `rus
   closures and standstills; it does not change the travel time. Reset switches it off. `/v1/*` has no
   switch, so it runs without traffic. Warnings: heavy rain, rain soon, bad air for open
   vehicles; each once per trip.
+- Places away from the baked map: moving the pin (or the first search there) downloads all named
+  places within ~3 km (`workbench/places.rs`; Overpass, else the OpenStreetMap API), then the roads
+  of a ~16 km square. Nominatim refuses Render's address, so names go to Photon when it does not
+  answer; no answer is no longer remembered as "not found".
+- Search box on the map (`ui/components/PlaceSearch.tsx`, `GET /api/places/search?q=`): a city,
+  shop or `lat,lon` anywhere; picking a result moves the pin.
+- An exact name comes first and is shown even when closed ("closed now"). All times
+  (arrival, departure, opening hours, habits) use the clock at the place (`clock.rs`), never the
+  server's: India is built in, elsewhere the weather service gives the exact offset, and until it
+  answers the longitude does (give or take an hour).
+- Map status on the page (`ui/components/MapStatus.tsx`, `mapDownload` in `/api/state`,
+  `workbench/explore.rs`): "Map ready" only when all places and roads around the pin are stored,
+  else progress, or what is missing with a Retry button (`POST /api/map/retry`). The map shows all
+  stored places in view (`GET /api/map/places`, up to 500) and outlines the downloaded square.
 - Place import keeps useful unnamed places ("Unnamed fuel station") and all named shops.
 
 - The page and the server can live apart: build the page with `VITE_BACKEND_URL=<server>` and set
@@ -90,6 +104,7 @@ refused-road fixes. The browser token prompt has never been tried in a real brow
   within 10 min take under 1 s.
 - "Kantatoli Chowk" is not in the map data (user is told). "Kanta Toli" matches a health centre
   there, so only a small box around it is avoided.
+- In the biggest city centres the first search can wait up to 20 s for the places to download.
 - City download is slow and flaky (public Overpass 502s; >10 min seen) and is lost on restart.
 - Memory: two long routes at once used ~190 MB with the shared graph (was ~420 MB).
 - Router loads at most 20,000 roads per request.

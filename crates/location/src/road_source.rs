@@ -392,7 +392,8 @@ impl RoadSource {
         tiles.sort_by_key(|t| (t.0 - cl).pow(2) + (t.1 - cn).pow(2));
         let mut missing = Vec::new();
         for tile in tiles {
-            if !self.has_local_roads(tile).await? {
+            let fetched = self.covered.lock().unwrap_or_else(|e| e.into_inner()).contains(&tile);
+            if !fetched && !self.has_local_roads(tile).await? {
                 missing.push(tile);
             }
         }

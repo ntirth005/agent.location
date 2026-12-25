@@ -127,7 +127,7 @@ impl OpenMeteoProvider {
 impl WeatherAqiProvider for OpenMeteoProvider {
     async fn fetch_weather(&self, lat: f64, lon: f64) -> Result<WeatherSnapshot> {
         let url = format!(
-            "{}?latitude={lat:.4}&longitude={lon:.4}&current=precipitation,rain,temperature_2m&hourly=precipitation&forecast_hours=3",
+            "{}?latitude={lat:.4}&longitude={lon:.4}&current=precipitation,rain,temperature_2m&hourly=precipitation&forecast_hours=3&timezone=auto",
             self.forecast_base_url
         );
         let resp = self.http.get(&url).send().await?;
@@ -135,6 +135,9 @@ impl WeatherAqiProvider for OpenMeteoProvider {
             anyhow::bail!("Open-Meteo forecast HTTP {}", resp.status());
         }
         let val: Value = resp.json().await?;
+        if let Some(offset_s) = val.get("utc_offset_seconds").and_then(Value::as_i64) {
+            crate::clock::learn(lat, lon, offset_s);
+        }
         let current = val.get("current");
         let number = |k: &str| current.and_then(|c| c.get(k)).and_then(Value::as_f64);
         // "current" amounts are totals over `interval` seconds (15 min), not hourly rates.

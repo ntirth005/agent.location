@@ -8,6 +8,7 @@ mod auth;
 mod explore;
 pub mod gemini;
 pub mod osm;
+mod places;
 mod refused;
 mod server;
 mod session;
@@ -15,7 +16,7 @@ mod session;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::Path;
+use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -26,7 +27,8 @@ use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 
 use crate::executor::routing::FASTER_ORDER_NOTE;
-use crate::road_source::RoadSource;
+use crate::executor::normalize::name_rank;
+use crate::road_source::{DEFAULT_OVERPASS_ENDPOINTS, RoadSource};
 use crate::agent_link::AgentLinkServer;
 use crate::config::WorkbenchConfig;
 use crate::executor::LocationEngine;
@@ -45,6 +47,8 @@ const MAX_PLANS: usize = 16;
 const MAX_MESSAGE_CHARS: usize = 1500;
 const CONDITIONS_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 const MAX_INTERACTIONS: usize = 60;
+/// How long a search waits for the places around the pin to download.
+const PLACES_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -305,10 +309,19 @@ impl Workbench {
         state: Arc<WorkbenchState>,
         cfg: WorkbenchConfig,
     ) -> Arc<Self> {
+        let custom: Vec<String> = engine.config().runtime.overpass_urls.iter()
+            .filter(|u| !u.trim().is_empty()).cloned().collect();
+        let overpass = if custom.is_empty() {
+            DEFAULT_OVERPASS_ENDPOINTS.iter().map(ToString::to_string).collect()
+        } else {
+            custom.clone()
+        };
         let osm = Arc::new(OsmHydrator::new(
             engine.memory().clone(),
             &cfg.nominatim_url,
+            &cfg.photon_url,
             &cfg.osm_api_url,
+            overpass,
             cfg.nominatim_min_interval_ms,
             cfg.osm_hydration,
         ));
@@ -320,11 +333,10 @@ impl Workbench {
             timeout: std::time::Duration::from_millis(cfg.gemini_timeout_ms),
         });
         let link = Arc::new(AgentLinkServer::new(Arc::clone(&engine)));
-        let endpoints = &engine.config().runtime.overpass_urls;
         let roads = Arc::new(
             RoadSource::new(
                 engine.memory().clone(),
-                endpoints.iter().filter(|u| !u.trim().is_empty()).cloned().collect(),
+                custom,
             )
             .with_osm_api_url(&cfg.osm_api_url),
         );
@@ -370,6 +382,7 @@ impl Workbench {
             g.last_osm_note = note;
         }
         wb.join().await?;
+        wb.prepare_map().await;
         Ok(wb)
     }
 
@@ -425,14 +438,16 @@ impl Workbench {
     /// Handshake, seed data, initial fix. Called once before serving requests.
     pub async fn start(self: &Arc<Self>) -> anyhow::Result<()> {
         let seeded = self.osm.seed().await.unwrap_or(0);
-        self.join().await?;
         let pin = self.pin();
+        self.osm.trust_built_in_places((pin.lat, pin.lon)).await;
+        self.join().await?;
 
         // Non-blocking live OSM sync around the initial pin.
         let wb = Arc::clone(self);
         tokio::spawn(async move {
             let res = wb.osm.sync_live_osm_around_point(pin.lat, pin.lon).await;
             wb.apply_sync(&res);
+            wb.prepare_map().await;
             *wb.boot_map.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((res.buildings, res.note));
         });
@@ -613,14 +628,15 @@ impl Workbench {
         reply
     }
 
-    /// A name missing from the stored map is looked up online once, then searched again.
+    /// A name missing from the places around the pin is looked up online once, then searched again.
     async fn widen_lookup(&self, args: &Value, pin: (f64, f64), reply: Value) -> Value {
         let query = args.get("query").and_then(Value::as_str).map(str::trim).unwrap_or("");
-        if reply.pointer("/result/found") != Some(&json!(false)) || !self.osm.enabled() {
+        if reply.pointer("/result/exact_name") != Some(&json!(false)) || !self.osm.enabled() {
             return reply;
         }
-        if !self.osm.ensure_place(query, Some(pin)).await {
-            return reply;
+        self.load_places(pin, PLACES_WAIT).await;
+        if !self.has_exact_name(query, pin).await {
+            self.osm.ensure_place(query, Some(pin)).await;
         }
         let request = json!({
             "op": "agent.call",
@@ -732,6 +748,10 @@ impl Workbench {
                 .filter(|s| !s.is_empty())
         };
 
+        let searches = matches!(text("action"), Some("search_nearby" | "search_corridor"));
+        if searches || text("destination").is_some_and(|d| !skip(d)) || args.get("stops").is_some() {
+            self.load_places(pin, PLACES_WAIT).await;
+        }
         if let Some(d) = text("destination")
             && !skip(d)
         {
@@ -746,7 +766,11 @@ impl Workbench {
         let action = text("action").unwrap_or("");
         if action == "search_nearby" || action == "search_corridor" {
             let (q, c) = (text("query"), text("category"));
-            if (q.is_some() || c.is_some()) && self.osm.hydrate_query_pois(pin.0, pin.1, q, c).await > 0 {
+            let known = match q {
+                Some(q) => self.has_exact_name(q, pin).await,
+                None => false,
+            };
+            if !known && (q.is_some() || c.is_some()) && self.osm.hydrate_query_pois(pin.0, pin.1, q, c).await > 0 {
                 self.refresh_map_pois(pin).await;
             }
         }
@@ -877,6 +901,7 @@ impl Workbench {
         {
             let mut g = self.state.lock();
             g.pin = pin;
+            g.map_download = None;
             g.conditions = None;
             g.conditions_asked = None;
         }
@@ -892,6 +917,21 @@ impl Workbench {
         let sync = self.osm.sync_live_osm_around_point(lat, lon).await;
         self.apply_sync(&sync);
         sync
+    }
+
+    /// Downloads all named places around a point, waiting at most `wait` for them.
+    async fn load_places(&self, at: (f64, f64), wait: std::time::Duration) {
+        if !server::storage_is_low(&self.engine.config().runtime.db_path) {
+            self.osm.load_places_around(at, wait).await;
+        }
+    }
+
+    /// Whether a place with exactly this name is stored within reach of the pin.
+    async fn has_exact_name(&self, name: &str, pin: (f64, f64)) -> bool {
+        let hits = self.engine.memory().search_pois_fts(name, None, Some(pin), 5).await;
+        hits.unwrap_or_default().iter().any(|p| {
+            name_rank(&p.name, name) == 0 && haversine_m(pin.0, pin.1, p.lat, p.lon) < 25_000.0
+        })
     }
 
     async fn snapshot(&self) -> Value {
@@ -1025,7 +1065,7 @@ async fn api_state(Session(wb): Session) -> Response {
         "currentPin": g.pin,
         "mapPois": g.map_pois,
         "mapBuildings": g.map_buildings,
-        "mapDownload": g.map_download,
+        "mapDownload": g.map_download.as_ref().map(explore::MapDownload::report),
         "lastOsmNote": g.last_osm_note,
         "simulatedRain": false,
         "wireLog": g.wire_log.iter().take(40).collect::<Vec<_>>(),
@@ -1110,10 +1150,55 @@ async fn api_drop_pin(Session(wb): Session, Json(body): Json<Value>) -> Response
                 wb.reroute_from_pin().await;
             }
             let sync = if sync_osm { Some(wb.sync_map(lat, lon).await) } else { None };
+            if sync_osm {
+                wb.prepare_map().await;
+            }
             let snapshot = wb.snapshot().await;
             Json(json!({ "ok": true, "currentPin": wb.pin(), "sync": sync, "snapshot": snapshot })).into_response()
         }
         Err(err) => fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct View {
+    south: f64,
+    west: f64,
+    north: f64,
+    east: f64,
+}
+
+/// The stored places in the part of the map on screen.
+async fn api_map_places(Session(wb): Session, Query(v): Query<View>) -> Response {
+    let places = wb.osm.places_in_view([v.south, v.west, v.north, v.east]).await;
+    Json(json!({ "ok": true, "places": places })).into_response()
+}
+
+/// Downloads again what is missing around the pin.
+async fn api_map_retry(Session(wb): Session) -> Response {
+    wb.osm.forget_incomplete_areas();
+    Json(json!({ "ok": true, "mapDownload": wb.prepare_map().await })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct PlaceQuery {
+    #[serde(default)]
+    q: String,
+}
+
+/// The search box: cities, addresses and shops anywhere, by name.
+async fn api_search_places(Session(wb): Session, Query(ask): Query<PlaceQuery>) -> Response {
+    let q = ask.q.trim();
+    if q.is_empty() || q.chars().count() > 200 {
+        return fail(StatusCode::BAD_REQUEST, "Type a name of up to 200 characters.");
+    }
+    let pin = wb.pin();
+    match wb.osm.search_places(q, (pin.lat, pin.lon)).await {
+        Some(places) => Json(json!({ "ok": true, "places": places })).into_response(),
+        None => fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The map search servers are not answering. Try again in a minute.",
+        ),
     }
 }
 
@@ -1207,6 +1292,9 @@ pub fn build_workbench_router(wb: Arc<Workbench>) -> Router {
     let mut router = Router::new()
         .route("/api/state", get(api_state))
         .route("/api/chat", post(api_chat))
+        .route("/api/map/places", get(api_map_places))
+        .route("/api/map/retry", post(api_map_retry))
+        .route("/api/places/search", get(api_search_places))
         .route("/api/location/drop-pin", post(api_drop_pin))
         .route("/api/telemetry", post(api_telemetry))
         .route("/api/tool", post(api_tool))

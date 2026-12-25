@@ -433,6 +433,36 @@ pub fn extract_search_tokens(raw: &str) -> Vec<String> {
     out
 }
 
+/// How well a place's name answers `query`: 0 it is that name, 1 it has every word of it (small
+/// typos allowed), 2 anything less. A name may carry a second one in brackets.
+pub fn name_rank(name: &str, query: &str) -> u8 {
+    let words = |s: &str| {
+        s.to_lowercase()
+            .replace(['\'', '’', '`'], "")
+            .split(|c: char| !(c.is_alphanumeric() || (!c.is_ascii() && !c.is_whitespace())))
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let wanted = words(query);
+    if wanted.is_empty() {
+        return 2;
+    }
+    let same = |part: &str| words(part).replace(' ', "") == wanted.replace(' ', "");
+    let (outer, inner) = name.split_once('(').unwrap_or((name, ""));
+    if same(name) || same(outer) || same(inner) {
+        return 0;
+    }
+    let have = words(name);
+    if format!(" {have} ").contains(&format!(" {wanted} "))
+        || super::search::misspelt_name(&wanted, &have)
+    {
+        1
+    } else {
+        2
+    }
+}
+
 pub fn corridor_category_synonyms(cat: &str) -> (Vec<String>, Vec<String>) {
     match cat {
         "flower" | "flowers" | "florist" | "florists" | "flower_shop" | "flower shop" => (
@@ -496,5 +526,21 @@ pub fn corridor_category_synonyms(cat: &str) -> (Vec<String>, Vec<String>) {
             vec!["hospital".to_string(), "clinic".to_string()],
         ),
         other => (vec![other.to_string()], Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::name_rank;
+
+    #[test]
+    fn the_name_itself_beats_names_that_share_a_word() {
+        assert_eq!(name_rank("Samdariya Mall", "samdariya mall"), 0);
+        assert_eq!(name_rank("Geetha’s Store", "Geethas store"), 0);
+        assert_eq!(name_rank("渋谷駅 (Shibuya Station)", "shibuya station"), 0);
+        assert_eq!(name_rank("New Samdariya Mall", "samdariya mall"), 1);
+        assert_eq!(name_rank("appolo pharmcy", "Apollo Pharmacy"), 1);
+        assert_eq!(name_rank("Jabalpur Hospital", "Jabalpur Junction"), 2);
+        assert_eq!(name_rank("Hazratganj", "Sahara Ganj Mall"), 2);
     }
 }

@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::LocationEngine;
+use super::normalize::name_rank;
 use super::search::misspelt_name;
 use super::road_match::{expand_local_alias, names_road, plausibly_named};
 use crate::ports::{EngineError, EventSink};
@@ -97,11 +98,25 @@ impl<S: EventSink> LocationEngine<S> {
         let (place_hits, place_misses): (Vec<OsmPoi>, Vec<OsmPoi>) = distinct_places(places)
             .into_iter()
             .partition(|p| is_match(p, query));
+        // The name itself first, then names with all its words; loose matches only without those.
+        let mut place_hits = place_hits;
+        let away = |p: &OsmPoi| here.map_or(0.0, |h| haversine_m(h.0, h.1, p.lat, p.lon));
+        place_hits.sort_by(|a, b| {
+            (name_rank(&a.name, query), away(a))
+                .partial_cmp(&(name_rank(&b.name, query), away(b)))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        if place_hits.first().is_some_and(|p| name_rank(&p.name, query) < 2) {
+            place_hits.retain(|p| name_rank(&p.name, query) < 2);
+        }
+        let exact = place_hits.first().is_some_and(|p| name_rank(&p.name, query) == 0)
+            || hits.iter().any(|r| name_rank(&r.name, &wanted) == 0);
 
         let found = !hits.is_empty() || !place_hits.is_empty();
         let mut out = json!({
             "query": query,
             "found": found,
+            "exact_name": exact,
             "roads": group_roads(hits, here, limit),
             "places": place_hits.iter().take(limit).map(|p| place_json(p, here)).collect::<Vec<_>>(),
         });

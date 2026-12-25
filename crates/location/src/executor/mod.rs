@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDateTime, NaiveTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, FixedOffset, NaiveDateTime, NaiveTime, Timelike, Utc};
 use uuid::Uuid;
 
 pub use plan_cache::{
@@ -27,6 +27,7 @@ use crate::feeds::{
 use crate::geofence::execute_approved_geofence_webhook;
 use crate::memory::{MemoryStore, lat_lon_to_h3_i64};
 use crate::navigation::{cumulative_polyline_distances, project_along_polyline_windowed};
+use crate::clock;
 use crate::ports::{EngineError, EventSink};
 use crate::radar::{RadarContext, RadarHandle, project_dead_reckoning_fix};
 use crate::sinks::CompositeSink;
@@ -655,7 +656,7 @@ impl<S: EventSink> LocationEngine<S> {
                             let chosen = options.remove(0);
                             let duration_min = (chosen.duration_s / 60.0 * 10.0).round() / 10.0;
                             let distance_km = (chosen.distance_km * 10.0).round() / 10.0;
-                            let eta_dt = Local::now()
+                            let eta_dt = clock::now_at(origin_pt.0, origin_pt.1)
                                 + ChronoDuration::seconds(chosen.duration_s.round() as i64);
 
                             let spliced_stop = SelectedStop {
@@ -792,7 +793,7 @@ impl<S: EventSink> LocationEngine<S> {
                             let chosen = options.remove(0);
                             let duration_min = (chosen.duration_s / 60.0 * 10.0).round() / 10.0;
                             let distance_km = (chosen.distance_km * 10.0).round() / 10.0;
-                            let eta_dt = Local::now()
+                            let eta_dt = clock::now_at(origin_pt.0, origin_pt.1)
                                 + ChronoDuration::seconds(chosen.duration_s.round() as i64);
                             let cum_dist_m = cumulative_polyline_distances(&chosen.points);
 
@@ -954,7 +955,8 @@ impl<S: EventSink> LocationEngine<S> {
 
         let duration_min = (chosen.adjusted_duration_min * 10.0).round() / 10.0;
         let distance_km = (chosen.distance_km * 10.0).round() / 10.0;
-        let eta_dt = Local::now() + ChronoDuration::seconds((duration_min * 60.0).round() as i64);
+        let eta_dt = clock::now_at(plan.origin.0, plan.origin.1)
+            + ChronoDuration::seconds((duration_min * 60.0).round() as i64);
 
         if req.start_guidance {
             let mut waypoints = vec![plan.origin];
@@ -1354,8 +1356,8 @@ impl<S: EventSink> LocationEngine<S> {
         // An exact name first: "Jamshedpur" is the city, though its airport is nearer.
         let mut fts_hits = self.memory.search_pois_fts(text, None, bias, 20).await?;
         fts_hits.retain(|p| road_match::plausibly_named(&p.name, text));
-        let exact = fts_hits.iter().position(|p| p.name.eq_ignore_ascii_case(text)).unwrap_or(0);
-        if let Some(best) = fts_hits.into_iter().nth(exact) {
+        let best = fts_hits.into_iter().min_by_key(|p| normalize::name_rank(&p.name, text));
+        if let Some(best) = best {
             let note = self
                 .memory
                 .find_overlay_by_osm_ids(vec![best.osm_id.clone()])
@@ -1419,6 +1421,7 @@ impl<S: EventSink> LocationEngine<S> {
     pub(super) async fn compute_time_slot_adjustment(
         &self,
         intent: &SpatialIntent,
+        at: (f64, f64),
     ) -> Result<(f64, Option<NaiveDateTime>, bool), EngineError> {
         let (raw_time, is_arrive_by) = if let Some(ref ab) = intent.arrive_by {
             (Some(ab.as_str()), true)
@@ -1432,7 +1435,7 @@ impl<S: EventSink> LocationEngine<S> {
             return Ok((1.0, None, false));
         };
 
-        let target_dt = parse_local_time_or_datetime(raw).ok_or_else(|| {
+        let target_dt = parse_local_time_or_datetime(raw, clock::now_at(at.0, at.1)).ok_or_else(|| {
             EngineError::BadArgs(format!(
                 "invalid time '{raw}'; expected HH:MM or ISO-8601 YYYY-MM-DDTHH:MM"
             ))
@@ -1541,6 +1544,14 @@ impl<S: EventSink> LocationEngine<S> {
             && exact(&distinct[0].1)
             && km(0) < 1.0
             && (1..distinct.len()).all(|i| km(i) > 5.0 || !exact(&distinct[i].1))
+        {
+            return Ok(None);
+        }
+
+        // The mall in this town, not its namesake in another one.
+        if exact(&distinct[0].1)
+            && km(0) < 25.0
+            && (1..distinct.len()).all(|i| km(i) > 25.0 && km(i) > 5.0 * km(0))
         {
             return Ok(None);
         }
@@ -1756,10 +1767,14 @@ fn parse_lat_lon(s: &str) -> Option<(f64, f64)> {
     }
 }
 
-pub(super) fn parse_local_time_or_datetime(raw: &str) -> Option<NaiveDateTime> {
+/// `now`: the current time where the trip is.
+pub(super) fn parse_local_time_or_datetime(
+    raw: &str,
+    now: DateTime<FixedOffset>,
+) -> Option<NaiveDateTime> {
     let trimmed = raw.trim();
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.with_timezone(&Local).naive_local());
+        return Some(dt.with_timezone(now.offset()).naive_local());
     }
     if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
         return Some(dt);
@@ -1768,11 +1783,11 @@ pub(super) fn parse_local_time_or_datetime(raw: &str) -> Option<NaiveDateTime> {
         return Some(dt);
     }
     if let Ok(t) = NaiveTime::parse_from_str(trimmed, "%H:%M") {
-        let today = Local::now().date_naive();
+        let today = now.date_naive();
         return Some(today.and_time(t));
     }
     if let Ok(t) = NaiveTime::parse_from_str(trimmed, "%H:%M:%S") {
-        let today = Local::now().date_naive();
+        let today = now.date_naive();
         return Some(today.and_time(t));
     }
     None
